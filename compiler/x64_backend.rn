@@ -1,0 +1,1042 @@
+use ast.{Program, Node, NodeKind}
+
+struct Fixup { at: i64, target: i64 }
+
+struct Emitter {
+    text: Vec[u8], data: Vec[u8], rela: Vec[u8], externs: Vec[str],
+    labels: Vec[i64], fixups: Vec[Fixup],
+    local_off: Vec[i64], local_is_ptr: Vec[bool], idx_slot: Vec[i64],
+    frame: i64, patch: i64, sret: i64, result: i64,
+    stop: i64, step: i64, terminated: bool
+}
+
+fn round_up(n: i64, align: i64) -> i64 { (n + align - 1) / align * align }
+
+fn dword(mut b: Vec[u8], v: i64) {
+    b.push(u8.truncate(v))
+    b.push(u8.truncate(v >> 8))
+    b.push(u8.truncate(v >> 16))
+    b.push(u8.truncate(v >> 24))
+}
+fn qword(mut b: Vec[u8], v: i64) {
+    dword(mut b, v)
+    dword(mut b, v >> 32)
+}
+fn patch32(mut b: Vec[u8], at: i64, v: i64) {
+    assert(v >= -2147483648 && v <= 2147483647, "x64 displacement too large")
+    for i in 0..4 { b[at + i] = u8.truncate(v >> (i * 8)) }
+}
+fn pad(mut b: Vec[u8], align: i64) {
+    while b.len() % align != 0 { b.push(b'\0') }
+}
+
+fn symbol(mut b: Vec[u8], name: i64, info: i64, section: i64, value: i64, size: i64) {
+    dword(mut b, name)
+    dword(mut b, info | (section << 16))
+    qword(mut b, value)
+    qword(mut b, size)
+}
+
+fn section(mut b: Vec[u8], mut names: Vec[u8], name: str, kind: i64, flags: i64,
+           off: i64, size: i64, link: i64, info: i64, align: i64, entry: i64) {
+    dword(mut b, names.len())
+    vec_push_str(mut names, name)
+    names.push(b'\0')
+    dword(mut b, kind)
+    qword(mut b, flags)
+    qword(mut b, 0)
+    qword(mut b, off)
+    qword(mut b, size)
+    dword(mut b, link)
+    dword(mut b, info)
+    qword(mut b, align)
+    qword(mut b, entry)
+}
+
+impl Emitter {
+    fn elf(mut self, main_off: i64) -> str {
+        for f in self.fixups {
+            let dest = self.labels[f.target]
+            assert(dest >= 0, "unbound x64 label")
+            patch32(mut self.text, f.at, dest - f.at - 4)
+        }
+        var b = Vec[u8].new()
+        vec_push_str(mut b, "\x7fELF\x02\x01\x01")
+        pad(mut b, 16)
+        dword(mut b, (62 << 16) | 1) // EM_X86_64, ET_REL
+        dword(mut b, 1)
+        qword(mut b, 0)
+        qword(mut b, 0)
+        qword(mut b, 0) // e_shoff
+        dword(mut b, 0)
+        dword(mut b, 64)
+        dword(mut b, 64 << 16)
+        dword(mut b, (6 << 16) | 8)
+        vec_push_str(mut b, str_from_bytes(self.text))
+        let data = b.len()
+        vec_push_str(mut b, str_from_bytes(self.data))
+        pad(mut b, 8)
+        let rela = b.len()
+        vec_push_str(mut b, str_from_bytes(self.rela))
+        let sym = b.len()
+        var strings = Vec[u8].new()
+        vec_push_str(mut strings, "\0main\0")
+        symbol(mut b, 0, 0, 0, 0, 0)
+        symbol(mut b, 0, 3, 1, 0, 0)
+        symbol(mut b, 0, 3, 2, 0, 0)
+        symbol(mut b, 1, 0x12, 1, main_off, self.text.len() - main_off)
+        for s in self.externs {
+            symbol(mut b, strings.len(), 0x10, 0, 0, 0)
+            vec_push_str(mut strings, s)
+            strings.push(b'\0')
+        }
+        let strtab = b.len()
+        vec_push_str(mut b, str_from_bytes(strings))
+        let shstr = b.len()
+        var names = Vec[u8].new()
+        names.push(b'\0')
+        var sh = Vec[u8].new()
+        for i in 0..8 { qword(mut sh, 0) }
+        section(mut sh, mut names, ".text", 1, 6, 64, self.text.len(), 0, 0, 16, 0)
+        section(mut sh, mut names, ".rodata", 1, 2, data, self.data.len(), 0, 0, 1, 0)
+        section(mut sh, mut names, ".rela.text", 4, 64, rela, sym - rela, 4, 1, 8, 24)
+        section(mut sh, mut names, ".symtab", 2, 0, sym, strtab - sym, 5, 3, 8, 24)
+        section(mut sh, mut names, ".strtab", 3, 0, strtab, strings.len(), 0, 0, 1, 0)
+        section(mut sh, mut names, ".shstrtab", 3, 0, shstr, 0, 0, 0, 1, 0)
+        section(mut sh, mut names, ".note.GNU-stack", 1, 0, shstr, 0, 0, 0, 1, 0)
+        patch32(mut sh, 6 * 64 + 32, names.len())
+        vec_push_str(mut b, str_from_bytes(names))
+        pad(mut b, 8)
+        patch32(mut b, 40, b.len())
+        vec_push_str(mut b, str_from_bytes(sh))
+        str_from_bytes(b)
+    }
+
+    fn byte(mut self, x: i64) { self.text.push(u8.truncate(x)) }
+    fn two(mut self, x: i64, y: i64) { self.byte(x); self.byte(y) }
+    fn three(mut self, x: i64, y: i64, z: i64) { self.two(x, y); self.byte(z) }
+    fn word(mut self, x: i64) { dword(mut self.text, x) }
+    fn label(mut self) -> i64 {
+        self.labels.push(-1)
+        self.labels.len() - 1
+    }
+    fn bind(mut self, target: i64) {
+        self.labels[target] = self.text.len()
+        self.terminated = false
+    }
+    fn relative(mut self, target: i64) {
+        self.fixups.push(Fixup { at: self.text.len(), target: target })
+        self.word(0)
+    }
+    fn call(mut self, target: i64) { self.byte(0xe8); self.relative(target) }
+    fn jump(mut self, target: i64) {
+        self.byte(0xe9)
+        self.relative(target)
+        self.terminated = true
+    }
+    fn jcc(mut self, cc: i64, target: i64) {
+        self.two(0x0f, 0x80 + cc)
+        self.relative(target)
+    }
+    fn reloc(mut self, sym: i64, kind: i64, addend: i64) {
+        qword(mut self.rela, self.text.len())
+        dword(mut self.rela, kind)
+        dword(mut self.rela, sym)
+        qword(mut self.rela, addend)
+        self.word(0)
+    }
+    fn external(mut self, name: str) {
+        var i = 0
+        while i < self.externs.len() && self.externs[i] != name { i += 1 }
+        if i == self.externs.len() { self.externs.push(name) }
+        self.byte(0xe8)
+        self.reloc(4 + i, 4, -4)
+    }
+    fn constant(mut self, reg: i64, s: str) {
+        self.three(0x48, 0x8d, 5 + reg * 8)
+        self.reloc(2, 2, self.data.len() - 4)
+        vec_push_str(mut self.data, s)
+    }
+
+    // Hardware register numbers: ax=0, cx=1, dx=2, sp=4, bp=5, si=6, di=7.
+    fn mem(mut self, op: i64, reg: i64, base: i64, disp: i64) {
+        let low = base & 7
+        let rex = 0x40 | ((reg >> 3) << 2) | (base >> 3)
+        if op == 0xb6 || op == 0x88 {
+            if rex != 0x40 { self.byte(rex) }
+            if op == 0xb6 { self.byte(0x0f) }
+        } else { self.byte(rex | 8) }
+        self.byte(op)
+        let mode = if disp == 0 && low != 5 { 0 } else if disp >= -128 && disp <= 127 { 1 } else { 2 }
+        self.byte(mode * 64 + (reg & 7) * 8 + low)
+        if low == 4 { self.byte(0x24) }
+        if mode == 1 { self.byte(disp) }
+        if mode == 2 { self.word(disp) }
+    }
+    fn imm(mut self, reg: i64, v: i64) {
+        self.two(0x48 + (reg >> 3), 0xb8 + (reg & 7))
+        qword(mut self.text, v)
+    }
+    fn load(mut self, reg: i64, off: i64) { self.mem(0x8b, reg, 5, off) }
+    fn store(mut self, reg: i64, off: i64) { self.mem(0x89, reg, 5, off) }
+    fn lea(mut self, reg: i64, off: i64) { self.mem(0x8d, reg, 5, off) }
+    fn slot(mut self, size: i64) -> i64 {
+        self.frame += if size == 0 { 8 } else { round_up(size, 8) }
+        -self.frame
+    }
+    fn save(mut self) -> i64 {
+        let off = self.slot(8)
+        self.store(0, off)
+        off
+    }
+    fn enter(mut self) {
+        self.frame = 0
+        self.terminated = false
+        self.byte(0x55)
+        self.three(0x48, 0x89, 0xe5)
+        self.three(0x48, 0x81, 0xec)
+        self.patch = self.text.len()
+        self.word(0)
+    }
+    fn ret(mut self) {
+        self.two(0xc9, 0xc3)
+        self.terminated = true
+    }
+    fn finish(mut self) { patch32(mut self.text, self.patch, round_up(self.frame, 16)) }
+
+    // Copy rsi -> rdi, or fill rdi with zeros. Only al is used for byte stores.
+    fn transfer(mut self, size: i64, zero: bool) {
+        if size == 0 { return }
+        if zero { self.two(0x31, 0xc0) }
+        if size > 24 {
+            self.two(0xfc, 0xb9)
+            self.word(size)
+            self.two(0xf3, if zero { 0xaa } else { 0xa4 })
+            return
+        }
+        var i = 0
+        while i + 8 <= size {
+            if !zero { self.mem(0x8b, 0, 6, i) }
+            self.mem(0x89, 0, 7, i)
+            i += 8
+        }
+        while i < size {
+            if !zero { self.mem(0xb6, 0, 6, i) }
+            self.mem(0x88, 0, 7, i)
+            i += 1
+        }
+    }
+    fn move(mut self, dest: i64, src: i64, size: i64) {
+        if size == 0 { return }
+        self.lea(7, dest)
+        self.lea(6, src)
+        self.transfer(size, false)
+    }
+    fn guard(mut self, cc: i64, msg: str) {
+        let ok = self.label()
+        self.jcc(cc, ok)
+        self.constant(7, msg)
+        self.imm(6, msg.len())
+        self.external("rn_panic")
+        self.bind(ok)
+    }
+    fn test(mut self, off: i64) {
+        self.load(0, off)
+        self.three(0x48, 0x85, 0xc0)
+    }
+    fn extend(mut self) { self.three(0x0f, 0xb6, 0xc0) }
+    fn setcc(mut self, cc: i64) {
+        self.three(0x0f, 0x90 + cc, 0xc0)
+        self.extend()
+    }
+    fn divide(mut self, rem: bool, byte: bool) {
+        self.three(0x48, 0x85, 0xc9)
+        self.guard(5, "division by zero")
+        let normal = self.label()
+        let end = self.label()
+        if !byte {
+            self.imm(2, -9223372036854775808)
+            self.three(0x48, 0x39, 0xd0)
+            self.jcc(5, normal)
+            self.three(0x48, 0x83, 0xf9)
+            self.byte(-1)
+            if rem {
+                self.jcc(5, normal)
+                self.two(0x31, 0xc0)
+                self.jump(end)
+            } else { self.guard(5, "division overflow") }
+        }
+        self.bind(normal)
+        // Both byte operands have already been zero extended.
+        self.two(0x48, 0x99)
+        self.three(0x48, 0xf7, 0xf9)
+        if rem { self.three(0x48, 0x89, 0xd0) }
+        self.bind(end)
+    }
+    fn strargs(mut self, off: i64, k: i64) {
+        self.load(argreg(k), off)
+        self.load(argreg(k + 1), off + 8)
+    }
+    fn operation(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64) -> i64 {
+        if t == p.string {
+            self.strargs(a, 0)
+            self.strargs(b, 2)
+            if op == "+" {
+                let dest = self.slot(16)
+                self.lea(8, dest)
+                self.external("rn_str_concat")
+                return dest
+            }
+            self.external("rn_str_eq")
+            if op == "!=" { self.three(0x83, 0xf0, 1) }
+            return self.save()
+        }
+        let byte = t == p.byte
+        self.load(0, a)
+        self.load(1, b)
+        match op {
+            "+" => self.three(0x48, 0x01, 0xc8)
+            "-" => self.three(0x48, 0x29, 0xc8)
+            "*" => { self.two(0x48, 0x0f); self.two(0xaf, 0xc1) }
+            "/" => self.divide(false, byte)
+            "%" => self.divide(true, byte)
+            "&" => self.three(0x48, 0x21, 0xc8)
+            "|" => self.three(0x48, 0x09, 0xc8)
+            "^" => self.three(0x48, 0x31, 0xc8)
+            "<<" => self.three(0x48, 0xd3, 0xe0)
+            ">>" => if byte { self.two(0xd2, 0xe8) } else { self.three(0x48, 0xd3, 0xf8) }
+            _ => {
+                self.three(0x48, 0x39, 0xc8)
+                self.setcc(condition(op, byte))
+                return self.save()
+            }
+        }
+        if byte { self.extend() }
+        self.save()
+    }
+
+    // Fields and payload type nodes have unique IDs, just like local bindings.
+    fn fields(mut self, mut p: Program, first: i64, start: i64) {
+        var off = start
+        var i = first
+        while i >= 0 {
+            let t = p.nodes[i].ty
+            off = round_up(off, p.nodes[t].align)
+            self.local_off[i] = off
+            off += p.nodes[t].size
+            i = p.nodes[i].next
+        }
+    }
+    fn own(mut self, mut p: Program, t: i64, off: i64) {
+        if p.nodes[t].copy_fn != "" {
+            self.lea(7, off)
+            self.call(t)
+        }
+    }
+    fn copy_fields(mut self, mut p: Program, first: i64, ptr: i64) {
+        var i = first
+        while i >= 0 {
+            let t = p.nodes[i].ty
+            if p.nodes[t].copy_fn != "" {
+                self.load(7, ptr)
+                self.mem(0x8d, 7, 7, self.local_off[i])
+                self.call(t)
+            }
+            i = p.nodes[i].next
+        }
+    }
+    fn gen_copy(mut self, mut p: Program, t: i64) {
+        let ty = p.nodes[t]
+        if ty.copy_fn == "" { return }
+        self.bind(t)
+        self.enter()
+        let ptr = self.slot(8)
+        self.store(7, ptr)
+        if ty.k == .Vector {
+            let elem = p.nodes[ty.a]
+            let nonempty = self.label()
+            self.mem(0x8b, 0, 7, 8)
+            self.three(0x48, 0x85, 0xc0)
+            self.jcc(5, nonempty)
+            self.transfer(24, true)
+            self.ret()
+            self.bind(nonempty)
+            self.mem(0x89, 0, 7, 16)
+            self.imm(6, elem.size)
+            self.external("rn_vec_grow")
+            if elem.copy_fn != "" {
+                self.two(0x31, 0xc0)
+                let index = self.save()
+                let next = self.label()
+                self.bind(next)
+                self.load(7, ptr)
+                self.load(1, index)
+                self.item(elem.size)
+                self.three(0x48, 0x89, 0xc7)
+                self.call(ty.a)
+                self.load(7, ptr)
+                self.load(0, index)
+                self.three(0x48, 0xff, 0xc0)
+                self.store(0, index)
+                self.mem(0x3b, 0, 7, 8)
+                self.jcc(2, next)
+            }
+        } else if ty.k == .Struct { self.copy_fields(mut p, ty.list, ptr) }
+        else {
+            var i = ty.list
+            while i >= 0 {
+                let variant = p.nodes[i]
+                if variant.list >= 0 {
+                    let next = self.label()
+                    self.load(7, ptr)
+                    self.imm(0, variant.index)
+                    self.mem(0x3b, 0, 7, 0)
+                    self.jcc(5, next)
+                    self.copy_fields(mut p, variant.list, ptr)
+                    self.ret()
+                    self.bind(next)
+                }
+                i = variant.next
+            }
+        }
+        self.ret()
+        self.finish()
+    }
+    fn construct(mut self, mut p: Program, n: Node) -> i64 {
+        let record = n.k == .Init
+        let t = if record { n.ty } else { p.nodes[n.sym].ty }
+        let dest = self.slot(p.nodes[t].size)
+        self.lea(7, dest)
+        self.transfer(p.nodes[t].size, true)
+        var f = -1
+        if !record {
+            self.imm(0, p.nodes[n.sym].index)
+            self.store(0, dest)
+            f = p.nodes[n.sym].list
+        }
+        var i = n.list
+        while i >= 0 {
+            let arg = p.nodes[i]
+            if record { f = arg.sym }
+            let v = self.generate(mut p, arg.a)
+            if self.terminated { return 0 }
+            let u = p.nodes[f].ty
+            self.own(mut p, u, v)
+            self.move(dest + self.local_off[f], v, p.nodes[u].size)
+            f = p.nodes[f].next
+            i = arg.next
+        }
+        dest
+    }
+
+    // rdi = vector/string header, rcx = index, rax = element address.
+    fn item(mut self, size: i64) {
+        self.three(0x48, 0x69, 0xc1)
+        self.word(size)
+        self.mem(0x03, 0, 7, 0)
+    }
+    fn element(mut self, size: i64) {
+        self.mem(0x3b, 1, 7, 8)
+        self.guard(2, "index out of bounds")
+        self.item(size)
+    }
+    fn read(mut self, mut p: Program, t: i64) -> i64 {
+        if !aggregate(mut p, t) {
+            self.mem(if t == p.integer { 0x8b } else { 0xb6 }, 0, 0, 0)
+            return self.save()
+        }
+        let dest = self.slot(p.nodes[t].size)
+        self.three(0x48, 0x89, 0xc6)
+        self.lea(7, dest)
+        self.transfer(p.nodes[t].size, false)
+        dest
+    }
+    fn write(mut self, mut p: Program, t: i64, v: i64) {
+        self.three(0x48, 0x89, 0xc7)
+        self.lea(6, v)
+        self.transfer(p.nodes[t].size, false)
+    }
+    // Evaluate each lvalue index once. Re-walk the path after possible reallocation.
+    fn indices(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        if n.base < 0 || n.k == .Name { return }
+        self.indices(mut p, n.a)
+        if !self.terminated && n.k == .Index && self.idx_slot[x] == 0 {
+            self.idx_slot[x] = self.generate(mut p, n.b)
+        }
+    }
+    fn address(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        if n.k == .Name {
+            let off = self.local_off[n.sym]
+            if self.local_is_ptr[n.sym] { self.load(0, off) } else { self.lea(0, off) }
+        } else if n.k == .Dot && p.nodes[n.sym].k == .Field {
+            self.address(mut p, n.a)
+            if !self.terminated { self.mem(0x8d, 0, 0, self.local_off[n.sym]) }
+        } else if n.k == .Index {
+            if n.base >= 0 {
+                self.indices(mut p, x)
+                if self.terminated { return }
+                self.address(mut p, n.a)
+                self.three(0x48, 0x89, 0xc7)
+                self.load(1, self.idx_slot[x])
+            } else {
+                let obj = self.generate(mut p, n.a)
+                let index = self.generate(mut p, n.b)
+                if self.terminated { return }
+                self.lea(7, obj)
+                self.load(1, index)
+            }
+            self.element(p.nodes[n.ty].size)
+        } else {
+            let v = self.generate(mut p, x)
+            if !self.terminated { self.lea(0, v) }
+        }
+    }
+
+    fn vec_method(mut self, mut p: Program, n: Node, s: str) -> i64 {
+        if s == "new" {
+            let dest = self.slot(24)
+            self.lea(7, dest)
+            self.transfer(24, true)
+            return dest
+        }
+        let receiver = p.nodes[n.b]
+        self.indices(mut p, n.b)
+        if self.terminated { return 0 }
+        var ptr = 0
+        if receiver.base < 0 {
+            self.address(mut p, n.b)
+            if self.terminated { return 0 }
+            ptr = self.save()
+        }
+        var a = 0
+        var b = 0
+        if n.list >= 0 {
+            let arg = p.nodes[n.list]
+            a = self.generate(mut p, arg.a)
+            if arg.next >= 0 { b = self.generate(mut p, p.nodes[arg.next].a) }
+        }
+        if self.terminated { return 0 }
+        if receiver.base >= 0 {
+            self.address(mut p, n.b)
+            ptr = self.save()
+        }
+        let elem = p.nodes[receiver.ty].a
+        let size = p.nodes[elem].size
+        self.load(7, ptr)
+        if s == "len" {
+            self.mem(0x8b, 0, 7, 8)
+            return self.save()
+        }
+        if s == "get" || s == "set" {
+            self.load(1, a)
+            self.element(size)
+            if s == "get" { return self.read(mut p, elem) }
+            let dest = self.save()
+            self.own(mut p, elem, b)
+            self.load(0, dest)
+            self.write(mut p, elem, b)
+        } else if s == "clear" {
+            self.two(0x31, 0xc0)
+            self.mem(0x89, 0, 7, 8)
+        } else if s == "pop" {
+            self.mem(0x8b, 1, 7, 8)
+            self.three(0x48, 0xff, 0xc9)
+            self.element(size)
+            self.mem(0x89, 1, 7, 8)
+            return self.read(mut p, elem)
+        } else {
+            let append = self.label()
+            self.mem(0x8b, 0, 7, 8)
+            self.mem(0x3b, 0, 7, 16)
+            self.jcc(5, append)
+            self.imm(6, size)
+            self.external("rn_vec_grow")
+            self.bind(append)
+            self.own(mut p, elem, a)
+            self.load(7, ptr)
+            self.mem(0x8b, 1, 7, 8)
+            self.item(size)
+            self.three(0x48, 0xff, 0xc1)
+            self.mem(0x89, 1, 7, 8)
+            self.write(mut p, elem, a)
+        }
+        0
+    }
+    fn intrinsic(mut self, mut p: Program, n: Node) -> i64 {
+        let f = p.nodes[n.sym]
+        let s = f.s
+        if f.owner >= 0 && p.nodes[f.owner].k == .Vector { return self.vec_method(mut p, n, s) }
+        var v = 0
+        var a = 0
+        var b = 0
+        if n.b >= 0 { v = self.generate(mut p, n.b) }
+        if self.terminated { return 0 }
+        if n.list >= 0 {
+            let arg = p.nodes[n.list]
+            if arg.writable { self.indices(mut p, arg.a) }
+            else { a = self.generate(mut p, arg.a) }
+            if arg.next >= 0 { b = self.generate(mut p, p.nodes[arg.next].a) }
+            if self.terminated { return 0 }
+            if arg.writable {
+                self.address(mut p, arg.a)
+                a = self.save()
+            }
+        }
+        if s == "from" { return a }
+        if s == "truncate" {
+            self.load(0, a)
+            self.extend()
+            return self.save()
+        }
+        if s == "len" { return v + 8 }
+        if s == "byte_at" {
+            self.lea(7, v)
+            self.load(1, a)
+            self.element(1)
+            return self.read(mut p, p.byte)
+        }
+        if s == "slice" {
+            self.load(0, a)
+            self.load(1, b)
+            self.three(0x48, 0x39, 0xc8)
+            self.guard(6, "slice out of bounds")
+            self.mem(0x3b, 1, 5, v + 8)
+            self.guard(6, "slice out of bounds")
+            self.three(0x48, 0x29, 0xc1)
+            self.mem(0x03, 0, 5, v)
+            let dest = self.slot(16)
+            self.store(0, dest)
+            self.store(1, dest + 8)
+            return dest
+        }
+        if s == "assert" {
+            let ok = self.label()
+            self.test(a)
+            self.jcc(5, ok)
+            self.strargs(b, 0)
+            self.external("rn_panic")
+            self.bind(ok)
+            return 0
+        }
+        var k = 0
+        var i = n.list
+        while i >= 0 {
+            let arg = p.nodes[i]
+            let u = p.nodes[arg.a].ty
+            let off = if i == n.list { a } else { b }
+            if u == p.string {
+                self.strargs(off, k)
+                k += 2
+            } else {
+                if p.nodes[u].k == .Vector && !arg.writable { self.lea(argreg(k), off) }
+                else { self.load(argreg(k), off) }
+                k += 1
+            }
+            i = arg.next
+        }
+        var dest = 0
+        if n.ty == p.string {
+            dest = self.slot(16)
+            self.lea(argreg(k), dest)
+        }
+        self.external("rn_" + s)
+        if n.ty == p.never { self.terminated = true }
+        if n.ty == p.integer || n.ty == p.boolean {
+            if n.ty == p.boolean {
+                self.three(0x48, 0x85, 0xc0)
+                self.setcc(5)
+            }
+            return self.save()
+        }
+        dest
+    }
+
+    // One word per parameter. Evaluate snapshots first, then resolve borrows,
+    // then populate registers and the aligned outgoing stack area.
+    fn invoke(mut self, mut p: Program, n: Node) -> i64 {
+        let f = p.nodes[n.sym]
+        if f.k == .Variant { return self.construct(mut p, n) }
+        if f.k == .Builtin { return self.intrinsic(mut p, n) }
+        var words = Vec[i64].new()
+        var dest = 0
+        if aggregate(mut p, f.ty) {
+            dest = self.slot(p.nodes[f.ty].size)
+            self.lea(0, dest)
+            words.push(self.save())
+        }
+        var i = n.list
+        var j = f.list
+        while j >= 0 {
+            let param = p.nodes[j]
+            let x = if param.a < 0 { n.b } else { p.nodes[i].a }
+            if param.writable {
+                self.indices(mut p, x)
+                words.push(x)
+            } else {
+                let v = self.generate(mut p, x)
+                if self.terminated { return 0 }
+                if aggregate(mut p, param.ty) {
+                    self.own(mut p, param.ty, v)
+                    self.lea(0, v)
+                    words.push(self.save())
+                } else { words.push(v) }
+            }
+            if self.terminated { return 0 }
+            if param.a >= 0 { i = p.nodes[i].next }
+            j = param.next
+        }
+        for k in 0..words.len() {
+            // AST indices are nonnegative, stack offsets strictly negative.
+            if words[k] >= 0 {
+                self.address(mut p, words[k])
+                words[k] = self.save()
+            }
+        }
+        let pad_size = if words.len() > 6 { round_up((words.len() - 6) * 8, 16) } else { 0 }
+        if pad_size > 0 {
+            self.three(0x48, 0x81, 0xec)
+            self.word(pad_size)
+        }
+        for k in 0..words.len() {
+            if k < 6 { self.load(argreg(k), words[k]) }
+            else {
+                self.load(0, words[k])
+                self.mem(0x89, 0, 4, (k - 6) * 8)
+            }
+        }
+        self.call(n.sym)
+        if pad_size > 0 {
+            self.three(0x48, 0x81, 0xc4)
+            self.word(pad_size)
+        }
+        if dest == 0 && f.ty != p.unit { return self.save() }
+        dest
+    }
+    fn return_value(mut self, mut p: Program, v: i64) {
+        let t = self.result
+        if self.sret != 0 {
+            self.own(mut p, t, v)
+            self.load(7, self.sret)
+            self.lea(6, v)
+            self.transfer(p.nodes[t].size, false)
+        } else if t != p.unit { self.load(0, v) }
+        self.ret()
+    }
+    fn gen_fn(mut self, mut p: Program, x: i64) {
+        let f = p.nodes[x]
+        self.bind(x)
+        self.enter()
+        self.result = f.ty
+        self.sret = 0
+        var k = 0
+        if aggregate(mut p, f.ty) {
+            self.sret = self.slot(8)
+            self.store(7, self.sret)
+            k = 1
+        }
+        var i = f.list
+        while i >= 0 {
+            let param = p.nodes[i]
+            let off = self.slot(8)
+            self.local_off[i] = off
+            self.local_is_ptr[i] = param.writable || aggregate(mut p, param.ty)
+            if k < 6 { self.store(argreg(k), off) }
+            else {
+                self.load(0, 16 + (k - 6) * 8)
+                self.store(0, off)
+            }
+            k += 1
+            i = param.next
+        }
+        let v = self.generate(mut p, f.b)
+        if !self.terminated { self.return_value(mut p, v) }
+        self.finish()
+    }
+
+
+    fn arm(mut self, mut p: Program, x: i64, t: i64, dest: i64, end: i64) -> bool {
+        if x >= 0 {
+            let v = self.generate(mut p, x)
+            if self.terminated { return false }
+            if t != p.unit {
+                self.move(dest, v, if aggregate(mut p, t) { p.nodes[t].size } else { 8 })
+            }
+        }
+        self.jump(end)
+        true
+    }
+    fn selection(mut self, mut p: Program, n: Node) -> i64 {
+        let v = self.generate(mut p, n.a)
+        if self.terminated { return 0 }
+        let dest = self.slot(p.nodes[n.ty].size)
+        let end = self.label()
+        var reaches = false
+        if n.k == .If {
+            let no = self.label()
+            self.test(v)
+            self.jcc(4, no)
+            reaches = self.arm(mut p, n.b, n.ty, dest, end)
+            self.bind(no)
+            if self.arm(mut p, n.c, n.ty, dest, end) { reaches = true }
+        } else {
+            var i = n.list
+            while i >= 0 {
+                let arm = p.nodes[i]
+                let next = self.label()
+                if arm.sym >= 0 {
+                    self.imm(0, p.nodes[arm.sym].index)
+                    self.mem(0x3b, 0, 5, v)
+                    self.jcc(5, next)
+                    var f = p.nodes[arm.sym].list
+                    var arg = p.nodes[arm.a].list
+                    while arg >= 0 {
+                        self.local_off[p.nodes[arg].a] = v + self.local_off[f]
+                        f = p.nodes[f].next
+                        arg = p.nodes[arg].next
+                    }
+                } else if p.nodes[arm.a].k != .Name {
+                    let pat = self.generate(mut p, arm.a)
+                    self.test(self.operation(mut p, "==", p.nodes[n.a].ty, v, pat))
+                    self.jcc(4, next)
+                }
+                if self.arm(mut p, arm.b, n.ty, dest, end) { reaches = true }
+                self.bind(next)
+                i = arm.next
+            }
+            self.two(0x0f, 0x0b) // unreachable after exhaustive match
+        }
+        self.bind(end)
+        self.terminated = !reaches
+        dest
+    }
+    fn loop(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        let oldstep = self.step
+        let oldstop = self.stop
+        let cond = self.label()
+        let done = self.label()
+        let advance = self.label()
+        var index = 0
+        var limit = 0
+        var v = 0
+        if n.k == .For {
+            v = self.generate(mut p, n.a)
+            if self.terminated { return }
+            if n.b >= 0 {
+                index = v
+                limit = self.generate(mut p, n.b)
+                if self.terminated { return }
+            } else {
+                self.two(0x31, 0xc0)
+                index = self.save()
+                limit = v + 8
+            }
+        }
+        self.bind(cond)
+        if n.k == .While {
+            let test = self.generate(mut p, n.a)
+            if self.terminated { return }
+            self.test(test)
+            self.jcc(4, done)
+        } else {
+            self.load(1, index)
+            self.mem(0x3b, 1, 5, limit)
+            self.jcc(if n.inclusive { 15 } else { 13 }, done)
+            if n.b >= 0 { self.local_off[x] = index }
+            else {
+                self.lea(7, v)
+                self.element(p.nodes[n.ty].size)
+                self.local_off[x] = self.read(mut p, n.ty)
+            }
+        }
+        self.step = if n.k == .For { advance } else { cond }
+        self.stop = done
+        self.generate(mut p, n.c)
+        if n.k == .For {
+            self.bind(advance)
+            self.load(0, index)
+            if n.inclusive {
+                self.mem(0x3b, 0, 5, limit)
+                self.jcc(4, done)
+            }
+            self.three(0x48, 0xff, 0xc0)
+            self.store(0, index)
+        }
+        if !self.terminated { self.jump(cond) }
+        self.bind(done)
+        self.step = oldstep
+        self.stop = oldstop
+    }
+    fn literal(mut self, mut p: Program, n: Node) -> i64 {
+        if n.ty == p.string {
+            let dest = self.slot(16)
+            self.constant(0, n.ir)
+            self.store(0, dest)
+            self.imm(0, n.size)
+            self.store(0, dest + 8)
+            return dest
+        }
+        var value = 0
+        if n.ty == p.boolean {
+            if n.ir == "true" { value = 1 }
+        } else {
+            for i in 0..n.ir.len() { value = value * 10 + (i64.from(n.ir.byte_at(i)) - 48) }
+        }
+        self.imm(0, value)
+        self.save()
+    }
+
+    // Each live expression owns a distinct frame slot. Scalar temporaries
+    // occupy a full word, even when the corresponding field is a single byte.
+    fn generate(mut self, mut p: Program, x: i64) -> i64 {
+        if self.terminated { return 0 }
+        let n = p.nodes[x]
+        let t = n.ty
+        if n.k == .Name || n.k == .Index || n.k == .Dot {
+            if n.k == .Dot && p.nodes[n.sym].k == .Variant { return self.construct(mut p, n) }
+            self.address(mut p, x)
+            if self.terminated { return 0 }
+            return self.read(mut p, t)
+        }
+        match n.k {
+            .Block => {
+                var v = 0
+                var i = n.list
+                while i >= 0 && !self.terminated {
+                    v = self.generate(mut p, i)
+                    i = p.nodes[i].next
+                }
+                return v
+            }
+            .Let => {
+                let v = self.generate(mut p, n.a)
+                if self.terminated { return 0 }
+                self.own(mut p, t, v)
+                self.local_off[x] = v
+            }
+            .Literal => return self.literal(mut p, n)
+            .Call => return self.invoke(mut p, n)
+            .Init => return self.construct(mut p, n)
+            .Unary => {
+                if n.s == "-" && p.nodes[n.a].k == .Literal && p.nodes[n.a].s == "9223372036854775808" {
+                    self.imm(0, -9223372036854775808)
+                    return self.save()
+                }
+                let v = self.generate(mut p, n.a)
+                if self.terminated { return 0 }
+                self.load(0, v)
+                if n.s == "!" { self.three(0x83, 0xf0, 1) }
+                else { self.three(0x48, 0xf7, if n.s == "-" { 0xd8 } else { 0xd0 }) }
+                if t == p.byte { self.extend() }
+                return self.save()
+            }
+            .Binary => {
+                let a = self.generate(mut p, n.a)
+                if self.terminated { return 0 }
+                if n.s == "&&" || n.s == "||" {
+                    let end = self.label()
+                    self.test(a)
+                    self.jcc(if n.s == "&&" { 4 } else { 5 }, end)
+                    let rhs = self.generate(mut p, n.b)
+                    if !self.terminated { self.move(a, rhs, 8) }
+                    self.bind(end)
+                    return a
+                }
+                let b = self.generate(mut p, n.b)
+                if self.terminated { return 0 }
+                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b)
+            }
+            .Assign => {
+                self.indices(mut p, n.a)
+                if self.terminated { return 0 }
+                let u = p.nodes[n.a].ty
+                var old = 0
+                if n.s != "=" { old = self.generate(mut p, n.a) }
+                var v = self.generate(mut p, n.b)
+                if self.terminated { return 0 }
+                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v) }
+                self.address(mut p, n.a)
+                if p.nodes[u].copy_fn != "" {
+                    let ptr = self.save()
+                    self.own(mut p, u, v)
+                    self.load(0, ptr)
+                }
+                self.write(mut p, u, v)
+            }
+            .If => return self.selection(mut p, n)
+            .Match => return self.selection(mut p, n)
+            .While => self.loop(mut p, x)
+            .For => self.loop(mut p, x)
+            .Break => self.jump(self.stop)
+            .Continue => self.jump(self.step)
+            .Return => {
+                let v = if n.a < 0 { 0 } else { self.generate(mut p, n.a) }
+                if !self.terminated { self.return_value(mut p, v) }
+            }
+            _ => panic(p.error(x, "unexpected x64 node"))
+        }
+        0
+    }
+    fn module(mut self, mut p: Program) -> str {
+        // Reserve node IDs for direct calls to functions and copy helpers.
+        for i in 0..p.nodes.len() {
+            self.labels.push(-1)
+            self.local_off.push(0)
+            self.local_is_ptr.push(false)
+            self.idx_slot.push(0)
+        }
+        for t in p.types {
+            if p.nodes[t].k == .Struct { self.fields(mut p, p.nodes[t].list, 0) }
+            else {
+                var i = p.nodes[t].list
+                while i >= 0 {
+                    self.fields(mut p, p.nodes[i].list, 8)
+                    i = p.nodes[i].next
+                }
+            }
+        }
+        for t in p.vectors { self.gen_copy(mut p, t) }
+        for t in p.types { self.gen_copy(mut p, t) }
+        for f in p.functions { self.gen_fn(mut p, f) }
+        let main_off = self.text.len()
+        self.enter()
+        self.external("rn_rt_init")
+        self.call(p.entry)
+        if p.nodes[p.entry].ty == p.unit { self.two(0x31, 0xc0) }
+        self.ret()
+        self.finish()
+        self.elf(main_off)
+    }
+}
+
+fn aggregate(mut p: Program, t: i64) -> bool {
+    t != p.integer && t != p.byte && t != p.boolean && t != p.unit && t != p.never
+}
+
+fn argreg(k: i64) -> i64 {
+    match k {
+        0 => 7, 1 => 6, 2 => 2, 3 => 1, 4 => 8, 5 => 9,
+        _ => panic("invalid argument register")
+    }
+}
+
+fn condition(op: str, byte: bool) -> i64 {
+    match op {
+        "==" => 4, "!=" => 5,
+        "<" => if byte { 2 } else { 12 }
+        ">" => if byte { 7 } else { 15 }
+        "<=" => if byte { 6 } else { 14 }
+        ">=" => if byte { 3 } else { 13 }
+        _ => panic("invalid comparison")
+    }
+}
+
+pub fn objgen(mut p: Program) -> str {
+    var e = Emitter { text: Vec.new(), data: Vec.new(), rela: Vec.new(), externs: Vec.new(),
+        labels: Vec.new(), fixups: Vec.new(), local_off: Vec.new(), local_is_ptr: Vec.new(),
+        idx_slot: Vec.new(), frame: 0, patch: 0, sret: 0, result: -1,
+        stop: -1, step: -1, terminated: false }
+    e.module(mut p)
+}

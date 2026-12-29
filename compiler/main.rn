@@ -3,11 +3,12 @@ use ast.{Program}
 use parser.{load_module}
 use checker.{check_program}
 use llvm_backend.{irgen}
+use x64_backend.{objgen}
 
 fn usage() -> i64 {
     eprintln("usage: rayn check <input.rn>")
-    eprintln("       rayn build <input.rn> -o <out> [--emit-llvm <out.ll>]")
-    eprintln("       rayn run <input.rn> [-- args...]")
+    eprintln("       rayn build <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll>] [--emit-obj <out.o>]")
+    eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
     2
 }
 
@@ -50,19 +51,56 @@ fn same_file(a: str, b: str) -> bool {
     x == y || same_inode(x, y)
 }
 
+// Keep literal paths out of driver option and response-file parsing.
+fn safe_path(path: str) -> str {
+    if path != "" && (path.byte_at(0) == b'@' || path.byte_at(0) == b'-') { return "./" + path }
+    path
+}
+
 fn link(ir: str, rt: str, bin: str) -> i64 {
     var args = Vec[str].new()
     args.push("-O2")
     args.push("-fuse-ld=lld")
     args.push("-Wno-override-module")
-    args.push(ir)
-    args.push(rt)
+    args.push(safe_path(ir))
+    args.push(safe_path(rt))
     args.push("-o")
-    args.push(bin)
+    args.push(safe_path(bin))
     exec("clang", args)
 }
 
-fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool) -> i64 {
+fn link_tier0(obj: str, rt: str, bin: str) -> i64 {
+    var crt = "/lib/x86_64-linux-gnu"
+    if !file_exists(crt + "/Scrt1.o") { crt = "/usr/lib/x86_64-linux-gnu" }
+    if !file_exists(crt + "/Scrt1.o") { crt = "/usr/lib64" }
+    if !file_exists(crt + "/Scrt1.o") {
+        eprintln("cannot locate Scrt1.o")
+        return 1
+    }
+    var args = Vec[str].new()
+    args.push("-m")
+    args.push("elf_x86_64")
+    args.push("-pie")
+    args.push("-z")
+    args.push("relro")
+    args.push("-z")
+    args.push("noexecstack")
+    args.push("--hash-style=gnu")
+    args.push("--dynamic-linker")
+    args.push("/lib64/ld-linux-x86-64.so.2")
+    args.push(crt + "/Scrt1.o")
+    args.push(crt + "/crti.o")
+    args.push(safe_path(obj))
+    args.push(safe_path(rt))
+    args.push("-L" + crt)
+    args.push("-lc")
+    args.push(crt + "/crtn.o")
+    args.push("-o")
+    args.push(safe_path(bin))
+    exec("ld.lld", args)
+}
+
+fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm: bool, first: i64) -> i64 {
     if (!run && output == "") || (has_emit && emit == "") {
         panic(p.error(p.entry, "cannot write output: empty path"))
     }
@@ -70,39 +108,39 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool) -> i
     let rt_path = link_target(rt)
     let temporary = !has_emit
     let bin_path = if run { "" } else { link_target(output) }
-    var ir_path = if temporary { "" } else { link_target(emit) }
-    if !temporary && same_file(ir_path, bin_path) { return usage() }
+    var artifact_path = if temporary { "" } else { link_target(emit) }
+    if !temporary && same_file(artifact_path, bin_path) { return usage() }
     for m in p.modules {
-        if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(ir_path, m.path)) {
+        if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(artifact_path, m.path)) {
             if m.items >= 0 { panic(p.error(m.items, "output would overwrite input")) }
             panic(diagnostic(m.path, 1, 1, "output would overwrite input"))
         }
     }
-    if (!run && same_file(bin_path, rt_path)) || (!temporary && same_file(ir_path, rt_path)) {
+    if (!run && same_file(bin_path, rt_path)) || (!temporary && same_file(artifact_path, rt_path)) {
         panic(p.error(p.entry, "output would overwrite runtime input"))
     }
-    let created = !temporary && !file_exists(ir_path)
-    let code = irgen(mut p)
+    let created = !temporary && !file_exists(artifact_path)
+    let code = if llvm { irgen(mut p) } else { objgen(mut p) }
     // Finish validation and emission before acquiring any temporary resources.
     let dir = if temporary { mktemp_dir("/tmp/rayn_XXXXXX") } else { "" }
-    if temporary { ir_path = dir + "/program.ll" }
-    let ir = if temporary { ir_path } else { emit }
+    if temporary { artifact_path = dir + if llvm { "/program.ll" } else { "/program.o" } }
+    let artifact = if temporary { artifact_path } else { emit }
     let bin = if run { dir + "/program" } else { output }
     var status = 1
-    if !write_file(ir_path, code) { eprintln("cannot write " + ir) }
-    else if same_inode(ir, bin) || same_inode(ir, rt) || same_inode(bin, rt) {
+    if !write_file(artifact_path, code) { eprintln("cannot write " + artifact) }
+    else if same_inode(artifact, bin) || same_inode(artifact, rt) || same_inode(bin, rt) {
         eprintln("conflicting output or runtime paths")
-        if created { remove_file(ir_path) }
+        if created { remove_file(artifact_path) }
         status = 2
-    } else if link(ir, rt, bin) == 0 {
+    } else if (if llvm { link(artifact, rt, bin) } else { link_tier0(artifact, rt, bin) }) == 0 {
         status = 0
         if run {
             var args = Vec[str].new()
-            for i in 4..args_len() { args.push(args_get(i)) }
+            for i in first..args_len() { args.push(args_get(i)) }
             status = exec(bin, args)
         }
     }
-    if temporary { remove_file(ir) }
+    if temporary { remove_file(artifact) }
     if run { remove_file(bin) }
     if temporary && !remove_dir(dir) {
         let msg = "cannot remove temporary directory: " + dir
@@ -116,38 +154,50 @@ fn main() -> i64 {
     let argc = args_len()
     if argc < 3 { return usage() }
     let cmd = args_get(1)
-    let path = args_get(2)
-    if path != "" && path.byte_at(0) == b'-' { return usage() }
     let run = cmd == "run"
+    if cmd != "build" && !run && (cmd != "check" || argc != 3) { return usage() }
+    var path = ""
+    var has_path = false
     var bin = ""
-    var ir = ""
+    var emit = ""
     var has_out = false
-    var has_emit = false
-    if run {
-        if argc > 3 && args_get(3) != "--" { return usage() }
-    } else if cmd == "build" {
-        var i = 3
-        while i < argc {
-            if i + 1 == argc { return usage() }
-            let flag = args_get(i)
-            let value = args_get(i + 1)
+    var format = ""
+    var tier = ""
+    var arg = 2
+    while arg < argc {
+        let flag = args_get(arg)
+        arg += 1
+        if run && flag == "--" { break }
+        if flag == "--tier0" || flag == "--release" {
+            if tier != "" || cmd == "check" { return usage() }
+            tier = flag
+        } else if flag == "" || flag.byte_at(0) != b'-' {
+            if has_path { return usage() }
+            path = flag
+            has_path = true
+        } else {
+            if cmd != "build" || !has_path || arg == argc { return usage() }
+            let value = args_get(arg)
             if value != "" && value.byte_at(0) == b'-' { return usage() }
             if flag == "-o" && !has_out {
                 has_out = true
                 bin = value
-            } else if flag == "--emit-llvm" && !has_emit {
-                has_emit = true
-                ir = value
+            } else if (flag == "--emit-llvm" || flag == "--emit-obj") && format == "" {
+                format = flag
+                emit = value
             } else { return usage() }
-            i += 2
+            arg += 1
         }
-        if !has_out { return usage() }
-    } else if cmd != "check" || argc != 3 { return usage() }
+    }
+    if !has_path || (cmd == "build" && !has_out) { return usage() }
+    if (tier == "--tier0" && format == "--emit-llvm") ||
+        (tier == "--release" && format == "--emit-obj") { return usage() }
+    let llvm = tier == "--release" || format == "--emit-llvm"
     let i = split(path)
     let dir = if i == 0 { "." } else { path.slice(0, i - 1) }
     var p = Program.new()
     load_module(mut p, dir, path, -1)
     check_program(mut p)
     if cmd == "check" { return 0 }
-    build(mut p, bin, ir, run, has_emit)
+    build(mut p, bin, emit, run, format != "", llvm, arg)
 }

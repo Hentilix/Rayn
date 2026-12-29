@@ -18,34 +18,60 @@ cmp ./rayn2 isolated
 test "$(head -n 1 isolated.ll)" = 'source_filename = "rayn"'
 echo "PASS isolated bootstrap"
 
-# Observe the actual temporary directory while the IR is live, then invoke clang.
+# Observe the live artifact before delegating to the real driver.
 export REAL_CLANG=$(command -v clang)
+export REAL_LLD=$(command -v ld.lld)
 mkdir tools
 cat > tools/clang <<'EOF'
 #!/bin/sh
 set -eu
+touch clang-called
+test "$driver" = clang
 dir=${4%/*}
-printf '%s\n' "$dir" >ir-dir
-stat -c %a "$dir" >ir-mode
+test "$4" = "$dir/program.ll"
+printf '%s\n' "$dir" >artifact-dir
+stat -c %a "$dir" >artifact-mode
 exec "$REAL_CLANG" "$@"
 EOF
-chmod +x tools/clang
+cat > tools/ld.lld <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$driver" = ld.lld ]; then
+    for arg do
+        case "$arg" in
+            /tmp/rayn_??????/program.o)
+                test -s "$arg"
+                dir=${arg%/*}
+                printf '%s\n' "$dir" >artifact-dir
+                stat -c %a "$dir" >artifact-mode
+                ;;
+        esac
+    done
+fi
+exec "$REAL_LLD" "$@"
+EOF
+chmod +x tools/clang tools/ld.lld
 check_cleanup() {
-    dir=$(cat ir-dir)
-    case "$dir" in /tmp/rayn_??????) ;; *) echo "unexpected IR directory: $dir" >&2; exit 1 ;; esac
-    test "$(cat ir-mode)" = 700
+    dir=$(cat artifact-dir)
+    case "$dir" in /tmp/rayn_??????) ;; *) echo "unexpected artifact directory: $dir" >&2; exit 1 ;; esac
+    test "$(cat artifact-mode)" = 700
     test ! -e "$dir"
-    rm ir-dir ir-mode
+    rm artifact-dir artifact-mode
 }
-PATH="$PWD/tools:$PATH" ./isolated build "$tests/bounds.rn" -o binA
+
+export PATH="$tmp/tools:$PATH"
+run_suite() (
+./isolated build $tier "$tests/bounds.rn" -o binA
 check_cleanup
-./isolated build "$tests/bounds.rn" -o binB
+./isolated build $tier "$tests/bounds.rn" -o binB
+check_cleanup
 cmp binA binB
 timeout 5 ./binA
 echo "PASS cross-PID determinism, i64 bounds and Vec[Unit]"
 
 echo 'fn main() { println(i64_to_str(-9223372036854775808 / -1)) }' >overflow.rn
-./rayn2 build overflow.rn -o overflow
+./rayn2 build overflow.rn $tier -o overflow
+check_cleanup
 status=0
 ./overflow 2>err || status=$?
 test "$status" = 1
@@ -60,13 +86,15 @@ fn main() -> i64 {
 }
 EOF
 status=0
-./rayn2 run extra.rn >run-path 2>err || status=$?
+./rayn2 run $tier extra.rn >run-path 2>err || status=$?
 bin=$(cat run-path)
 case "$bin" in /tmp/rayn_??????/*) ;; *) exit 1 ;; esac
 test ! -e "$bin"
+test "$(cat artifact-dir)" = "${bin%/*}"
 test "$(cat "$bin.extra")" = child
 rm "$bin.extra"
 rmdir "${bin%/*}"
+check_cleanup
 test "$status" = 37
 echo "PASS run preserves child file and exit code"
 
@@ -75,7 +103,7 @@ status=0
 test "$status" = 1
 grep -Fq ':1:1: error:' err
 status=0
-RAYN_RT_PATH='' PATH="$PWD/tools:$PATH" ./rayn2 build "$tests/bounds.rn" -o invalid 2>err || status=$?
+RAYN_RT_PATH='' ./rayn2 build $tier "$tests/bounds.rn" -o invalid 2>err || status=$?
 test "$status" = 1
 test ! -e invalid
 check_cleanup
@@ -85,7 +113,7 @@ check_output_error() {
     expected=$1
     shift
     status=0
-    ./rayn2 build "$tests/bounds.rn" "$@" 2>err || status=$?
+    ./rayn2 build $tier "$tests/bounds.rn" "$@" 2>err || status=$?
     test "$status" = "$expected"
     if [ "$expected" = 1 ]; then
         grep -Fq 'cannot write' err
@@ -105,7 +133,8 @@ test ! -e out
 test ! -e out.ll
 echo "PASS empty, missing and duplicate output arguments"
 
-./rayn2 run "$tests/aggregate.rn"
+./rayn2 run $tier "$tests/aggregate.rn"
+check_cleanup
 echo "PASS aggregate and return value snapshots"
 
 reject() {
@@ -124,7 +153,7 @@ echo "PASS invalid literals and source NUL"
 
 mkdir sub
 ln -s ../rayn2 sub/compiler
-PATH="$PWD/tools:$PATH" sub/compiler run "$tests/diamond/main.rn"
+sub/compiler run $tier "$tests/diamond/main.rn"
 check_cleanup
 echo "PASS diamond imports, symlinked compiler and cleanup"
 
@@ -132,5 +161,20 @@ touch file other
 ln file hard
 ln -s file soft
 ln -s loop loop
-RAYN_SET=value ./rayn2 run "$tests/os.rn"
+RAYN_SET=value ./rayn2 run $tier "$tests/os.rn"
+check_cleanup
 echo "PASS OS primitives"
+)
+
+for driver in ld.lld clang; do
+    export driver
+    tier=
+    if [ "$driver" = clang ]; then tier=--release; fi
+    echo "Testing $driver"
+    mkdir "$driver"
+    cp rayn2 isolated rayn_rt.o "$driver/"
+    cd "$driver"
+    run_suite
+    if [ "$driver" = clang ]; then test -e clang-called; else test ! -e clang-called; fi
+    cd "$tmp"
+done
