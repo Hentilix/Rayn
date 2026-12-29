@@ -1,0 +1,12 @@
+struct Buffer { data: Vec[i64], pos: i64 }
+impl Buffer {
+    fn read(self.{mut data, pos}) -> i64 requires self.pos >= 0 && self.pos < self.data.len() {
+        self.data[self.pos]
+    }
+}
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    var b = Buffer { data: v, pos: 0 }
+    assert(b.read() == 1, "initialized fields")
+}

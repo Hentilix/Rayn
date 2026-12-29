@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unknown variable 'result'
+fn f() -> i64 requires result == 0 { 0 }
+fn main() {}

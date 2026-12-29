@@ -1,0 +1,14 @@
+fn check(result: i64) -> i64 { result }
+fn requires(ensures: i64) -> i64 { check(ensures) }
+fn main() {
+    var check = 0
+    check = 1
+    check += 1
+    let requires = check
+    let ensures = requires
+    let result = ensures
+    check(result)
+    check (result == 2) else panic("context")
+    check if result == 2 { true } else { false } else panic("nested if")
+    assert(requires(result) == 2, "names")
+}

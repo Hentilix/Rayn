@@ -1,0 +1,10 @@
+// EXPECT_ERROR: postcondition not proved
+fn f(limit: i64) -> i64 ensures result >= 0 {
+    var n = 0
+    while n < limit {
+        if n > 0 { return -1 }
+        n += 1
+    }
+    n
+}
+fn main() {}

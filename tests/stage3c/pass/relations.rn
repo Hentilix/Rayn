@@ -1,0 +1,38 @@
+fn clamp(i: i64, v: Vec[i64]) -> i64
+    requires v.len() > 0
+    ensures result >= 0
+    ensures result < v.len() {
+    if i < 0 { return 0 }
+    if i >= v.len() { v.len() - 1 } else { i }
+}
+fn fill(mut v: Vec[i64]) ensures v.len() > 0 { v.push(11) }
+fn at(i: i64, v: Vec[i64]) -> i64
+    requires 0 <= i && i < v.len() { v[i] }
+fn run(mut v: Vec[i64], i: i64) -> i64 {
+    fill(mut v)
+    let a = v[0]
+    let b = v[clamp(i, v)]
+    let c = at(clamp(-1, v), v)
+    let d = v.pop()
+    a + b + c + d
+}
+struct Cursor { items: Vec[i64], idx: i64 }
+impl Cursor {
+    fn append(self.{mut items, idx}) requires self.idx == 0
+        ensures self.items.len() > self.idx { self.items.push(7) }
+}
+fn project(mut c: Cursor) -> i64 {
+    c.idx = 0
+    c.append()
+    at(c.idx, c.items)
+}
+fn one() -> i64 ensures result == 1 { 1 }
+fn two() -> i64 ensures result == 2 { 2 }
+fn ordered(a: i64, b: i64) requires a < b {}
+fn main() {
+    var v = Vec[i64].new()
+    assert(run(mut v, 7) == 44, "contracts")
+    var c = Cursor { items: v, idx: 8 }
+    assert(project(mut c) == 7, "projection")
+    ordered(one(), two())
+}

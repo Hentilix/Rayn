@@ -1,0 +1,10 @@
+// EXPECT_ERROR: live must
+must struct File {}
+impl File { fn close(take self) {} }
+enum Err { E }
+fn f(ok: bool) throws Err {
+    let file = File {}
+    check ok else throw .E
+    file.close()
+}
+fn main() {}

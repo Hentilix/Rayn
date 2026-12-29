@@ -1,0 +1,3 @@
+// EXPECT_ERROR: postcondition not proved
+fn f(v: Vec[i64]) -> i64 ensures result < v.len() { v.len() }
+fn main() {}

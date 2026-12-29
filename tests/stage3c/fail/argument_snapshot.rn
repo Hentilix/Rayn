@@ -1,0 +1,10 @@
+// EXPECT_ERROR: precondition not proved
+fn fill(mut v: Vec[i64]) -> i64 ensures v.len() > 0 ensures result == 0 {
+    v.push(1)
+    0
+}
+fn get(v: Vec[i64], i: i64) -> i64 requires i >= 0 && i < v.len() { v[i] }
+fn main() {
+    var v = Vec[i64].new()
+    let x = get(v, fill(mut v))
+}

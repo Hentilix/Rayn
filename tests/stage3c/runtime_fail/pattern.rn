@@ -1,0 +1,20 @@
+// EXPECT_ERROR: index out of bounds
+struct Box { data: Vec[i64] }
+enum Entry { B(Box) }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    var entries = Vec[Entry].new()
+    entries.push(.B(Box { data: v }))
+    v.clear()
+    entries.push(.B(Box { data: v }))
+    for i in 0..entries.len() {
+        let e = entries[i]
+        match e {
+            .B(b) => {
+                if i > 0 { let x = b.data[0] }
+                check b.data.len() > i else break
+            }
+        }
+    }
+}

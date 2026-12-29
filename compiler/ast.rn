@@ -7,7 +7,7 @@ pub enum NodeKind {
     Use, Impl, Fn, Field, Variant, Param, Type, Name, Literal, Dot,
     Call, Index, Init, Arg, Binary, Unary, Block, Let, Assign, If, Match,
     Arm, While, For, Return, Break, Continue, Builtin, Ref, Borrow, Proj,
-    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero
+    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract
 }
 
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.
@@ -19,6 +19,8 @@ pub struct Node {
     pub module: i64, pub ty: i64, pub sym: i64, pub owner: i64, pub base: i64, pub scope: i64,
     pub index: i64, pub state: i64, pub size: i64, pub align: i64,
     pub eff_kind: i64, pub effs: i64, pub throws: i64, pub arms: i64,
+    // proof bits: bounds 1, nonzero 2, safe signed division 4, no signed wrap 8.
+    pub req: i64, pub ens: i64, pub proof: i64,
     pub ir: str, pub addr: str, pub copy_fn: str
 }
 
@@ -45,7 +47,7 @@ impl Program {
             is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
             module: -1, ty: -1, sym: -1, owner: -1, base: -1, scope: -1,
             index: 0, state: 0, size: 0, align: 1,
-            eff_kind: 0, effs: -1, throws: -1, arms: -1, ir: "", addr: "", copy_fn: "" })
+            eff_kind: 0, effs: -1, throws: -1, arms: -1, req: -1, ens: -1, proof: 0, ir: "", addr: "", copy_fn: "" })
         self.nodes.len() - 1
     }
 

@@ -1,0 +1,5 @@
+// EXPECT_ERROR: cannot use consumed must parameter in ensures
+must struct File { id: i64 }
+impl File { fn close(take self) {} }
+fn consume(take f: File) ensures f.id >= 0 { f.close() }
+fn main() {}

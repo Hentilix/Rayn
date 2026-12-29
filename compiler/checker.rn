@@ -1,7 +1,7 @@
 use diag.{diagnostic}
 use ast.{Program, NodeKind, precedence}
 
-struct Checker { locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
+struct Checker { contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
 
 fn scalar(mut p: Program, k: NodeKind, s: str, ir: str, size: i64) -> i64 {
     let t = p.add(k, 0, 1, 1, s)
@@ -425,6 +425,7 @@ fn declare(mut p: Program) {
         (p.nodes[f].ty != p.unit && p.nodes[f].ty != p.integer) {
         panic(diagnostic(p.modules[0].path, 1, 1, "expected fn main() or fn main() -> i64"))
     }
+    if p.nodes[f].req >= 0 { panic(p.error(f, "main cannot declare requires")) }
     if p.nodes[f].eff_kind != 0 { panic(p.error(f, "main cannot declare effects")) }
     p.entry = f
 }
@@ -650,6 +651,9 @@ impl Checker {
         if p.nodes[x].k != .Name { return self.value(mut p, x, -1) }
         let sym = self.local(mut p, p.nodes[x].s)
         if sym < 0 { panic(p.error(x, "unknown variable '" + p.nodes[x].s + "'")) }
+        if self.contract && self.post && p.nodes[sym].take && p.nodes[p.nodes[sym].ty].is_must {
+            panic(p.error(x, "cannot use consumed must parameter in ensures"))
+        }
         p.nodes[x].base = sym
         p.nodes[x].sym = sym
         p.nodes[x].ty = p.nodes[sym].ty
@@ -866,6 +870,13 @@ impl Checker {
         let n = p.nodes[x]
         let callee = p.nodes[n.a]
         let s = callee.s
+        if self.contract {
+            var arg = n.list
+            while arg >= 0 {
+                if p.nodes[arg].writable || p.nodes[arg].take { panic(p.error(arg, "impure expression in contract")) }
+                arg = p.nodes[arg].next
+            }
+        }
         var f = -1
         var receiver = -1
         if callee.k == .Name {
@@ -918,6 +929,9 @@ impl Checker {
             panic(p.error(n.a, "unknown function '" + s + "'"))
         }
         let fn_node = p.nodes[f]
+        if self.contract && (fn_node.k != .Builtin || (s != "len" && s != "from" && s != "truncate")) {
+            panic(p.error(x, "impure expression in contract"))
+        }
         if fn_node.k == .EffectOp {
             self.require_effect(mut p, x, fn_node.owner, 1 << (fn_node.eff_kind - 1), f)
         }
@@ -1145,7 +1159,17 @@ impl Checker {
         let a = n.a
         let b = n.b
         let save = self.locals
+        if self.contract && n.k != .Name && n.k != .Literal && n.k != .Dot &&
+            n.k != .Unary && n.k != .Binary && n.k != .Call {
+            panic(p.error(x, "impure expression in contract"))
+        }
         match n.k {
+            .Check => {
+                self.value(mut p, a, p.boolean)
+                let t = self.check(mut p, b, p.unit)
+                if t != p.never { panic(p.error(x, "check else branch must diverge")) }
+                if p.nodes[a].ty == p.never { p.never } else { p.unit }
+            }
             .Handle => self.check_handler(mut p, x, want)
             .Sim => self.check_handler(mut p, x, want)
             .Try => {
@@ -2120,6 +2144,14 @@ impl Flow {
                 else { self.returned(mut p, x, Vec[Origin].new()) }
                 self.state.reachable = false
             }
+            .Check => {
+                self.walk(mut p, n.a, .Read)
+                let entry = self.state
+                self.depth += 1
+                self.walk(mut p, n.b, .Discard)
+                self.leave(mut p, x)
+                self.state = entry
+            }
             .If => result = self.branch(mut p, x)
             .Match => result = self.branch(mut p, x)
             .While => self.loop(mut p, x)
@@ -2194,13 +2226,37 @@ pub fn check_program(mut p: Program) {
     declare(mut p)
     primitives(mut p)
     for f in p.functions {
-        var checker = Checker { locals: -1, current: f, loops: 0, handler: -1, arm: -1, sync: false, boundary: false }
+        var checker = Checker { contract: true, post: false, locals: -1, current: f, loops: 0, handler: -1, arm: -1, sync: false, boundary: false }
         var i = p.nodes[f].list
         while i >= 0 {
             checker.bind(mut p, i, p.nodes[i].ty)
             i = p.nodes[i].next
         }
-        checker.check(mut p, p.nodes[f].b, p.nodes[f].ty)
+        let fn_node = p.nodes[f]
+        var c = fn_node.req
+        while c >= 0 {
+            checker.value(mut p, p.nodes[c].a, p.boolean)
+            c = p.nodes[c].next
+        }
+        c = fn_node.ens
+        if c >= 0 {
+            if checker.local(mut p, "result") >= 0 { panic(p.error(f, "parameter 'result' conflicts with ensures")) }
+            let save = checker.locals
+            var result = -1
+            if fn_node.ty != p.unit && fn_node.ty != p.never {
+                result = p.add(.Param, fn_node.file, fn_node.line, fn_node.col, "result")
+                checker.bind(mut p, result, fn_node.ty)
+            }
+            checker.post = true
+            while c >= 0 {
+                p.nodes[c].sym = result
+                checker.value(mut p, p.nodes[c].a, p.boolean)
+                c = p.nodes[c].next
+            }
+            checker.locals = save
+        }
+        checker.contract = false
+        checker.check(mut p, fn_node.b, fn_node.ty)
         check_flow(mut p, f)
     }
     p.raw_ptr = scalar(mut p, .Ptr, "RawPtr", "ptr", 8)

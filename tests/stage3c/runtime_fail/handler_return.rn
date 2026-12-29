@@ -1,0 +1,23 @@
+// EXPECT_ERROR: index out of bounds
+struct Box { data: Vec[i64] }
+effect E { sync noop() }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    var entries = Vec[Box].new()
+    entries.push(Box { data: v })
+    v.clear()
+    entries.push(Box { data: v })
+    for i in 0..entries.len() {
+        let e = entries[i]
+        handle {
+            e
+        } with {
+            E.noop() => {}
+            return(b) => {
+                if i > 0 { let x = b.data[0] }
+                check b.data.len() > i else panic("unexpected")
+            }
+        }
+    }
+}

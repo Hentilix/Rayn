@@ -1,0 +1,3 @@
+// EXPECT_ERROR: parameter 'result' conflicts with ensures
+fn f(result: i64) ensures true {}
+fn main() {}

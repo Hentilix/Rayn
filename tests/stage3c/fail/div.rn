@@ -1,0 +1,4 @@
+// EXPECT_ERROR: precondition not proved
+fn inv(d: i64) -> i64 requires d != 0 { 1 / d }
+fn g(d: i64) { inv(d) }
+fn main() {}

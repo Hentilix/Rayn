@@ -249,12 +249,14 @@ impl Emitter {
         self.three(0x0f, 0x90 + cc, 0xc0)
         self.extend()
     }
-    fn divide(mut self, rem: bool, byte: bool) {
-        self.three(0x48, 0x85, 0xc9)
-        self.guard(5, "division by zero")
+    fn divide(mut self, rem: bool, byte: bool, proof: i64) {
+        if (proof & 2) == 0 {
+            self.three(0x48, 0x85, 0xc9)
+            self.guard(5, "division by zero")
+        }
         let normal = self.label()
         let end = self.label()
-        if !byte {
+        if !byte && (proof & 4) == 0 {
             self.imm(2, -9223372036854775808)
             self.three(0x48, 0x39, 0xd0)
             self.jcc(5, normal)
@@ -277,7 +279,7 @@ impl Emitter {
         self.load(argreg(k), off)
         self.load(argreg(k + 1), off + 8)
     }
-    fn operation(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64) -> i64 {
+    fn operation(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64, proof: i64) -> i64 {
         if t == p.string {
             self.strargs(a, 0)
             self.strargs(b, 2)
@@ -298,8 +300,8 @@ impl Emitter {
             "+" => self.three(0x48, 0x01, 0xc8)
             "-" => self.three(0x48, 0x29, 0xc8)
             "*" => { self.two(0x48, 0x0f); self.two(0xaf, 0xc1) }
-            "/" => self.divide(false, byte)
-            "%" => self.divide(true, byte)
+            "/" => self.divide(false, byte, proof)
+            "%" => self.divide(true, byte, proof)
             "&" => self.three(0x48, 0x21, 0xc8)
             "|" => self.three(0x48, 0x09, 0xc8)
             "^" => self.three(0x48, 0x31, 0xc8)
@@ -435,9 +437,11 @@ impl Emitter {
         self.word(size)
         self.mem(0x03, 0, 7, 0)
     }
-    fn element(mut self, size: i64) {
-        self.mem(0x3b, 1, 7, 8)
-        self.guard(2, "index out of bounds")
+    fn element(mut self, size: i64, proven: bool) {
+        if !proven {
+            self.mem(0x3b, 1, 7, 8)
+            self.guard(2, "index out of bounds")
+        }
         self.item(size)
     }
     fn read(mut self, mut p: Program, t: i64) -> i64 {
@@ -500,7 +504,7 @@ impl Emitter {
                 self.lea(7, obj)
                 self.load(1, index)
             }
-            self.element(p.nodes[p.nodes[ty].a].size)
+            self.element(p.nodes[p.nodes[ty].a].size, (n.proof & 1) != 0)
         } else {
             let v = self.generate(mut p, x)
             if !self.terminated { self.lea(0, v) }
@@ -546,7 +550,7 @@ impl Emitter {
         }
         if s == "get" || s == "set" {
             self.load(1, a)
-            self.element(size)
+            self.element(size, (n.proof & 1) != 0)
             if s == "get" { return self.read(mut p, elem) }
             let dest = self.save()
             self.own(mut p, elem, b)
@@ -558,7 +562,7 @@ impl Emitter {
         } else if s == "pop" {
             self.mem(0x8b, 1, 7, 8)
             self.three(0x48, 0xff, 0xc9)
-            self.element(size)
+            self.element(size, (n.proof & 1) != 0)
             self.mem(0x89, 1, 7, 8)
             return self.read(mut p, elem)
         } else {
@@ -609,7 +613,7 @@ impl Emitter {
         if s == "byte_at" {
             self.lea(7, v)
             self.load(1, a)
-            self.element(1)
+            self.element(1, (n.proof & 1) != 0)
             return self.read(mut p, p.byte)
         }
         if s == "slice" {
@@ -821,7 +825,7 @@ impl Emitter {
                     }
                 } else if p.nodes[arm.a].k != .Name {
                     let pat = self.generate(mut p, arm.a)
-                    self.test(self.operation(mut p, "==", p.nodes[n.a].ty, v, pat))
+                    self.test(self.operation(mut p, "==", p.nodes[n.a].ty, v, pat, 0))
                     self.jcc(4, next)
                 }
                 if self.arm(mut p, arm.b, n.ty, dest, end) { reaches = true }
@@ -870,7 +874,7 @@ impl Emitter {
             if n.b >= 0 { self.local_off[x] = index }
             else {
                 self.lea(7, v)
-                self.element(p.nodes[n.ty].size)
+                self.element(p.nodes[n.ty].size, (n.proof & 1) != 0)
                 self.local_off[x] = self.read(mut p, n.ty)
             }
         }
@@ -1001,7 +1005,7 @@ impl Emitter {
                 }
                 let b = self.generate(mut p, n.b)
                 if self.terminated { return 0 }
-                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b)
+                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b, n.proof)
             }
             .Assign => {
                 self.indices(mut p, n.a)
@@ -1011,7 +1015,7 @@ impl Emitter {
                 if n.s != "=" { old = self.generate(mut p, n.a) }
                 var v = self.generate(mut p, n.b)
                 if self.terminated { return 0 }
-                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v) }
+                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof) }
                 self.address(mut p, n.a)
                 if p.nodes[u].copy_fn != "" {
                     let ptr = self.save()
@@ -1019,6 +1023,15 @@ impl Emitter {
                     self.load(0, ptr)
                 }
                 self.write(mut p, u, v)
+            }
+            .Check => {
+                let test = self.generate(mut p, n.a)
+                if self.terminated { return 0 }
+                let pass = self.label()
+                self.test(test)
+                self.jcc(5, pass)
+                self.generate(mut p, n.b)
+                self.bind(pass)
             }
             .If => return self.selection(mut p, n)
             .Match => return self.selection(mut p, n)

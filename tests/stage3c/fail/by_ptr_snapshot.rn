@@ -1,0 +1,10 @@
+// EXPECT_ERROR: precondition not proved
+fn set_one(mut x: i64) -> i64 ensures x == 1 { x = 1; 0 }
+fn positive(a: i64, y: i64) -> ref i64 of (a) requires a > 0 {
+    let z = 10 / a
+    ref a
+}
+fn main() {
+    var x = 0
+    let r = positive(x + 0, set_one(mut x)) + 0
+}

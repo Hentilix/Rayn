@@ -1,0 +1,4 @@
+// EXPECT_ERROR: precondition not proved
+fn at(v: Vec[i64], i: i64) -> i64 requires i >= 0 && i < v.len() { v[i] }
+fn g(v: Vec[i64], i: i64) { at(v, i) }
+fn main() {}

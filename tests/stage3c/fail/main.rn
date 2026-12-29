@@ -1,0 +1,2 @@
+// EXPECT_ERROR: main cannot declare requires
+fn main() requires true {}

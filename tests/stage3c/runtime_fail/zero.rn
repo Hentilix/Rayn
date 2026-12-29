@@ -1,0 +1,5 @@
+// EXPECT_ERROR: division by zero
+fn div(d: i64) -> i64 { 2 / d }
+fn main() {
+    let q = div(0)
+}

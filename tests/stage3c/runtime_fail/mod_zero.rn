@@ -1,0 +1,7 @@
+// EXPECT_ERROR: division by zero
+fn rem(d: i64) -> i64 {
+    var n = 10
+    n %= d
+    n
+}
+fn main() { let x = rem(0) }

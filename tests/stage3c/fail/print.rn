@@ -1,0 +1,3 @@
+// EXPECT_ERROR: impure expression in contract
+fn f() requires println("x") {}
+fn main() {}

@@ -1,0 +1,5 @@
+// EXPECT_ERROR: division overflow
+fn div(d: i64) -> i64 requires d != 0 { (-9223372036854775808) / d }
+fn main() {
+    let q = div(-1)
+}

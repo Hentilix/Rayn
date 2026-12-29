@@ -1,0 +1,27 @@
+// EXPECT: 70
+enum Err { Oob }
+fn checked(v: Vec[i64], i: i64) -> i64 throws Err {
+    check i >= 0 && i < v.len() else throw .Oob
+    v[i]
+}
+fn quotient(a: i64, d: i64) -> i64 requires d > 0 { a / d }
+fn sum(mut v: Vec[i64], s: str) -> i64 {
+    var total = 0
+    for i in 0..v.len() {
+        v.set(i, v.get(i))
+        total += v[i]
+    }
+    var i = 0
+    while i < v.len() {
+        total += v[i]
+        i += 1
+    }
+    for j in 0..s.len() { total += i64.from(s.byte_at(j)) }
+    total
+}
+fn main() {
+    var v = Vec[i64].new()
+    v.push(2)
+    let a = handle { checked(v, 0)? } with { throw(e) => 0 }
+    println(i64_to_str(sum(mut v, "A") + quotient(a, 2)))
+}

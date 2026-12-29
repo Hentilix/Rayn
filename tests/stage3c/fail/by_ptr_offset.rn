@@ -1,0 +1,9 @@
+// EXPECT_ERROR: precondition not proved
+fn positive(a: i64) -> ref i64 of (a) requires a > 0 {
+    let z = 10 / a
+    ref a
+}
+fn main() {
+    let x = 1
+    let r = positive(x - 1) + 0
+}

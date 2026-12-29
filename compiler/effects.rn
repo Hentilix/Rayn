@@ -236,7 +236,9 @@ impl Lower {
         if n.k == .Dot { return dot(mut p, a, n.sym) }
         let i = self.expr(mut p, n.b)
         if i < 0 { return -1 }
-        node(mut p, .Index, p.nodes[p.unwrap_ref(p.nodes[a].ty)].a, a, i)
+        let item = node(mut p, .Index, p.nodes[p.unwrap_ref(p.nodes[a].ty)].a, a, i)
+        p.nodes[item].proof = n.proof
+        item
     }
     fn expr(mut self, mut p: Program, x: i64) -> i64 {
         let n = p.nodes[x]
@@ -284,7 +286,10 @@ impl Lower {
                 let old = if n.s == "=" { -1 } else { self.snapshot(mut p, dest) }
                 var v = self.expr(mut p, n.b)
                 if v < 0 { return -1 }
-                if old >= 0 { v = binary(mut p, old, n.s.slice(0, 1), v) }
+                if old >= 0 {
+                    v = binary(mut p, old, n.s.slice(0, 1), v)
+                    p.nodes[v].proof = n.proof
+                }
                 self.put(mut p, dest, v)
             }
             .Unary => {
@@ -321,6 +326,14 @@ impl Lower {
                     i = p.nodes[i].next
                 }
                 return self.snapshot(mut p, x)
+            }
+            .Check => {
+                let test = self.expr(mut p, n.a)
+                if test < 0 { return -1 }
+                let pass = self.label(mut p)
+                self.branch(mut p, test, pass)
+                self.expr(mut p, n.b)
+                self.b = pass
             }
             .If => {
                 let test = self.expr(mut p, n.a)
@@ -426,11 +439,14 @@ impl Lower {
             step = self.label(mut p)
             self.b = step
             if n.inclusive { self.branch(mut p, binary(mut p, index, "==", limit), done) }
-            self.put(mut p, index, binary(mut p, index, "+", num(mut p, 1)))
+            let inc = binary(mut p, index, "+", num(mut p, 1))
+            p.nodes[inc].proof = n.proof & 8
+            self.put(mut p, index, inc)
             self.jump(mut p, test)
             self.b = test
             self.branch(mut p, binary(mut p, index, if n.inclusive { "<=" } else { "<" }, limit), body)
             let item = if n.b >= 0 { index } else { node(mut p, .Index, n.ty, v, index) }
+            if n.b < 0 { p.nodes[item].proof = n.proof & 1 }
             let dest = self.slot(mut p, n.ty)
             assign(mut p, body, dest, item)
             self.bind(x, dest)
@@ -449,6 +465,7 @@ impl Lower {
         let n = p.nodes[x]
         let f = p.nodes[n.sym]
         let c = call(mut p, n.sym)
+        p.nodes[c].proof = n.proof
         var formal = f.list
         if n.b >= 0 {
             var place = false

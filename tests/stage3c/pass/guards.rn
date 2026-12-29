@@ -1,0 +1,25 @@
+enum Err { Oob }
+fn read(i: i64, v: Vec[i64]) -> i64 throws Err
+    ensures result >= 0 {
+    check i >= 0 && i < v.len()
+    else throw .Oob
+    let x = v[i]
+    check x >= 0 else { throw .Oob }
+    x
+}
+fn divide(n: i64, d: i64) -> i64 {
+    check d != 0 else return -1
+    n / d
+}
+fn main() {
+    var v = Vec[i64].new()
+    v.push(17)
+    var sum = 0
+    for i in 0..5 {
+        check i != 1 else continue
+        check i < 3 else break
+        let n = handle { read(i, v)? } with { throw(e) => 2 }
+        sum += n
+    }
+    assert(sum == 19 && divide(6, 0) == -1 && divide(6, 2) == 3, "check control")
+}

@@ -1,0 +1,9 @@
+fn above(x: i64, y: i64) -> i64 requires x < y ensures result <= y { x + 1 }
+fn below(x: i64, y: i64) -> i64 requires x > y ensures result >= y { x - 1 }
+fn d(x: i64) -> i64 requires x != 0 { 4 / x }
+fn wrap(x: i64) -> i64 { x + 1 }
+fn main() {
+    assert(wrap(9223372036854775807) == -9223372036854775808, "wrap")
+    assert(above(1, 2) == 2 && below(2, 1) == 1, "relative")
+    assert(d(-1) == -4, "division")
+}

@@ -1,0 +1,15 @@
+// EXPECT: -8
+fn pick(a: i64, positive: bool) -> i64 {
+    var d = 0
+    if positive { d = 1 } else { d = -1 }
+    var q = a
+    q /= d
+    q
+}
+fn valid(v: Vec[i64], i: i64) -> bool { i >= 0 && i < v.len() && v[i] > 0 }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(8)
+    let n = v.pop()
+    println(i64_to_str(pick(n, valid(v, 0))))
+}

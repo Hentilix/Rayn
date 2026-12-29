@@ -1,0 +1,3 @@
+// EXPECT_ERROR: precondition not proved
+fn needs(ok: bool) requires ok {}
+fn main() { needs(false) }

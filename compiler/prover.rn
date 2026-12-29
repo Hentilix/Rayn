@@ -1,0 +1,870 @@
+use ast.{Program, NodeKind, precedence}
+
+// M[i,j] is an upper bound on v[i] - v[j]. Slot zero is the constant 0.
+fn dbm_max() -> i64 { 1000000000000000000 }
+fn dbm_inf() -> i64 { 4000000000000000000 }
+fn max_vars() -> i64 { 48 }
+fn dbm_add(a: i64, b: i64) -> i64 {
+    let inf = dbm_inf()
+    if a == inf || b == inf || a + b >= inf { return inf }
+    if a + b < -inf { return -inf }
+    a + b
+}
+
+struct Neq { a: i64, b: i64, c: i64 }
+struct Dbm { n: i64, m: Vec[i64], neq: Vec[Neq], bottom: bool }
+
+fn empty(n: i64) -> Dbm {
+    var d = Dbm { n: n, m: Vec.new(), neq: Vec.new(), bottom: n == 0 }
+    for i in 0..n {
+        for j in 0..n { d.m.push(if i == j { 0 } else { dbm_inf() }) }
+    }
+    d
+}
+
+impl Dbm {
+    fn get(mut self, a: i64, b: i64) -> i64 { self.m[a * self.n + b] }
+    fn proves_ne(mut self, a: i64, b: i64, c: i64) -> bool {
+        if self.get(a, b) < c || self.get(b, a) < -c { return true }
+        for e in self.neq {
+            if (e.a == a && e.b == b && e.c == c) || (e.a == b && e.b == a && e.c == -c) { return true }
+        }
+        false
+    }
+    fn exclude(mut self, a: i64, b: i64, c: i64) {
+        if self.get(a, b) <= c && self.get(b, a) <= -c { self.bottom = true }
+        else if self.neq.len() < 32 && !self.proves_ne(a, b, c) {
+            self.neq.push(Neq { a: a, b: b, c: c })
+        }
+    }
+    fn tighten(mut self, u: i64, v: i64, c: i64) {
+        if self.bottom || self.get(u, v) <= c { return }
+        if self.get(v, u) < -c { self.bottom = true; return }
+        // Every new shortest path uses the new edge exactly once.
+        let n = self.n
+        for i in 0..n {
+            let left = dbm_add(self.m[i*n + u], c)
+            if left >= self.m[i*n + v] { continue }
+            for j in 0..n {
+                let bound = dbm_add(left, self.m[v*n + j])
+                if bound < self.m[i*n + j] { self.m[i*n + j] = bound }
+            }
+        }
+        for e in self.neq {
+            if self.get(e.a, e.b) <= e.c && self.get(e.b, e.a) <= -e.c { self.bottom = true }
+        }
+    }
+    fn constrain(mut self, op: str, a: LinearExpr, b: LinearExpr, yes: bool) {
+        if self.bottom || a.v < 0 || b.v < 0 { return }
+        let c = b.c - a.c
+        if op == "==" || op == "!=" {
+            if (op == "==") == yes {
+                self.tighten(a.v, b.v, c)
+                self.tighten(b.v, a.v, -c)
+            } else { self.exclude(a.v, b.v, c) }
+        } else {
+            let strict = (op == "<" || op == ">") == yes
+            let k = if strict { 1 } else { 0 }
+            if (op == "<" || op == "<=") == yes { self.tighten(a.v, b.v, c - k) }
+            else { self.tighten(b.v, a.v, -c - k) }
+        }
+    }
+    fn forget(mut self, x: i64, length: bool) {
+        let n = self.n
+        for i in 0..n {
+            self.m[x*n + i] = dbm_inf()
+            self.m[i*n + x] = if length { self.m[i*n] } else { dbm_inf() }
+        }
+        self.m[x*n + x] = 0
+        var count = 0
+        for e in self.neq {
+            if e.a != x && e.b != x {
+                self.neq[count] = e
+                count += 1
+            }
+        }
+        while self.neq.len() > count { self.neq.pop() }
+    }
+    // All finite absolute bounds plus an offset fit in i64. A relative
+    // bound against any other i64 also witnesses room for the shift.
+    fn safe(mut self, x: i64, c: i64) -> bool {
+        if c == 0 { return true }
+        if c > 0 && self.get(x, 0) < dbm_inf() { return true }
+        if c < 0 && self.get(0, x) < dbm_inf() { return true }
+        for i in 1..self.n {
+            if c > 0 && self.get(x, i) <= -c { return true }
+            if c < 0 && self.get(i, x) <= c { return true }
+        }
+        false
+    }
+    fn assign_shift(mut self, x: i64, c: i64) {
+        let n = self.n
+        for i in 0..n {
+            if i != x {
+                self.m[x*n+i] = dbm_add(self.m[x*n+i], c)
+                self.m[i*n+x] = dbm_add(self.m[i*n+x], -c)
+            }
+        }
+        var i = 0
+        while i < self.neq.len() {
+            let e = self.neq[i]
+            let k = if e.a == x { e.c + c } else if e.b == x { e.c - c } else { e.c }
+            if k >= dbm_inf() || k <= -dbm_inf() {
+                let last = self.neq.pop()
+                if i < self.neq.len() { self.neq[i] = last }
+            }
+            else { self.neq[i].c = k; i += 1 }
+        }
+    }
+}
+
+struct Slot { sym: i64, field: i64, length: bool, epoch: i64 }
+// A negative slot denotes an unsupported expression. Epochs invalidate
+// saved operands when a later subexpression writes the same place.
+struct LinearExpr { v: i64, c: i64, epoch: i64 }
+fn unknown() -> LinearExpr { LinearExpr { v: -1, c: 0, epoch: 0 } }
+fn number(c: i64) -> LinearExpr { LinearExpr { v: 0, c: c, epoch: 0 } }
+struct Binding { sym: i64, field: i64, value: LinearExpr, address: bool, saved: i64 }
+struct Prover {
+    f: i64, slots: Vec[Slot], states: Vec[Dbm], depth: i64, d: i64, marking: bool, clock: i64,
+    bindings: Vec[Binding], contract: bool, deferred: bool, handler: i64,
+    back: i64, out: i64
+}
+
+fn length_type(mut p: Program, t: i64) -> bool { t == p.string || p.nodes[t].k == .Vector }
+
+impl Prover {
+    // Stage 0 Vec assignment deep-copies and does not reclaim old storage.
+    // Reuse one matrix per live branch, with stack lifetime per split.
+    fn reserve(mut self) -> i64 {
+        let i = self.depth
+        if i == self.states.len() { self.states.push(empty(self.slots.len())) }
+        self.states[i].bottom = true
+        self.depth += 1
+        i
+    }
+    fn copy_state(mut self, dst: i64, src: i64) {
+        self.states[dst].bottom = self.states[src].bottom
+        if self.states[src].bottom { return }
+        self.states[dst].neq = self.states[src].neq
+        for i in 0..self.states[src].m.len() {
+            self.states[dst].m[i] = self.states[src].m[i]
+        }
+    }
+    fn save(mut self) -> i64 {
+        let i = self.reserve()
+        self.copy_state(i, self.d)
+        i
+    }
+    // Join into the current state. Widen only entries that weakened.
+    fn merge(mut self, dst: i64, src: i64, widen: bool) -> bool {
+        if self.states[src].bottom { return false }
+        if self.states[dst].bottom { self.copy_state(dst, src); return true }
+        let old = self.states[dst].neq
+        var common = Vec[Neq].new()
+        for e in old {
+            if self.states[src].proves_ne(e.a, e.b, e.c) { common.push(e) }
+        }
+        var changed = common.len() != old.len()
+        if !widen {
+            for e in self.states[src].neq {
+                if self.states[dst].proves_ne(e.a, e.b, e.c) { common.push(e) }
+            }
+            for i in 1..self.states[dst].n {
+                if self.states[dst].proves_ne(i, 0, 0) && self.states[src].proves_ne(i, 0, 0) {
+                    common.push(Neq { a: i, b: 0, c: 0 })
+                }
+            }
+        }
+        for i in 0..self.states[dst].m.len() {
+            if self.states[src].m[i] > self.states[dst].m[i] {
+                changed = true
+                self.states[dst].m[i] = if widen { dbm_inf() } else { self.states[src].m[i] }
+            }
+        }
+        self.states[dst].neq.clear()
+        for e in common { self.states[dst].exclude(e.a, e.b, e.c) }
+        changed
+    }
+
+    fn slot(mut self, sym: i64, field: i64) -> i64 {
+        for i in 1..self.slots.len() {
+            if self.slots[i].sym == sym && self.slots[i].field == field { return i }
+        }
+        -1
+    }
+    fn add(mut self, sym: i64, field: i64, length: bool) {
+        if self.slots.len() < max_vars() && self.slot(sym, field) < 0 {
+            self.slots.push(Slot { sym: sym, field: field, length: length, epoch: 0 })
+        }
+    }
+    fn collect(mut self, mut p: Program, x: i64, t: i64) {
+        if t < 0 { return }
+        let ty = p.unwrap_ref(t)
+        if ty == p.integer || ty == p.boolean || length_type(mut p, ty) { self.add(x, -1, length_type(mut p, ty)) }
+    }
+    fn fields(mut self, mut p: Program, x: i64, ty: i64) {
+        if p.nodes[ty].k == .Struct {
+            var i = p.nodes[ty].list
+            while i >= 0 {
+                let u = p.nodes[i].ty
+                if u == p.integer || u == p.boolean || length_type(mut p, u) { self.add(x, i, length_type(mut p, u)) }
+                i = p.nodes[i].next
+            }
+        }
+    }
+    fn value(mut self, v: i64) -> LinearExpr {
+        if v < 0 { return unknown() }
+        LinearExpr { v: v, c: 0, epoch: self.slots[v].epoch }
+    }
+    fn fresh(mut self, e: LinearExpr) -> bool { e.v >= 0 && self.slots[e.v].epoch == e.epoch }
+    fn write(mut self, x: i64) {
+        self.clock += 1
+        self.slots[x].epoch = self.clock
+    }
+    fn forget(mut self, x: i64) {
+        if x <= 0 || self.states[self.d].bottom { return }
+        self.write(x)
+        self.states[self.d].forget(x, self.slots[x].length)
+    }
+    fn invalidate(mut self, sym: i64, field: i64) {
+        for i in 1..self.slots.len() {
+            if self.slots[i].sym == sym && (field < 0 || self.slots[i].field == field) { self.forget(i) }
+        }
+    }
+    fn assign_linear(mut self, x: i64, e: LinearExpr) {
+        if x <= 0 || self.states[self.d].bottom { return }
+        if !self.fresh(e) || !self.states[self.d].safe(e.v, e.c) { self.forget(x); return }
+        if x == e.v {
+            self.write(x)
+            self.states[self.d].assign_shift(x, e.c)
+            if self.slots[x].length { self.states[self.d].tighten(0, x, 0) }
+        } else {
+            let nonzero = self.states[self.d].proves_ne(e.v, 0, -e.c)
+            self.forget(x)
+            self.states[self.d].tighten(x, e.v, e.c)
+            self.states[self.d].tighten(e.v, x, -e.c)
+            if nonzero { self.states[self.d].exclude(x, 0, 0) }
+        }
+    }
+    fn mark(mut self, mut p: Program, x: i64, bits: i64) {
+        if self.marking && !self.contract && !self.states[self.d].bottom { p.nodes[x].proof = p.nodes[x].proof | bits }
+    }
+    fn lookup(mut self, sym: i64, field: i64) -> LinearExpr {
+        if self.contract && self.bindings.len() > 0 {
+            for b in self.bindings {
+                if b.sym == sym && b.field == field {
+                    if b.address { return self.value(b.value.v) }
+                    if self.fresh(b.value) { return b.value }
+                    return self.value(b.saved)
+                }
+            }
+            return unknown()
+        }
+        self.value(self.slot(sym, field))
+    }
+    fn place(mut self, mut p: Program, x: i64) -> LinearExpr {
+        let n = p.nodes[x]
+        if n.k == .Name { return self.lookup(n.sym, -1) }
+        if n.k == .Dot && n.a >= 0 && p.nodes[n.a].k == .Name { return self.lookup(p.nodes[n.a].sym, n.sym) }
+        unknown()
+    }
+    fn bounds(mut self, i: LinearExpr, len: LinearExpr) -> bool {
+        self.fresh(i) && self.fresh(len) && self.states[self.d].get(0, i.v) <= i.c && self.states[self.d].get(i.v, len.v) < len.c - i.c
+    }
+    fn operation(mut self, mut p: Program, x: i64, op: str, left: LinearExpr, right: LinearExpr) -> LinearExpr {
+        if p.nodes[p.nodes[x].a].ty != p.integer { return unknown() }
+        if op == "/" || op == "%" {
+            if self.fresh(right) && self.states[self.d].proves_ne(right.v, 0, -right.c) { self.mark(mut p, x, 2) }
+            if (self.fresh(right) && self.states[self.d].proves_ne(right.v, 0, -1 - right.c)) ||
+                (self.fresh(left) && self.states[self.d].get(0, left.v) < dbm_inf()) { self.mark(mut p, x, 4) }
+            return unknown()
+        }
+        if (op != "+" && op != "-") || !self.fresh(left) || !self.fresh(right) { return unknown() }
+        var a = left
+        var b = right
+        if op == "+" && a.v == 0 { a = right; b = left }
+        if op == "-" && a.v == b.v {
+            self.mark(mut p, x, 8)
+            let delta = a.c - b.c
+            if delta >= -dbm_max() && delta <= dbm_max() { return number(delta) }
+        }
+        if b.v != 0 { return unknown() }
+        let c = if op == "+" { a.c + b.c } else { a.c - b.c }
+        if c < -dbm_max() || c > dbm_max() || !self.states[self.d].safe(a.v, c) { return unknown() }
+        self.mark(mut p, x, 8)
+        a.c = c
+        a
+    }
+    // Split directly into the two destinations. Returning a DBM by value
+    // would deep-copy its entire matrix at every short-circuit operator.
+    fn eval_cond(mut self, mut p: Program, x: i64, no: i64) {
+        if self.states[self.d].bottom { self.states[no].bottom = true; return }
+        let n = p.nodes[x]
+        if n.k == .Literal {
+            if n.s == "true" { self.states[no].bottom = true }
+            else { self.copy_state(no, self.d); self.states[self.d].bottom = true }
+            return
+        }
+        if n.k == .Unary && n.s == "!" {
+            let yes = self.d
+            self.copy_state(no, yes)
+            self.d = no
+            self.eval_cond(mut p, n.a, yes)
+            self.d = yes
+            return
+        }
+        if n.k == .Binary {
+            if n.s == "&&" {
+                self.eval_cond(mut p, n.a, no)
+                let rhs = self.reserve()
+                self.eval_cond(mut p, n.b, rhs)
+                self.merge(no, rhs, false)
+                self.depth = rhs
+                return
+            }
+            if n.s == "||" {
+                let next = self.reserve()
+                self.eval_cond(mut p, n.a, next)
+                let yes = self.d
+                self.d = next
+                self.eval_cond(mut p, n.b, no)
+                self.d = yes
+                self.merge(yes, next, false)
+                self.depth = next
+                return
+            }
+            if precedence(n.s) == 3 {
+                let a = self.eval(mut p, n.a, false)
+                let b = self.eval(mut p, n.b, false)
+                self.copy_state(no, self.d)
+                let t = p.nodes[n.a].ty
+                if (t == p.integer || t == p.boolean) && self.fresh(a) && self.fresh(b) {
+                    self.states[no].constrain(n.s, a, b, false)
+                    self.states[self.d].constrain(n.s, a, b, true)
+                }
+                return
+            }
+        }
+        let e = self.eval(mut p, x, false)
+        self.copy_state(no, self.d)
+        if self.fresh(e) && n.ty == p.boolean {
+            self.states[no].constrain("==", e, number(0), true)
+            self.states[self.d].constrain("==", e, number(1), true)
+        }
+    }
+    fn clauses(mut self, mut p: Program, head: i64, site: i64, message: str) {
+        if head < 0 || self.states[self.d].bottom || (message != "" && !self.marking) { return }
+        self.contract = true
+        var c = head
+        while c >= 0 {
+            let no = self.reserve()
+            self.eval_cond(mut p, p.nodes[c].a, no)
+            if message != "" && !self.states[no].bottom { panic(p.error(site, message)) }
+            self.depth = no
+            c = p.nodes[c].next
+        }
+        self.contract = false
+    }
+    fn returned(mut self, mut p: Program, site: i64, value: LinearExpr) {
+        let c = p.nodes[self.f].ens
+        if c < 0 || !self.marking || self.states[self.d].bottom { return }
+        self.assign_linear(self.slot(p.nodes[c].sym, -1), value)
+        self.clauses(mut p, c, site, "postcondition not proved")
+    }
+    fn arm_writes(mut self, mut p: Program, arm: i64) {
+        var w = p.nodes[arm].effs
+        while w >= 0 {
+            self.invalidate(p.nodes[w].sym, p.nodes[w].owner)
+            w = p.nodes[w].next
+        }
+        var edge = p.nodes[arm].prov
+        while edge >= 0 {
+            self.arm_writes(mut p, p.nodes[edge].sym)
+            edge = p.nodes[edge].next
+        }
+    }
+    fn effect(mut self, mut p: Program, owner: i64, op: i64) {
+        var h = self.handler
+        while h >= 0 {
+            if p.nodes[h].k == .Sim && (owner == p.eff_clock || owner == p.eff_random) { return }
+            var i = p.nodes[h].arms
+            var found = false
+            while i >= 0 {
+                if p.nodes[i].owner == owner && (op < 0 || p.nodes[i].sym == op) {
+                    self.arm_writes(mut p, i)
+                    found = true
+                }
+                i = p.nodes[i].next
+            }
+            if found { return }
+            h = p.nodes[h].scope
+        }
+    }
+    fn builtin(mut self, mut p: Program, x: i64, receiver: LinearExpr, first: LinearExpr) -> LinearExpr {
+        let n = p.nodes[x]
+        let f = p.nodes[n.sym]
+        let s = f.s
+        if s == "new" { return number(0) }
+        if s == "len" { return receiver }
+        if s == "byte_at" || s == "get" || s == "set" {
+            if self.bounds(first, receiver) { self.mark(mut p, x, 1) }
+        }
+        let v = receiver.v
+        if v > 0 {
+            if s == "clear" { self.assign_linear(v, number(0)) }
+            if s == "push" {
+                // rn_vec_grow traps before the length can wrap.
+                self.write(v)
+                self.states[self.d].assign_shift(v, 1)
+                self.states[self.d].tighten(0, v, -1)
+            }
+            if s == "pop" {
+                if self.states[self.d].get(0, v) < 0 { self.mark(mut p, x, 1) }
+                self.states[self.d].tighten(0, v, -1)
+                self.write(v)
+                self.states[self.d].assign_shift(v, -1)
+            }
+        }
+        unknown()
+    }
+    fn bind_arg(mut self, mut p: Program, mut args: Vec[Binding], formal: i64, actual: i64, e: LinearExpr, arg: i64) {
+        let param = p.nodes[formal]
+        let ptr = param.writable || param.list >= 0
+        // A later argument can mutate the original after this value was
+        // copied. Writable parameters instead see the final place.
+        let saved = if ptr || arg < 0 { -1 } else { self.slot(arg, -1) }
+        self.assign_linear(saved, e)
+        args.push(Binding { sym: formal, field: -1, value: e, address: ptr, saved: saved })
+        let t = p.unwrap_ref(param.ty)
+        if p.nodes[t].k == .Struct && p.nodes[actual].k == .Name {
+            var i = p.nodes[t].list
+            while i >= 0 {
+                let v = self.slot(p.nodes[actual].sym, i)
+                args.push(Binding { sym: formal, field: i, value: self.value(v), address: ptr, saved: -1 })
+                i = p.nodes[i].next
+            }
+        }
+    }
+    fn invoke(mut self, mut p: Program, x: i64) -> LinearExpr {
+        let n = p.nodes[x]
+        let f = p.nodes[n.sym]
+        let contracts = f.req >= 0 || f.ens >= 0
+        var args = Vec[Binding].new()
+        var receiver = unknown()
+        var formal = f.list
+        if n.b >= 0 {
+            receiver = self.path(mut p, n.b)
+            if f.k == .Fn {
+                if contracts { self.bind_arg(mut p, mut args, formal, n.b, receiver, -1) }
+                formal = p.nodes[formal].next
+            }
+        }
+        var first = unknown()
+        var i = n.list
+        while i >= 0 {
+            let a = p.nodes[i]
+            let e = if a.writable || (formal >= 0 && p.nodes[formal].by_ptr) { self.path(mut p, a.a) } else { self.eval(mut p, a.a, false) }
+            if i == n.list { first = e }
+            if contracts { self.bind_arg(mut p, mut args, formal, a.a, e, i) }
+            if formal >= 0 { formal = p.nodes[formal].next }
+            i = a.next
+        }
+        if self.states[self.d].bottom { return unknown() }
+        if contracts {
+            self.bindings = args
+            self.clauses(mut p, f.req, x, "precondition not proved")
+        }
+        if f.k == .Fn && n.b >= 0 {
+            let param = p.nodes[f.list]
+            if param.writable { self.kill_place(mut p, n.b) }
+            var field = param.list
+            while field >= 0 {
+                if p.nodes[field].writable { self.invalidate(p.nodes[n.b].base, p.nodes[field].sym) }
+                field = p.nodes[field].next
+            }
+        }
+        i = n.list
+        while i >= 0 {
+            if p.nodes[i].writable { self.kill_place(mut p, p.nodes[i].a) }
+            i = p.nodes[i].next
+        }
+        if f.k == .Builtin { return self.builtin(mut p, x, receiver, first) }
+        if f.k == .EffectOp { self.effect(mut p, f.owner, n.sym) }
+        var eff = f.effs
+        while eff >= 0 {
+            self.effect(mut p, p.nodes[eff].sym, -1)
+            eff = p.nodes[eff].next
+        }
+        var result = unknown()
+        if f.ens >= 0 {
+            let v = self.slot(x, -1)
+            self.forget(v)
+            result = self.value(v)
+            self.bindings.push(Binding { sym: p.nodes[f.ens].sym, field: -1, value: result, address: false, saved: -1 })
+            self.clauses(mut p, f.ens, x, "")
+        }
+        if contracts { self.bindings.clear() }
+        result
+    }
+    fn kill_place(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        if n.k == .Name { self.invalidate(n.sym, -1) }
+        if n.k == .Dot { self.invalidate(n.base, n.sym) }
+    }
+    fn path(mut self, mut p: Program, x: i64) -> LinearExpr {
+        // An address may be recomputed after other arguments or indices.
+        // Only the final consumer can discharge such a bounds check.
+        let old = self.deferred
+        self.deferred = true
+        let e = self.eval(mut p, x, false)
+        self.deferred = old
+        e
+    }
+    fn assign(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        let lhs = p.nodes[n.a]
+        var idx = unknown()
+        var len = unknown()
+        var pre = true
+        if lhs.k == .Index {
+            len = self.path(mut p, lhs.a)
+            idx = self.eval(mut p, lhs.b, false)
+            if n.s != "=" { pre = self.bounds(idx, len) }
+        } else { self.path(mut p, n.a) }
+        let old = self.place(mut p, n.a)
+        var v = self.eval(mut p, n.b, false)
+        if self.states[self.d].bottom { return }
+        if n.s != "=" { v = self.operation(mut p, x, n.s.slice(0, 1), old, v) }
+        if lhs.k == .Index {
+            if pre && self.bounds(idx, len) { self.mark(mut p, n.a, 1) }
+        } else if old.v > 0 { self.assign_linear(old.v, v) }
+        else { self.kill_place(mut p, n.a) }
+    }
+    fn reset(mut self) {
+        self.states[self.d] = empty(self.slots.len())
+        for i in 1..self.slots.len() {
+            self.write(i)
+            if self.slots[i].length { self.states[self.d].m[i] = 0 }
+        }
+    }
+    fn handler_body(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        let outer = self.handler
+        if n.k == .Sim { self.eval(mut p, n.b, false) }
+        self.handler = x
+        self.eval(mut p, n.a, false)
+        self.handler = outer
+        // Arms may be entered at different suspension points, including
+        // through a forwarding handler. Do not assume body-entry facts.
+        let normal = self.save()
+        let exits = self.reserve()
+        var i = n.arms
+        while i >= 0 {
+            let arm = p.nodes[i]
+            if arm.eff_kind == 0 {
+                self.copy_state(self.d, normal)
+                if arm.list >= 0 { self.invalidate(arm.list, -1) }
+            }
+            else { self.reset() }
+            self.eval(mut p, arm.b, false)
+            if arm.eff_kind == 0 { self.copy_state(normal, self.d) }
+            else if arm.eff_kind != 2 { self.merge(exits, self.d, false) }
+            i = arm.next
+        }
+        self.copy_state(self.d, normal)
+        self.merge(self.d, exits, false)
+        self.depth = normal
+    }
+    fn loop_body(mut self, mut p: Program, x: i64, back: i64, out: i64) {
+        let n = p.nodes[x]
+        self.states[back].bottom = true
+        self.states[out].bottom = true
+        let index = self.slot(x, -1)
+        let limit = self.slot(x, -3)
+        if n.k == .While {
+            self.eval_cond(mut p, n.a, out)
+        } else if n.b >= 0 {
+            let op = if n.inclusive { "<=" } else { "<" }
+            let i = self.value(index)
+            let end = self.value(limit)
+            self.copy_state(out, self.d)
+            self.states[out].constrain(op, i, end, false)
+            self.states[self.d].constrain(op, i, end, true)
+        } else {
+            self.copy_state(out, self.d)
+            self.invalidate(x, -1)
+        }
+        // A break or continue in the condition still targets the outer
+        // loop. Only the body installs this loop's destinations.
+        let outer_back = self.back
+        let outer_out = self.out
+        self.back = back
+        self.out = out
+        self.eval(mut p, n.c, false)
+        self.back = outer_back
+        self.out = outer_out
+        self.merge(self.d, back, false)
+        if n.k == .For && n.b >= 0 && !self.states[self.d].bottom {
+            if n.inclusive {
+                let done = self.save()
+                self.states[done].constrain("==", self.value(index), self.value(limit), true)
+                self.merge(out, done, false)
+                self.depth = done
+                self.states[self.d].constrain("<", self.value(index), self.value(limit), true)
+            }
+            var next = self.value(index)
+            next.c = 1
+            self.assign_linear(index, next)
+        }
+    }
+    fn loop(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        if n.k == .For {
+            let lo = self.eval(mut p, n.a, false)
+            if n.b >= 0 {
+                let start = self.slot(x, -2)
+                self.assign_linear(start, lo)
+                self.assign_linear(self.slot(x, -1), lo)
+                let hi = self.eval(mut p, n.b, false)
+                self.assign_linear(self.slot(x, -3), hi)
+            } else { self.mark(mut p, x, 1) }
+            // The inclusive loop exits on equality before stepping.
+            self.mark(mut p, x, 8)
+        }
+        if self.states[self.d].bottom { return }
+        let marking = self.marking
+        self.marking = false
+        let before = self.clock
+        let head = self.save()
+        let back = self.reserve()
+        let out = self.reserve()
+        var stable = false
+        for round in 0..6 {
+            self.loop_body(mut p, x, back, out)
+            if !self.merge(head, self.d, round >= 2) { stable = true; break }
+            self.copy_state(self.d, head)
+        }
+        if !stable {
+            for i in 1..self.slots.len() {
+                if self.slots[i].epoch > before { self.forget(i) }
+            }
+            // A newly reachable branch might write additional slots.
+            let candidate = self.save()
+            self.loop_body(mut p, x, back, out)
+            if self.merge(candidate, self.d, true) { self.reset() }
+            else { self.copy_state(self.d, candidate) }
+        }
+        self.marking = marking
+        // The last speculative pass already computed exits for a stable
+        // head. Only the real marking pass must visit the body again.
+        if stable && marking { self.copy_state(self.d, head) }
+        if marking || !stable { self.loop_body(mut p, x, back, out) }
+        self.copy_state(self.d, out)
+        self.depth = head
+    }
+    fn eval(mut self, mut p: Program, x: i64, tail: bool) -> LinearExpr {
+        if x < 0 || self.states[self.d].bottom { return unknown() }
+        let n = p.nodes[x]
+        var value = unknown()
+        match n.k {
+            .Literal => {
+                if n.ty == p.integer {
+                    var v = 0
+                    for i in 0..n.ir.len() {
+                        if v > dbm_max() / 10 { v = dbm_max() + 1; break }
+                        v = v * 10 + i64.from(n.ir.byte_at(i)) - 48
+                    }
+                    if v <= dbm_max() { value = number(v) }
+                } else if n.ty == p.string { value = number(n.size) }
+                else if n.ty == p.boolean { value = number(if n.s == "true" { 1 } else { 0 }) }
+            }
+            .Name => value = self.place(mut p, x)
+            .Dot => {
+                if p.nodes[n.sym].k == .Field {
+                    self.path(mut p, n.a)
+                    value = self.place(mut p, x)
+                }
+            }
+            .Borrow => value = self.path(mut p, n.a)
+            .Call => value = self.invoke(mut p, x)
+            .Try => value = self.eval(mut p, n.a, false)
+            .Init => {
+                var i = n.list
+                while i >= 0 {
+                    self.eval(mut p, p.nodes[i].a, false)
+                    i = p.nodes[i].next
+                }
+            }
+            .Unary => {
+                let a = self.eval(mut p, n.a, false)
+                if n.s == "-" && a.v == 0 { value = number(-a.c) }
+            }
+            .Binary => {
+                if n.s == "&&" || n.s == "||" {
+                    let no = self.reserve()
+                    self.eval_cond(mut p, x, no)
+                    self.merge(self.d, no, false)
+                    self.depth = no
+                } else {
+                    let a = self.eval(mut p, n.a, false)
+                    let b = self.eval(mut p, n.b, false)
+                    if !self.states[self.d].bottom { value = self.operation(mut p, x, n.s, a, b) }
+                }
+            }
+            .Index => {
+                let len = self.path(mut p, n.a)
+                let i = self.eval(mut p, n.b, false)
+                if !self.deferred && self.bounds(i, len) { self.mark(mut p, x, 1) }
+            }
+            .Assign => self.assign(mut p, x)
+            .Let => {
+                if p.nodes[n.a].k == .Init {
+                    self.invalidate(x, -1)
+                    var arg = p.nodes[n.a].list
+                    while arg >= 0 {
+                        let field = p.nodes[arg]
+                        let e = self.eval(mut p, field.a, false)
+                        self.assign_linear(self.slot(x, field.sym), e)
+                        arg = field.next
+                    }
+                } else {
+                    let e = self.eval(mut p, n.a, false)
+                    let v = self.slot(x, -1)
+                    if v > 0 { self.assign_linear(v, e) }
+                    else { self.invalidate(x, -1) }
+                }
+            }
+            .Check => {
+                let fail = self.reserve()
+                self.eval_cond(mut p, n.a, fail)
+                let pass = self.d
+                self.d = fail
+                self.eval(mut p, n.b, false)
+                self.d = pass
+                self.depth = fail
+            }
+            .Block => {
+                var i = n.list
+                while i >= 0 && !self.states[self.d].bottom {
+                    let last = p.nodes[i].next < 0 && !p.nodes[i].semi
+                    value = self.eval(mut p, i, tail && last)
+                    if last { return value }
+                    i = p.nodes[i].next
+                }
+            }
+            .If => {
+                let no = self.reserve()
+                self.eval_cond(mut p, n.a, no)
+                self.eval(mut p, n.b, tail)
+                let yes = self.d
+                self.d = no
+                if n.c >= 0 { self.eval(mut p, n.c, tail) }
+                else if tail { self.returned(mut p, x, unknown()) }
+                self.d = yes
+                self.merge(yes, no, false)
+                self.depth = no
+                return unknown()
+            }
+            .Match => {
+                self.eval(mut p, n.a, false)
+                let entry = self.save()
+                let result = self.reserve()
+                var i = n.list
+                while i >= 0 {
+                    self.copy_state(self.d, entry)
+                    // A payload binding is a fresh value on every iteration.
+                    let pattern = p.nodes[p.nodes[i].a]
+                    if pattern.k == .Call {
+                        var arg = pattern.list
+                        while arg >= 0 {
+                            self.invalidate(p.nodes[arg].a, -1)
+                            arg = p.nodes[arg].next
+                        }
+                    }
+                    self.eval(mut p, p.nodes[i].b, tail)
+                    self.merge(result, self.d, false)
+                    i = p.nodes[i].next
+                }
+                self.copy_state(self.d, result)
+                self.depth = entry
+                return unknown()
+            }
+            .For => self.loop(mut p, x)
+            .While => self.loop(mut p, x)
+            .Continue => { self.merge(self.back, self.d, false); self.states[self.d].bottom = true }
+            .Break => { self.merge(self.out, self.d, false); self.states[self.d].bottom = true }
+            .Return => {
+                let e = self.eval(mut p, n.a, true)
+                if n.a < 0 { self.returned(mut p, x, e) }
+                self.states[self.d].bottom = true
+            }
+            .Throw => { self.eval(mut p, n.a, false); self.states[self.d].bottom = true }
+            .Handle => self.handler_body(mut p, x)
+            .Sim => self.handler_body(mut p, x)
+            .Resume => {
+                if n.list >= 0 { self.eval(mut p, p.nodes[n.list].a, false) }
+                self.reset()
+            }
+            _ => panic(p.error(x, "unexpected proof node"))
+        }
+        if n.ty == p.never { self.states[self.d].bottom = true }
+        if tail { self.returned(mut p, x, value) }
+        value
+    }
+}
+
+pub fn prove_program(mut p: Program) {
+    for f in p.functions {
+        let n = p.nodes[f]
+        var r = Prover { f: f, slots: Vec.new(), states: Vec.new(), depth: 0, d: 0, marking: true, clock: 0,
+            bindings: Vec.new(), contract: false, deferred: false, handler: -1, back: -1, out: -1 }
+        r.add(-1, -1, false)
+        if n.ens >= 0 && p.nodes[n.ens].sym >= 0 { r.collect(mut p, p.nodes[n.ens].sym, n.ty) }
+        var param = n.list
+        while param >= 0 {
+            r.collect(mut p, param, p.nodes[param].ty)
+            if n.req >= 0 || n.ens >= 0 { r.fields(mut p, param, p.unwrap_ref(p.nodes[param].ty)) }
+            param = p.nodes[param].next
+        }
+        // Function bodies occupy contiguous parser arena ranges.
+        var end = n.b
+        while end < p.nodes.len() && p.nodes[end].k != .Fn { end += 1 }
+        for i in n.b..end {
+            let k = p.nodes[i].k
+            if k == .Let || k == .For { r.collect(mut p, i, p.nodes[i].ty) }
+        }
+        // A struct may have dozens of fields. Reserve only fields read
+        // by the body, or exposed to a contract through a whole argument.
+        for i in n.b..end {
+            let a = p.nodes[i]
+            if a.k == .Dot && a.sym >= 0 && p.nodes[a.sym].k == .Field && p.nodes[a.a].k == .Name {
+                let t = p.nodes[a.sym].ty
+                if t == p.integer || t == p.boolean || length_type(mut p, t) {
+                    r.add(p.nodes[a.a].sym, a.sym, length_type(mut p, t))
+                }
+            }
+            if a.k == .Call && a.sym >= 0 && (p.nodes[a.sym].req >= 0 || p.nodes[a.sym].ens >= 0) {
+                if a.b >= 0 && p.nodes[a.b].k == .Name { r.fields(mut p, p.nodes[a.b].sym, p.unwrap_ref(p.nodes[a.b].ty)) }
+                var arg = a.list
+                while arg >= 0 {
+                    let v = p.nodes[p.nodes[arg].a]
+                    if p.nodes[arg].next >= 0 && !p.nodes[arg].writable && p.nodes[v.ty].k != .Ref {
+                        r.collect(mut p, arg, v.ty)
+                    }
+                    if v.k == .Name { r.fields(mut p, v.sym, p.unwrap_ref(v.ty)) }
+                    arg = p.nodes[arg].next
+                }
+            }
+        }
+        for i in n.b..end {
+            let item = p.nodes[i]
+            if item.k == .For && item.b >= 0 { r.add(i, -2, false); r.add(i, -3, false) }
+            if item.k == .Call && item.sym >= 0 && p.nodes[item.sym].ens >= 0 { r.collect(mut p, i, item.ty) }
+        }
+        r.d = r.reserve()
+        r.reset()
+        r.clauses(mut p, n.req, f, "")
+        r.eval(mut p, n.b, true)
+    }
+}

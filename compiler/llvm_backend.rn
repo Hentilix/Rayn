@@ -183,12 +183,15 @@ impl Emitter {
         self.emit("unreachable")
         self.begin(pass)
     }
-    fn element(mut self, mut p: Program, t: i64, v: str, i: str) -> str {
+    fn element(mut self, mut p: Program, t: i64, v: str, i: str, proven: bool) -> str {
         let ty = p.nodes[t]
-        let len = self.extract(ty.ir, v, 1)
-        self.guard(self.ins("icmp ult i64 " + i + ", " + len), "index out of bounds")
+        if !proven {
+            let len = self.extract(ty.ir, v, 1)
+            self.guard(self.ins("icmp ult i64 " + i + ", " + len), "index out of bounds")
+        }
+        let gep = if proven { "getelementptr inbounds " } else { "getelementptr " }
         let elem = if t == p.string { "i8" } else { p.memtype(ty.a) }
-        self.ins("getelementptr " + elem + ", ptr " + self.extract(ty.ir, v, 0) + ", i64 " + i)
+        self.ins(gep + elem + ", ptr " + self.extract(ty.ir, v, 0) + ", i64 " + i)
     }
 
     // Cache index values, never addresses across a potentially mutating expression.
@@ -215,7 +218,7 @@ impl Emitter {
             if ty != p.nodes[n.a].ty { v = self.load(mut p, ty, v) }
             let i = if n.base >= 0 { p.nodes[x].ir } else { self.generate(mut p, n.b) }
             if self.terminated { return "poison" }
-            return self.element(mut p, ty, v, i)
+            return self.element(mut p, ty, v, i, (n.proof & 1) != 0)
         }
         let v = self.generate(mut p, x)
         if self.terminated { return "poison" }
@@ -224,7 +227,7 @@ impl Emitter {
     fn strargs(mut self, v: str) -> str {
         "ptr " + self.extract("%rn.str", v, 0) + ", i64 " + self.extract("%rn.str", v, 1)
     }
-    fn operation(mut self, mut p: Program, op: str, t: i64, a: str, b: str) -> str {
+    fn operation(mut self, mut p: Program, op: str, t: i64, a: str, b: str, proof: i64) -> str {
         if t == p.string {
             let args = self.strargs(a) + ", " + self.strargs(b)
             if op == "+" {
@@ -243,8 +246,10 @@ impl Emitter {
             return self.ins(opcode(op, false) + " i64 " + left + ", " + right)
         }
         if op == "/" || op == "%" {
-            self.guard(self.ins("icmp ne " + ty + " " + b + ", 0"), "division by zero")
-            if t == p.integer {
+            if (proof & 2) == 0 {
+                self.guard(self.ins("icmp ne " + ty + " " + b + ", 0"), "division by zero")
+            }
+            if t == p.integer && (proof & 4) == 0 {
                 let min = self.ins("icmp eq i64 " + a + ", -9223372036854775808")
                 let neg_one = self.ins("icmp eq i64 " + b + ", -1")
                 let overflow = self.ins("and i1 " + min + ", " + neg_one)
@@ -266,7 +271,8 @@ impl Emitter {
                 }
             }
         }
-        self.ins(opcode(op, t == p.byte) + " " + ty + " " + a + ", " + b)
+        let flags = if t == p.integer && (op == "+" || op == "-") && (proof & 8) != 0 { " nsw" } else { "" }
+        self.ins(opcode(op, t == p.byte) + flags + " " + ty + " " + a + ", " + b)
     }
     fn logic(mut self, mut p: Program, n: Node, a: str) -> str {
         let rhs = self.label()
@@ -324,19 +330,19 @@ impl Emitter {
         if self.terminated { return "poison" }
         if t == receiver.ty && receiver.base >= 0 { ptr = self.address(mut p, n.b) }
         let v = self.load(mut p, t, ptr)
-        let len = self.extract("%rn.vec", v, 1)
-        if s == "len" { return len }
-        if s == "get" { return self.load(mut p, elem, self.element(mut p, t, v, a)) }
+        if s == "len" { return self.extract("%rn.vec", v, 1) }
+        if s == "get" { return self.load(mut p, elem, self.element(mut p, t, v, a, (n.proof & 1) != 0)) }
         if s == "set" {
-            let dest = self.element(mut p, t, v, a)
+            let dest = self.element(mut p, t, v, a, (n.proof & 1) != 0)
             self.store(mut p, elem, self.owned(mut p, elem, b), dest)
             return "poison"
         }
+        let len = self.extract("%rn.vec", v, 1)
         let lenptr = self.field("%rn.vec", ptr, 1)
         if s == "clear" { self.store(mut p, p.integer, "0", lenptr) }
         else if s == "pop" {
             let last = self.ins("sub i64 " + len + ", 1")
-            let r = self.load(mut p, elem, self.element(mut p, t, v, last))
+            let r = self.load(mut p, elem, self.element(mut p, t, v, last, (n.proof & 1) != 0))
             self.store(mut p, p.integer, last, lenptr)
             return r
         } else {
@@ -377,7 +383,7 @@ impl Emitter {
         if s == "from" { return self.ins("zext i8 " + a + " to i64") }
         if s == "truncate" { return self.ins("trunc i64 " + a + " to i8") }
         if s == "len" { return self.extract("%rn.str", v, 1) }
-        if s == "byte_at" { return self.load(mut p, p.byte, self.element(mut p, p.string, v, a)) }
+        if s == "byte_at" { return self.load(mut p, p.byte, self.element(mut p, p.string, v, a, (n.proof & 1) != 0)) }
         if s == "slice" {
             let order = self.ins("icmp ule i64 " + a + ", " + b)
             let limit = self.ins("icmp ule i64 " + b + ", " + self.extract("%rn.str", v, 1))
@@ -510,7 +516,7 @@ impl Emitter {
                     let tag = self.extract(ty.ir, v, 0)
                     self.branch(self.ins("icmp eq i64 " + tag + ", " + i64_to_str(p.nodes[arm.sym].index)), hit, next)
                 } else if p.nodes[arm.a].k == .Name { self.jump(hit) }
-                else { self.branch(self.operation(mut p, "==", u, v, self.generate(mut p, arm.a)), hit, next) }
+                else { self.branch(self.operation(mut p, "==", u, v, self.generate(mut p, arm.a), 0), hit, next) }
                 self.begin(hit)
                 if arm.sym >= 0 && p.nodes[arm.sym].list >= 0 {
                     let payload = self.field(ty.ir, obj, 1)
@@ -568,7 +574,7 @@ impl Emitter {
         self.begin(run)
         if n.k == .For {
             var value = i
-            if n.b < 0 { value = self.load(mut p, n.ty, self.element(mut p, p.nodes[n.a].ty, v, i)) }
+            if n.b < 0 { value = self.load(mut p, n.ty, self.element(mut p, p.nodes[n.a].ty, v, i, (n.proof & 1) != 0)) }
             self.store(mut p, n.ty, value, p.nodes[x].addr)
         }
         self.step = if n.k == .For { advance } else { cond }
@@ -582,7 +588,8 @@ impl Emitter {
                 self.branch(self.ins("icmp eq i64 " + i + ", " + limit), done, inc)
                 self.begin(inc)
             }
-            self.store(mut p, p.integer, self.ins("add i64 " + i + ", 1"), index)
+            let step = if (n.proof & 8) != 0 { "add nsw i64 " } else { "add i64 " }
+            self.store(mut p, p.integer, self.ins(step + i + ", 1"), index)
             self.jump(cond)
         }
         self.begin(done)
@@ -663,7 +670,7 @@ impl Emitter {
                 if n.s == "&&" || n.s == "||" { return self.logic(mut p, n, a) }
                 let b = self.generate(mut p, n.b)
                 if self.terminated { return "poison" }
-                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b)
+                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b, n.proof)
             }
             .Assign => {
                 self.indices(mut p, n.a)
@@ -673,9 +680,20 @@ impl Emitter {
                 if n.s != "=" { old = self.load(mut p, u, self.address(mut p, n.a)) }
                 var v = self.generate(mut p, n.b)
                 if self.terminated { return "poison" }
-                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v) }
+                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof) }
                 let ptr = self.address(mut p, n.a)
                 self.store(mut p, u, self.owned(mut p, u, v), ptr)
+            }
+            .Check => {
+                let test = self.generate(mut p, n.a)
+                if self.terminated { return "poison" }
+                let pass = self.label()
+                let fail = self.label()
+                self.branch(test, pass, fail)
+                self.begin(fail)
+                self.generate(mut p, n.b)
+                if !self.terminated { self.emit("unreachable") }
+                self.begin(pass)
             }
             .If => return self.selection(mut p, n)
             .Match => return self.selection(mut p, n)

@@ -1,0 +1,11 @@
+fn needs(ok: bool) requires ok {}
+fn yes() -> bool ensures result { true }
+fn verify(ok: bool) {
+    check ok else return
+    needs(ok)
+}
+fn main() {
+    needs(true)
+    needs(yes())
+    verify(false)
+}

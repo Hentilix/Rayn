@@ -1,0 +1,18 @@
+// EXPECT: 12
+fn count(v: Vec[i64]) -> i64 {
+    var n = 0
+    for i in 0..=v.len() - 1 { n += v[i] }
+    var i = v.len()
+    while i > 0 {
+        i -= 1
+        n += v[i]
+    }
+    for x in v { n += x }
+    n
+}
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    v.push(3)
+    println(i64_to_str(count(v)))
+}

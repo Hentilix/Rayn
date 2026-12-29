@@ -1,0 +1,7 @@
+fn clear(mut v: Vec[i64]) -> i64 ensures result == 0 { v.clear(); 0 }
+fn get(v: Vec[i64], i: i64) -> i64 requires i >= 0 && i < v.len() { v[i] }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(9)
+    assert(get(v, clear(mut v)) == 9 && v.len() == 0, "argument snapshot")
+}

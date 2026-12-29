@@ -1,0 +1,7 @@
+// EXPECT_ERROR: index out of bounds
+fn main() {
+    var v = Vec[i64].new()
+    v.push(4)
+    v.push(5)
+    for i in 0..v.len() { let x = v[i]; v.clear() }
+}

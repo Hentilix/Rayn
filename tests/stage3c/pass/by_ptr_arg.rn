@@ -1,0 +1,25 @@
+fn set_zero(mut x: i64) -> i64 ensures x == 0 { x = 0; 0 }
+fn positive(a: i64) -> ref i64 of (a) requires a > 0 {
+    let z = 10 / a
+    ref a
+}
+fn positive_pair(a: i64, y: i64) -> ref i64 of (a) requires a > 0 {
+    let z = 10 / a
+    ref a
+}
+struct Pair { a: i64, b: i64 }
+impl Pair {
+    fn bump(self.{mut a, b}) ensures self.a > 0 {
+        self.a = 1
+    }
+}
+fn main() {
+    let x = 2
+    assert(positive(1) == 1 && positive(x - 1) == 1, "by_ptr literal and offset")
+    var y = 0
+    assert(positive_pair(y + 1, set_zero(mut y)) == 1 && y == 0, "by_ptr snapshot")
+    var p = Pair { a: 0, b: 2 }
+    p.bump()
+    let q = 10 / p.a
+    assert(q == 10 && p.b == 2, "projection ensures")
+}

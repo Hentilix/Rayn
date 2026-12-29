@@ -1,0 +1,4 @@
+// EXPECT_ERROR: impure expression in contract
+fn yes() -> bool { true }
+fn f() requires yes() {}
+fn main() {}

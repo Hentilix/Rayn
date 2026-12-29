@@ -2,6 +2,7 @@ use diag.{diagnostic}
 use ast.{Program}
 use parser.{load_module}
 use checker.{check_program}
+use prover.{prove_program}
 use effects.{lower_effects}
 use llvm_backend.{irgen}
 use x64_backend.{objgen}
@@ -199,6 +200,7 @@ fn main() -> i64 {
     var p = Program.new()
     load_module(mut p, dir, path, -1)
     check_program(mut p)
+    prove_program(mut p)
     if cmd == "check" { return 0 }
     lower_effects(mut p)
     build(mut p, bin, emit, run, format != "", llvm, arg)

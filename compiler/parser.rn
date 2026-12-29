@@ -373,8 +373,42 @@ impl Parser {
         }
         x
     }
+    fn check_ahead(mut self) -> bool {
+        var depth = 0
+        var if_depth = 0
+        var i = self.pos + 1
+        while i < self.tokens.len() {
+            let s = self.tokens[i].s
+            if depth == 0 {
+                if oneof(s, "; } ) ] , = += -= *= /= %=") || s == "" { return false }
+                if s == "if" { if_depth += 1 }
+                if s == "else" {
+                    if if_depth == 0 { return i > self.pos + 1 }
+                    if_depth -= 1
+                }
+                if s == "\n" {
+                    var j = i
+                    while self.tokens[j].s == "\n" { j += 1 }
+                    if self.tokens[j].s != "else" && precedence(self.tokens[i - 1].s) == 0 { return false }
+                }
+            }
+            if oneof(s, "( [ {") { depth += 1 }
+            if oneof(s, ") ] }") { depth -= 1 }
+            i += 1
+        }
+        false
+    }
     fn statement(mut self, mut p: Program) -> i64 {
         let s = self.peek()
+        if s == "check" && self.check_ahead() {
+            let x = self.node(mut p, .Check)
+            p.nodes[x].a = self.expr(mut p, 1, false)
+            self.lines()
+            self.need("else")
+            self.lines()
+            p.nodes[x].b = if self.at("{") { self.block(mut p) } else { self.statement(mut p) }
+            return x
+        }
         if self.eat("let") || self.eat("var") {
             let x = self.name(mut p, .Let)
             p.nodes[x].writable = s == "var"
@@ -485,6 +519,23 @@ impl Parser {
                 }
             }
         }
+        let saved = self.pos
+        self.lines()
+        var req = -1
+        var ens = -1
+        while self.at("requires") || self.at("ensures") {
+            let c = self.node(mut p, .Contract)
+            p.nodes[c].a = self.expr(mut p, 1, true)
+            if p.nodes[c].s == "requires" {
+                if req < 0 { p.nodes[f].req = c } else { p.nodes[req].next = c }
+                req = c
+            } else {
+                if ens < 0 { p.nodes[f].ens = c } else { p.nodes[ens].next = c }
+                ens = c
+            }
+            self.lines()
+        }
+        if req < 0 && ens < 0 { self.pos = saved }
         p.nodes[f].b = self.block(mut p)
         p.functions.push(f)
         f

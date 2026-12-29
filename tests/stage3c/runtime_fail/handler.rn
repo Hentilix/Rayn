@@ -1,0 +1,10 @@
+// EXPECT_ERROR: index out of bounds
+effect E { sync op() }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(4)
+    handle {
+        E.op()
+        let x = v[0]
+    } with { E.op() => v.clear() }
+}

@@ -1,0 +1,11 @@
+// EXPECT_ERROR: precondition not proved
+fn at(v: Vec[i64], i: i64) -> i64 requires i >= 0 && i < v.len() { v[i] }
+effect E { sync op() }
+fn g(mut v: Vec[i64], i: i64) {
+    handle {
+        check i >= 0 && i < v.len() else panic("index")
+        E.op()
+        at(v, i)
+    } with { E.op() => v.clear() }
+}
+fn main() {}

@@ -1,0 +1,9 @@
+// EXPECT_ERROR: precondition not proved
+fn at(v: Vec[i64], i: i64) requires 0 <= i && i < v.len() {}
+fn run(mut v: Vec[i64]) {
+    for i in 0..v.len() {
+        at(v, i)
+        v.clear()
+    }
+}
+fn main() {}
