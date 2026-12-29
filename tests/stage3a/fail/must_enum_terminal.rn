@@ -1,0 +1,5 @@
+// EXPECT_ERROR: unconsumed
+must struct F { n: i64 }
+enum Res { Ok(F), Err }
+impl Res { fn cancel(take self) {} }
+fn main() {}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: duplicate
+fn bad(a: str) -> ref str of(a, a) { a }
+fn main() {}

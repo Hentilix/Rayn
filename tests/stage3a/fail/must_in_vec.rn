@@ -1,0 +1,5 @@
+// EXPECT_ERROR: must
+must struct File { id: i64 }
+fn main() {
+    let v = Vec[File].new()
+}

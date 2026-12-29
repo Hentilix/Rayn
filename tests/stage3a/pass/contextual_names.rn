@@ -1,0 +1,7 @@
+fn take(ref: i64) -> i64 { ref + 100 }
+fn id(x: i64) -> i64 { x }
+fn consume(take value: i64) -> i64 { value }
+fn main() {
+    assert(id(take(1)) == 101, "nested take call")
+    assert(consume(take(1)) == 101, "take call passed to take parameter")
+}

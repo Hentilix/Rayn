@@ -1,0 +1,7 @@
+// EXPECT_ERROR: take
+must struct File { id: i64 }
+impl File {
+    fn close(take self) { println(i64_to_str(self.id)) }
+}
+fn bad(f: File) { f.close() }
+fn main() {}

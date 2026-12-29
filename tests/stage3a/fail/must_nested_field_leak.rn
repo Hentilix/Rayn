@@ -1,0 +1,8 @@
+// EXPECT_ERROR: unconsumed
+must struct File { id: i64 }
+impl File {
+    fn close(take self) { println(i64_to_str(self.id)) }
+}
+must struct Tx { a: File, b: File }
+impl Tx { fn end(take self) { self.a.close() } }
+fn main() {}

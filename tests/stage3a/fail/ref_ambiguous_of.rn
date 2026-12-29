@@ -1,0 +1,3 @@
+// EXPECT_ERROR: ambiguous provenance
+fn pick(a: str, b: str, flag: bool) -> ref str { if flag { a } else { b } }
+fn main() {}

@@ -202,16 +202,19 @@ impl Emitter {
         let n = p.nodes[x]
         if n.k == .Name { return p.nodes[n.sym].addr }
         if n.k == .Dot && p.nodes[n.sym].k == .Field {
-            let ptr = self.address(mut p, n.a)
+            let ty = p.nodes[n.a].ty
+            let ptr = if p.nodes[ty].k == .Ref { self.generate(mut p, n.a) } else { self.address(mut p, n.a) }
             if self.terminated { return "poison" }
-            return self.field(p.nodes[p.nodes[n.a].ty].ir, ptr, p.nodes[n.sym].index)
+            return self.field(p.nodes[p.unwrap_ref(ty)].ir, ptr, p.nodes[n.sym].index)
         }
         if n.k == .Index {
             self.indices(mut p, x)
-            let v = self.generate(mut p, n.a)
+            let ty = p.unwrap_ref(p.nodes[n.a].ty)
+            var v = self.generate(mut p, n.a)
+            if ty != p.nodes[n.a].ty { v = self.load(mut p, ty, v) }
             let i = if n.base >= 0 { p.nodes[x].ir } else { self.generate(mut p, n.b) }
             if self.terminated { return "poison" }
-            return self.element(mut p, p.nodes[n.a].ty, v, i)
+            return self.element(mut p, ty, v, i)
         }
         let v = self.generate(mut p, x)
         if self.terminated { return "poison" }
@@ -303,12 +306,13 @@ impl Emitter {
     fn vec_method(mut self, mut p: Program, n: Node, s: str) -> str {
         if s == "new" { return "zeroinitializer" }
         let receiver = p.nodes[n.b]
-        let t = receiver.ty
+        let t = p.unwrap_ref(receiver.ty)
         let elem = p.nodes[t].a
         self.indices(mut p, n.b)
         if self.terminated { return "poison" }
         var ptr = ""
-        if receiver.base < 0 { ptr = self.address(mut p, n.b) }
+        if t != receiver.ty { ptr = self.generate(mut p, n.b) }
+        else if receiver.base < 0 { ptr = self.address(mut p, n.b) }
         var a = ""
         var b = ""
         if n.list >= 0 {
@@ -317,7 +321,7 @@ impl Emitter {
             if arg.next >= 0 { b = self.generate(mut p, p.nodes[arg.next].a) }
         }
         if self.terminated { return "poison" }
-        if receiver.base >= 0 { ptr = self.address(mut p, n.b) }
+        if t == receiver.ty && receiver.base >= 0 { ptr = self.address(mut p, n.b) }
         let v = self.load(mut p, t, ptr)
         let len = self.extract("%rn.vec", v, 1)
         if s == "len" { return len }
@@ -427,35 +431,36 @@ impl Emitter {
         if f.k == .Variant { return self.make_enum(mut p, n) }
         if f.k == .Builtin { return self.intrinsic(mut p, n) }
         var receiver = ""
-        if n.b >= 0 {
-            if p.nodes[f.list].writable { self.indices(mut p, n.b) }
-            else {
-                let v = self.generate(mut p, n.b)
-                if self.terminated { return "poison" }
-                receiver = self.owned(mut p, p.nodes[n.b].ty, v)
-            }
-            if self.terminated { return "poison" }
-        }
         var i = n.list
-        while i >= 0 {
-            let arg = p.nodes[i]
-            if arg.writable { self.indices(mut p, arg.a) }
-            else {
-                let v = self.generate(mut p, arg.a)
-                if self.terminated { return "poison" }
-                p.nodes[i].ir = self.owned(mut p, p.nodes[arg.a].ty, v)
-            }
-            if self.terminated { return "poison" }
-            i = arg.next
-        }
-        var args = Vec[u8].new()
-        i = n.list
         var j = f.list
         while j >= 0 {
             let param = p.nodes[j]
             let e = if param.a < 0 { n.b } else { p.nodes[i].a }
-            let ty = if param.writable { "ptr" } else { p.nodes[param.ty].ir }
-            let v = if param.writable { self.address(mut p, e) } else if param.a < 0 { receiver } else { p.nodes[i].ir }
+            let ptr = param.writable || param.by_ptr
+            let ty = p.nodes[e].ty
+            if ptr && p.nodes[e].base >= 0 && p.nodes[ty].k != .Ref {
+                self.indices(mut p, e)
+            } else {
+                var v = if ptr && p.nodes[ty].k != .Ref { self.address(mut p, e) } else { self.generate(mut p, e) }
+                if self.terminated { return "poison" }
+                if !ptr { v = self.owned(mut p, ty, v) }
+                if param.a < 0 { receiver = v } else { p.nodes[i].ir = v }
+            }
+            if self.terminated { return "poison" }
+            if param.a >= 0 { i = p.nodes[i].next }
+            j = param.next
+        }
+        var args = Vec[u8].new()
+        i = n.list
+        j = f.list
+        while j >= 0 {
+            let param = p.nodes[j]
+            let e = if param.a < 0 { n.b } else { p.nodes[i].a }
+            let ptr = param.writable || param.by_ptr
+            let ty = if ptr { "ptr" } else { p.nodes[param.ty].ir }
+            let v = if ptr && p.nodes[e].base >= 0 && p.nodes[p.nodes[e].ty].k != .Ref {
+                self.address(mut p, e)
+            } else if param.a < 0 { receiver } else { p.nodes[i].ir }
             if j != f.list { vec_push_str(mut args, ", ") }
             vec_push_str(mut args, ty + " " + v)
             if param.a >= 0 { i = p.nodes[i].next }
@@ -584,9 +589,25 @@ impl Emitter {
 
     fn generate(mut self, mut p: Program, x: i64) -> str {
         if self.terminated { return "poison" }
-        let n = p.nodes[x]
+        var n = p.nodes[x]
+        if n.coerce == 1 {
+            if p.place(x) { return self.address(mut p, x) }
+            n.ty = p.nodes[n.ty].a
+            let value = self.raw(mut p, x, n)
+            if self.terminated { return "poison" }
+            return self.spill(mut p, n.ty, value)
+        }
+        if n.coerce == 2 {
+            n.ty = n.owner
+            let ptr = self.raw(mut p, x, n)
+            return self.load(mut p, p.nodes[x].ty, ptr)
+        }
+        self.raw(mut p, x, n)
+    }
+    fn raw(mut self, mut p: Program, x: i64, n: Node) -> str {
         let t = n.ty
         match n.k {
+            .Borrow => return self.address(mut p, n.a)
             .Block => {
                 var v = "poison"
                 var i = n.list
@@ -680,7 +701,7 @@ impl Emitter {
             let param = p.nodes[i]
             let r = self.fresh("%r")
             p.nodes[i].ir = r
-            let ty = if param.writable { "ptr" } else { p.nodes[param.ty].ir }
+            let ty = if param.writable || param.by_ptr { "ptr" } else { p.nodes[param.ty].ir }
             if i != f.list { vec_push_str(mut self.allocas, ", ") }
             vec_push_str(mut self.allocas, ty + " " + r)
             i = param.next
@@ -689,7 +710,7 @@ impl Emitter {
         i = f.list
         while i >= 0 {
             let param = p.nodes[i]
-            p.nodes[i].addr = if param.writable { param.ir } else { self.spill(mut p, param.ty, param.ir) }
+            p.nodes[i].addr = if param.writable || param.by_ptr { param.ir } else { self.spill(mut p, param.ty, param.ir) }
             i = param.next
         }
         let v = self.generate(mut p, f.b)

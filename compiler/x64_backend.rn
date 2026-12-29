@@ -442,7 +442,7 @@ impl Emitter {
     }
     fn read(mut self, mut p: Program, t: i64) -> i64 {
         if !aggregate(mut p, t) {
-            self.mem(if t == p.integer { 0x8b } else { 0xb6 }, 0, 0, 0)
+            self.mem(if t == p.integer || p.nodes[t].k == .Ref { 0x8b } else { 0xb6 }, 0, 0, 0)
             return self.save()
         }
         let dest = self.slot(p.nodes[t].size)
@@ -471,10 +471,20 @@ impl Emitter {
             let off = self.local_off[n.sym]
             if self.local_is_ptr[n.sym] { self.load(0, off) } else { self.lea(0, off) }
         } else if n.k == .Dot && p.nodes[n.sym].k == .Field {
-            self.address(mut p, n.a)
+            if p.nodes[p.nodes[n.a].ty].k == .Ref {
+                let ptr = self.generate(mut p, n.a)
+                if !self.terminated { self.load(0, ptr) }
+            } else { self.address(mut p, n.a) }
             if !self.terminated { self.mem(0x8d, 0, 0, self.local_off[n.sym]) }
         } else if n.k == .Index {
-            if n.base >= 0 {
+            let ty = p.unwrap_ref(p.nodes[n.a].ty)
+            if ty != p.nodes[n.a].ty {
+                let ptr = self.generate(mut p, n.a)
+                let index = if self.idx_slot[x] == 0 { self.generate(mut p, n.b) } else { self.idx_slot[x] }
+                if self.terminated { return }
+                self.load(7, ptr)
+                self.load(1, index)
+            } else if n.base >= 0 {
                 self.indices(mut p, x)
                 if self.terminated { return }
                 self.address(mut p, n.a)
@@ -487,7 +497,7 @@ impl Emitter {
                 self.lea(7, obj)
                 self.load(1, index)
             }
-            self.element(p.nodes[n.ty].size)
+            self.element(p.nodes[p.nodes[ty].a].size)
         } else {
             let v = self.generate(mut p, x)
             if !self.terminated { self.lea(0, v) }
@@ -505,7 +515,9 @@ impl Emitter {
         self.indices(mut p, n.b)
         if self.terminated { return 0 }
         var ptr = 0
-        if receiver.base < 0 {
+        let t = p.unwrap_ref(receiver.ty)
+        if t != receiver.ty { ptr = self.generate(mut p, n.b) }
+        else if receiver.base < 0 {
             self.address(mut p, n.b)
             if self.terminated { return 0 }
             ptr = self.save()
@@ -518,11 +530,11 @@ impl Emitter {
             if arg.next >= 0 { b = self.generate(mut p, p.nodes[arg.next].a) }
         }
         if self.terminated { return 0 }
-        if receiver.base >= 0 {
+        if t == receiver.ty && receiver.base >= 0 {
             self.address(mut p, n.b)
             ptr = self.save()
         }
-        let elem = p.nodes[receiver.ty].a
+        let elem = p.nodes[t].a
         let size = p.nodes[elem].size
         self.load(7, ptr)
         if s == "len" {
@@ -671,14 +683,22 @@ impl Emitter {
         while j >= 0 {
             let param = p.nodes[j]
             let x = if param.a < 0 { n.b } else { p.nodes[i].a }
-            if param.writable {
-                self.indices(mut p, x)
-                words.push(x)
+            let ptr = param.writable || param.by_ptr
+            let shared = p.nodes[p.nodes[x].ty].k == .Ref
+            if ptr && !shared && p.place(x) {
+                if p.nodes[x].base >= 0 {
+                    self.indices(mut p, x)
+                    words.push(x)
+                } else {
+                    self.address(mut p, x)
+                    if self.terminated { return 0 }
+                    words.push(self.save())
+                }
             } else {
                 let v = self.generate(mut p, x)
                 if self.terminated { return 0 }
-                if aggregate(mut p, param.ty) {
-                    self.own(mut p, param.ty, v)
+                if !shared && (ptr || aggregate(mut p, param.ty)) {
+                    if !ptr { self.own(mut p, param.ty, v) }
                     self.lea(0, v)
                     words.push(self.save())
                 } else { words.push(v) }
@@ -741,7 +761,7 @@ impl Emitter {
             let param = p.nodes[i]
             let off = self.slot(8)
             self.local_off[i] = off
-            self.local_is_ptr[i] = param.writable || aggregate(mut p, param.ty)
+            self.local_is_ptr[i] = param.writable || param.by_ptr || aggregate(mut p, param.ty)
             if k < 6 { self.store(argreg(k), off) }
             else {
                 self.load(0, 16 + (k - 6) * 8)
@@ -892,8 +912,34 @@ impl Emitter {
     // occupy a full word, even when the corresponding field is a single byte.
     fn generate(mut self, mut p: Program, x: i64) -> i64 {
         if self.terminated { return 0 }
-        let n = p.nodes[x]
+        var n = p.nodes[x]
+        if n.coerce == 1 {
+            if p.place(x) { self.address(mut p, x) }
+            else {
+                n.ty = p.nodes[n.ty].a
+                let v = self.raw(mut p, x, n)
+                if self.terminated { return 0 }
+                self.lea(0, v)
+            }
+            if self.terminated { return 0 }
+            return self.save()
+        }
+        if n.coerce == 2 {
+            n.ty = n.owner
+            let ptr = self.raw(mut p, x, n)
+            if self.terminated { return 0 }
+            self.load(0, ptr)
+            return self.read(mut p, p.nodes[x].ty)
+        }
+        self.raw(mut p, x, n)
+    }
+    fn raw(mut self, mut p: Program, x: i64, n: Node) -> i64 {
         let t = n.ty
+        if n.k == .Borrow {
+            self.address(mut p, n.a)
+            if self.terminated { return 0 }
+            return self.save()
+        }
         if n.k == .Name || n.k == .Index || n.k == .Dot {
             if n.k == .Dot && p.nodes[n.sym].k == .Variant { return self.construct(mut p, n) }
             self.address(mut p, x)
@@ -1012,7 +1058,7 @@ impl Emitter {
 }
 
 fn aggregate(mut p: Program, t: i64) -> bool {
-    t != p.integer && t != p.byte && t != p.boolean && t != p.unit && t != p.never
+    t != p.integer && t != p.byte && t != p.boolean && t != p.unit && t != p.never && p.nodes[t].k != .Ref
 }
 
 fn argreg(k: i64) -> i64 {

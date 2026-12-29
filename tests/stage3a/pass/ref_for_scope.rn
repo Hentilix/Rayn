@@ -1,0 +1,12 @@
+struct Bag { items: Vec[i64], sum: i64 }
+fn main() {
+    var b = Bag { items: Vec.new(), sum: 0 }
+    b.items.push(2)
+    b.items.push(5)
+    let rb = ref b
+    for item in rb.items {
+        for i in 0..1 { b.sum += item }
+    }
+    b.items.clear()
+    assert(b.sum == 7 && b.items.len() == 0, "iterator loan scope")
+}

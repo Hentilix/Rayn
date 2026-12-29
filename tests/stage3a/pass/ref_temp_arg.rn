@@ -1,0 +1,6 @@
+fn id(s: ref str) -> ref str { s }
+fn len(s: ref str) -> i64 { s.len() }
+fn main() {
+    assert(len("ok") == 2, "temporary argument")
+    println(id("left" + "right"))
+}

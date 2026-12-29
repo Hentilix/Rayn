@@ -1,0 +1,4 @@
+// EXPECT_ERROR: ref
+fn main() {
+    let v = Vec[ref i64].new()
+}

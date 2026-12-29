@@ -1,0 +1,19 @@
+struct Game { name: str, score: i64, level: i64 }
+impl Game {
+    fn add(self.{mut score}, points: i64) { self.score += points }
+    pub fn tick(self.{mut score, level}) { self.add(self.level) }
+    fn title(self.{name}) -> ref str { self.name }
+    fn points(self.{score}) -> i64 { self.score }
+}
+fn main() {
+    var g = Game { name: "play", score: 1, level: 3 }
+    let n = ref g.name
+    g.tick()
+    g.level = 10
+    assert(n == "play" && g.score == 4, "split mut")
+    let title = g.title()
+    g.tick()
+    let frozen = g
+    assert(title == "play" && frozen.points() == 14, "projected source")
+    println(title)
+}

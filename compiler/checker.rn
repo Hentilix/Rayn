@@ -11,6 +11,17 @@ fn scalar(mut p: Program, k: NodeKind, s: str, ir: str, size: i64) -> i64 {
     t
 }
 
+fn ref_type(mut p: Program, x: i64, elem: i64) -> i64 {
+    if p.nodes[elem].k == .Ref { panic(p.error(x, "nested ref type")) }
+    for t in p.refs {
+        if p.nodes[t].a == elem { return t }
+    }
+    let t = scalar(mut p, .Ref, "ref " + p.nodes[elem].s, "ptr", 8)
+    p.nodes[t].a = elem
+    p.refs.push(t)
+    t
+}
+
 fn vector(mut p: Program, elem: i64) -> i64 {
     for t in p.vectors {
         if p.nodes[t].a == elem { return t }
@@ -73,12 +84,17 @@ fn aggregate(mut p: Program, t: i64) -> bool {
 fn resolve(mut p: Program, ref: i64) -> i64 {
     let n = p.nodes[ref]
     var t = -1
-    if n.a >= 0 {
+    if n.k == .Ref {
+        t = ref_type(mut p, ref, resolve(mut p, n.a))
+    } else if n.a >= 0 {
         let m = global(mut p, n.file, p.nodes[n.a].s)
         if m < 0 || p.nodes[m].k != .Use { panic(p.error(ref, "expected module")) }
         t = exported(mut p, p.nodes[m].module, ref)
     } else if n.s == "Vec" && n.b >= 0 {
-        t = vector(mut p, resolve(mut p, n.b))
+        let elem = resolve(mut p, n.b)
+        if p.nodes[elem].k == .Ref { panic(p.error(ref, "cannot store ref in Vec")) }
+        if p.nodes[elem].is_must { panic(p.error(ref, "cannot store must in Vec")) }
+        t = vector(mut p, elem)
     } else {
         t = match n.s {
             "i64" => p.integer, "u8" => p.byte, "str" => p.string, "bool" => p.boolean,
@@ -86,7 +102,7 @@ fn resolve(mut p: Program, ref: i64) -> i64 {
         }
     }
     if !aggregate(mut p, t) && t != p.integer && t != p.byte && t != p.boolean &&
-        t != p.string && (t < 0 || p.nodes[t].k != .Vector) {
+        t != p.string && (t < 0 || (p.nodes[t].k != .Vector && p.nodes[t].k != .Ref)) {
         panic(p.error(ref, "unknown type '" + n.s + "'"))
     }
     p.nodes[ref].ty = t
@@ -121,6 +137,11 @@ fn layout(mut p: Program, t: i64) {
             let u = resolve(mut p, part)
             layout(mut p, u)
             let ty = p.nodes[u]
+            if ty.k == .Ref { panic(p.error(part, "cannot store ref in struct or enum")) }
+            if ty.is_must {
+                if record && !n.is_must { panic(p.error(part, "must field requires must struct")) }
+                p.nodes[t].is_must = true
+            }
             if ty.copy_fn != "" { p.nodes[t].copy_fn = "@copy" + i64_to_str(t) }
             offset = round_up(offset, ty.align) + ty.size
             if record {
@@ -155,6 +176,45 @@ fn method(mut p: Program, t: i64, s: str) -> i64 {
     -1
 }
 
+fn provenance(mut p: Program, f: i64) {
+    let n = p.nodes[f]
+    if p.nodes[n.ty].k != .Ref {
+        if n.prov >= 0 { panic(p.error(f, "provenance requires ref result")) }
+        return
+    }
+    if n.prov < 0 {
+        var count = 0
+        var refs = 0
+        var sole = -1
+        var shared = -1
+        var i = n.list
+        while i >= 0 {
+            if !p.nodes[i].take {
+                count += 1
+                sole = i
+                if p.nodes[p.nodes[i].ty].k == .Ref { refs += 1; shared = i }
+            }
+            i = p.nodes[i].next
+        }
+        if count == 0 { panic(p.error(f, "missing provenance source")) }
+        if refs == 0 && p.nodes[n.list].a < 0 && !p.nodes[n.list].take { sole = n.list }
+        else if refs == 1 { sole = shared }
+        else if count != 1 { panic(p.error(f, "ambiguous provenance: specify 'of(...)'")) }
+        let src = p.add(.Name, n.file, n.line, n.col, p.nodes[sole].s)
+        p.nodes[f].prov = src
+    }
+    var src = p.nodes[f].prov
+    while src >= 0 {
+        distinct(mut p, p.nodes[f].prov, src)
+        let param = lookup(mut p, n.list, p.nodes[src].s)
+        if param < 0 { panic(p.error(src, "unknown provenance source")) }
+        if p.nodes[param].take { panic(p.error(src, "take parameter cannot be provenance source")) }
+        p.nodes[src].sym = param
+        if p.nodes[p.nodes[param].ty].k != .Ref { p.nodes[param].by_ptr = true }
+        src = p.nodes[src].next
+    }
+}
+
 fn signature(mut p: Program, f: i64, owner: i64) {
     let n = p.nodes[f]
     p.nodes[f].owner = owner
@@ -168,8 +228,23 @@ fn signature(mut p: Program, f: i64, owner: i64) {
         distinct(mut p, n.list, i)
         let a = p.nodes[i].a
         p.nodes[i].ty = if a < 0 { owner } else { resolve(mut p, a) }
+        if p.nodes[i].take && p.nodes[p.nodes[i].ty].k == .Ref { panic(p.error(i, "cannot take ref")) }
+        var proj = p.nodes[i].list
+        while proj >= 0 {
+            if p.nodes[owner].k != .Struct { panic(p.error(i, "projection requires struct receiver")) }
+            let name = p.nodes[proj].s
+            let field = lookup(mut p, p.nodes[owner].list, name)
+            if field < 0 { panic(p.error(proj, "unknown projection field")) }
+            if lookup(mut p, p.nodes[i].list, name) != proj { panic(p.error(proj, "duplicate projection field")) }
+            p.nodes[proj].sym = field
+            proj = p.nodes[proj].next
+        }
+        if p.nodes[i].writable && p.nodes[p.nodes[i].ty].k == .Ref {
+            panic(p.error(i, "immutable ref parameter"))
+        }
         i = p.nodes[i].next
     }
+    provenance(mut p, f)
 }
 
 fn declare(mut p: Program) {
@@ -207,6 +282,11 @@ fn declare(mut p: Program) {
         }
     }
     for t in p.types { layout(mut p, t) }
+    // A vector can point forward to an enum whose payload was not laid out yet.
+    for t in p.vectors {
+        let elem = p.nodes[t].a
+        if p.nodes[elem].is_must { panic(p.error(elem, "cannot store must in Vec")) }
+    }
     for m in 0..p.modules.len() {
         var d = p.modules[m].items
         while d >= 0 {
@@ -304,9 +384,48 @@ fn primitive(mut p: Program, owner: i64, s: str) -> i64 {
     }
 }
 
+fn deref(mut p: Program, x: i64, t: i64) -> i64 {
+    if p.nodes[t].k != .Ref { return t }
+    p.nodes[x].coerce = 2
+    p.nodes[x].owner = t
+    p.nodes[x].ty = p.nodes[t].a
+    p.nodes[x].ty
+}
+
+fn projection(mut p: Program, x: i64, field: i64, write: bool) {
+    let n = p.nodes[x]
+    if n.k != .Name || p.nodes[n.sym].k != .Param || p.nodes[n.sym].list < 0 { return }
+    let proj = lookup(mut p, p.nodes[n.sym].list, p.nodes[field].s)
+    if proj < 0 || (write && !p.nodes[proj].writable) { panic(p.error(field, "access outside receiver projection")) }
+}
+
+fn receiver_write(mut p: Program, x: i64, param: i64) -> bool {
+    let n = p.nodes[x]
+    var i = p.nodes[param].list
+    let restricted = n.k == .Name && p.nodes[n.sym].k == .Param && p.nodes[n.sym].list >= 0
+    if restricted && i < 0 { panic(p.error(x, "whole self outside projection")) }
+    var write = p.nodes[param].writable
+    while i >= 0 {
+        projection(mut p, x, i, p.nodes[i].writable)
+        if p.nodes[i].writable { write = true }
+        i = p.nodes[i].next
+    }
+    if write && !restricted { writable(mut p, x) }
+    write
+}
+
 fn writable(mut p: Program, x: i64) {
     let base = p.nodes[x].base
-    if base < 0 || !p.nodes[base].writable { panic(p.error(x, "immutable or non-addressable target")) }
+    if base >= 0 && p.nodes[base].k == .Param && p.nodes[base].list >= 0 {
+        var i = x
+        while p.nodes[i].k != .Name {
+            let left = p.nodes[i].a
+            if p.nodes[left].k == .Name { projection(mut p, left, i, true); return }
+            i = left
+        }
+        panic(p.error(x, "whole self outside projection"))
+    }
+    if base < 0 || p.nodes[p.nodes[base].ty].k == .Ref || !p.nodes[base].writable { panic(p.error(x, "immutable or non-addressable target")) }
 }
 
 fn variant(mut p: Program, x: i64, t: i64) -> i64 {
@@ -401,6 +520,16 @@ impl Checker {
         -1
     }
 
+    fn subject(mut self, mut p: Program, x: i64) -> i64 {
+        if p.nodes[x].k != .Name { return self.value(mut p, x, -1) }
+        let sym = self.local(mut p, p.nodes[x].s)
+        if sym < 0 { panic(p.error(x, "unknown variable '" + p.nodes[x].s + "'")) }
+        p.nodes[x].base = sym
+        p.nodes[x].sym = sym
+        p.nodes[x].ty = p.nodes[sym].ty
+        p.nodes[sym].ty
+    }
+
     fn call(mut self, mut p: Program, x: i64, want: i64) -> i64 {
         let n = p.nodes[x]
         let callee = p.nodes[n.a]
@@ -423,7 +552,8 @@ impl Checker {
                     if f < 0 && static { f = primitive(mut p, t, s) }
                 } else {
                     receiver = left
-                    t = self.value(mut p, left, -1)
+                    t = self.subject(mut p, left)
+                    t = p.unwrap_ref(t)
                     if t == p.never && p.nodes[left].k == .Call { t = p.nodes[p.nodes[left].sym].ty }
                     if aggregate(mut p, t) { f = visible(mut p, n.a, method(mut p, t, s)) }
                     else if !static { f = primitive(mut p, t, s) }
@@ -441,14 +571,18 @@ impl Checker {
             let instance = param >= 0 && p.nodes[param].a < 0
             if instance != (receiver >= 0) { panic(p.error(n.a, "invalid method receiver")) }
             if instance {
-                if p.nodes[param].writable {
-                    writable(mut p, receiver)
+                if receiver_write(mut p, receiver, param) {
                     borrow = p.nodes[receiver].base
                 }
                 param = p.nodes[param].next
             }
         } else if receiver >= 0 && (s == "push" || s == "pop" || s == "set" || s == "clear") {
             writable(mut p, receiver)
+        }
+        if receiver >= 0 && p.nodes[p.nodes[receiver].ty].k == .Ref &&
+            ((p.nodes[f].k == .Fn && !p.nodes[p.nodes[f].list].by_ptr) ||
+            (p.nodes[f].k == .Builtin && p.nodes[p.nodes[f].owner].k != .Vector)) {
+            deref(mut p, receiver, p.nodes[receiver].ty)
         }
         var stops = receiver >= 0 && p.nodes[receiver].ty == p.never
         var i = n.list
@@ -458,7 +592,17 @@ impl Checker {
             if p.nodes[param].writable != arg.writable {
                 panic(p.error(i, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
             }
-            if self.value(mut p, arg.a, p.nodes[param].ty) == p.never { stops = true }
+            let formal = p.nodes[param]
+            let actual = self.value(mut p, arg.a, formal.ty)
+            if arg.take && !formal.take { panic(p.error(i, "unexpected take argument")) }
+            if formal.take && !arg.take && p.nodes[formal.ty].is_must && p.place(arg.a) {
+                panic(p.error(i, "expected take argument"))
+            }
+            if actual == p.never { stops = true }
+            if formal.by_ptr && p.nodes[arg.a].coerce == 2 {
+                p.nodes[arg.a].ty = p.nodes[arg.a].owner
+                p.nodes[arg.a].coerce = 0
+            }
             if arg.writable {
                 writable(mut p, arg.a)
                 let base = p.nodes[arg.a].base
@@ -487,11 +631,11 @@ impl Checker {
         var a = -1
         var b = -1
         if cmp && p.nodes[n.a].k == .Dot && p.nodes[n.a].a < 0 {
-            b = self.value(mut p, n.b, -1)
-            a = self.value(mut p, n.a, b)
+            b = deref(mut p, n.b, self.value(mut p, n.b, -1))
+            a = deref(mut p, n.a, self.value(mut p, n.a, b))
         } else {
-            a = self.value(mut p, n.a, -1)
-            b = self.value(mut p, n.b, a)
+            a = deref(mut p, n.a, self.value(mut p, n.a, -1))
+            b = deref(mut p, n.b, self.value(mut p, n.b, a))
         }
         let t = unify(mut p, x, a, b)
         if t == p.never { return t }
@@ -508,7 +652,7 @@ impl Checker {
 
     fn check_match(mut self, mut p: Program, x: i64, want: i64) -> i64 {
         let n = p.nodes[x]
-        let t = self.value(mut p, n.a, -1)
+        let t = deref(mut p, n.a, self.value(mut p, n.a, -1))
         let tagged = p.nodes[t].k == .Enum
         if !numeric(mut p, t) && t != p.string && t != p.boolean && !tagged { panic(p.error(x, "invalid match type")) }
         var result = p.never
@@ -541,8 +685,11 @@ impl Checker {
                 var arg = pat.list
                 while arg >= 0 {
                     let id = p.nodes[arg].a
-                    if field < 0 || p.nodes[arg].writable || p.nodes[id].k != .Name {
+                    if field < 0 || p.nodes[arg].writable || p.nodes[arg].take || p.nodes[id].k != .Name {
                         panic(p.error(arg, "invalid payload binding"))
+                    }
+                    if p.nodes[id].s == "_" && p.nodes[p.nodes[field].ty].is_must {
+                        panic(p.error(id, "discarded must payload"))
                     }
                     if p.nodes[id].s != "_" {
                         var i = self.locals
@@ -574,6 +721,21 @@ impl Checker {
         }
         if tagged {
             var v = p.nodes[t].list
+            if wildcard && p.nodes[t].is_must {
+                var variant = v
+                while variant >= 0 {
+                    var i = n.list
+                    while i >= 0 && p.nodes[i].sym != variant { i = p.nodes[i].next }
+                    if i < 0 {
+                        var part = p.nodes[variant].list
+                        while part >= 0 {
+                            if p.nodes[p.nodes[part].ty].is_must { panic(p.error(x, "wildcard discards must payload")) }
+                            part = p.nodes[part].next
+                        }
+                    }
+                    variant = p.nodes[variant].next
+                }
+            }
             while v >= 0 { covered -= 1; v = p.nodes[v].next }
         }
         if n.list < 0 || (!wildcard && !(yes && no && t == p.boolean) && !(tagged && covered == 0)) {
@@ -588,13 +750,19 @@ impl Checker {
         let b = n.b
         let save = self.locals
         match n.k {
+            .Borrow => {
+                let t = self.value(mut p, a, -1)
+                if !p.place(a) { panic(p.error(x, "expected place for ref")) }
+                ref_type(mut p, x, t)
+            }
             .Literal => literal(mut p, x)
             .Name => {
-                let sym = self.local(mut p, n.s)
-                if sym < 0 { panic(p.error(x, "unknown variable '" + n.s + "'")) }
-                p.nodes[x].base = sym
-                p.nodes[x].sym = sym
-                p.nodes[sym].ty
+                let t = self.subject(mut p, x)
+                let sym = p.nodes[x].sym
+                if p.nodes[sym].k == .Param && p.nodes[sym].list >= 0 {
+                    panic(p.error(x, "whole self outside projection"))
+                }
+                t
             }
             .Dot => {
                 var t = if a < 0 { want } else { self.prefix(mut p, a, -1) }
@@ -603,7 +771,8 @@ impl Checker {
                     sym = variant(mut p, x, t)
                     if p.nodes[sym].list >= 0 { panic(p.error(x, "missing variant payload")) }
                 } else {
-                    t = self.value(mut p, a, -1)
+                    t = p.unwrap_ref(self.subject(mut p, a))
+                    projection(mut p, a, x, false)
                     if p.nodes[t].k != .Struct { panic(p.error(x, "expected struct")) }
                     sym = visible(mut p, x, lookup(mut p, p.nodes[t].list, n.s))
                     p.nodes[x].base = p.nodes[a].base
@@ -631,7 +800,7 @@ impl Checker {
                 t
             }
             .Index => {
-                let t = self.value(mut p, a, -1)
+                let t = p.unwrap_ref(self.value(mut p, a, -1))
                 if p.nodes[t].k != .Vector { panic(p.error(x, "expected Vec")) }
                 self.value(mut p, b, p.integer)
                 p.nodes[x].base = p.nodes[a].base
@@ -645,7 +814,7 @@ impl Checker {
                     p.nodes[a].ir = p.nodes[a].s
                     return p.integer
                 }
-                let t = self.value(mut p, a, -1)
+                let t = deref(mut p, a, self.value(mut p, a, -1))
                 if t != p.never && !numeric(mut p, t) { panic(p.error(x, "expected integer")) }
                 t
             }
@@ -722,7 +891,7 @@ impl Checker {
             self.value(mut p, n.b, p.integer)
             self.bind(mut p, x, p.integer)
         } else {
-            let t = self.value(mut p, n.a, -1)
+            let t = deref(mut p, n.a, self.value(mut p, n.a, -1))
             if p.nodes[t].k != .Vector { panic(p.error(x, "expected Vec or range")) }
             self.bind(mut p, x, p.nodes[t].a)
         }
@@ -737,10 +906,432 @@ impl Checker {
         if p.nodes[x].k != .Let && p.nodes[x].k != .For { p.nodes[x].ty = t }
         if want >= 0 && want != p.unit && want != p.never {
             if t == p.unit { panic(p.error(x, "missing return value or expression")) }
+            if p.nodes[want].k == .Ref && p.nodes[want].a == t && (p.place(x) || !p.nodes[t].is_must) {
+                p.nodes[x].coerce = 1
+                p.nodes[x].ty = want
+                return want
+            }
+            if p.nodes[t].k == .Ref && p.nodes[t].a == want { return deref(mut p, x, t) }
             unify(mut p, x, want, t)
         }
         t
     }
+}
+
+// A loan is invalidated at the write, but only a use reachable from that
+// write makes it live there. Keep the offending write for the diagnostic.
+struct Origin { root: i64, field: i64 }
+struct Loan { sym: i64, source: Origin, invalid: i64 }
+struct MustSlot { sym: i64, field: i64, active: bool, depth: i64 }
+enum Access { Read, Move, Discard, Path, Dest }
+struct State { loans: Vec[Loan], slots: Vec[MustSlot], reachable: bool }
+struct Flow {
+    current: i64, depth: i64, state: State, back: State, out: State, pending: Vec[Origin]
+}
+
+fn origin_conflicts(a: Origin, b: Origin) -> bool {
+    a.root >= 0 && a.root == b.root && (a.field < 0 || b.field < 0 || a.field == b.field)
+}
+
+fn extend(mut dest: Vec[Origin], sources: Vec[Origin]) {
+    for source in sources {
+        var found = false
+        for prev in dest {
+            if prev.root == source.root && prev.field == source.field { found = true }
+        }
+        if !found { dest.push(source) }
+    }
+}
+
+fn project(mut p: Program, sources: Vec[Origin], field: i64) -> Vec[Origin] {
+    var result = Vec[Origin].new()
+    for o in sources {
+        if o.root >= 0 && o.field < 0 && p.unwrap_ref(p.nodes[o.root].ty) == p.nodes[field].owner {
+            result.push(Origin { root: o.root, field: field })
+        } else { result.push(o) }
+    }
+    result
+}
+
+fn consumed(mut p: Program, x: i64, slot: MustSlot) {
+    if !slot.active { return }
+    let sym = p.nodes[slot.sym]
+    // A leaf take-self method is itself the terminal operation.
+    if slot.field < 0 && sym.k == .Param && sym.a < 0 && p.nodes[sym.ty].k == .Struct { return }
+    panic(p.error(x, "unconsumed must " + sym.s))
+}
+
+impl State {
+    fn merge(mut self, mut p: Program, x: i64, other: State, loop: bool) {
+        if !other.reachable { return }
+        if !self.reachable {
+            self.loans = other.loans
+            self.slots = other.slots
+            self.reachable = true
+            return
+        }
+        for i in 0..self.loans.len() {
+            if other.loans[i].invalid >= 0 { self.loans[i].invalid = other.loans[i].invalid }
+        }
+        for i in self.slots.len()..other.slots.len() { consumed(mut p, x, other.slots[i]) }
+        for i in 0..self.slots.len() {
+            if self.slots[i].active != other.slots[i].active {
+                if loop { panic(p.error(x, "must state changed across loop edge")) }
+                panic(p.error(x, "must consumed inconsistently across branches"))
+            }
+        }
+    }
+}
+
+impl Flow {
+    fn bind(mut self, mut p: Program, sym: i64) {
+        let n = p.nodes[sym]
+        if !p.nodes[n.ty].is_must || (n.k == .Param && !n.take) { return }
+        let start = self.state.slots.len()
+        if n.k == .Param && n.a < 0 && p.nodes[n.ty].k == .Struct {
+            var field = p.nodes[n.ty].list
+            while field >= 0 {
+                if p.nodes[p.nodes[field].ty].is_must {
+                    self.state.slots.push(MustSlot { sym: sym, field: field, active: true, depth: self.depth })
+                }
+                field = p.nodes[field].next
+            }
+        }
+        if self.state.slots.len() == start {
+            self.state.slots.push(MustSlot { sym: sym, field: -1, active: true, depth: self.depth })
+        }
+    }
+
+    fn leave(mut self, mut p: Program, x: i64) {
+        while self.state.slots.len() > 0 && self.state.slots[self.state.slots.len() - 1].depth == self.depth {
+            let slot = self.state.slots.pop()
+            if self.state.reachable { consumed(mut p, x, slot) }
+        }
+        self.depth -= 1
+    }
+
+    fn access(mut self, mut p: Program, x: i64, target: Origin, mode: Access) {
+        let n = p.nodes[x]
+        let moving = mode == .Move && p.nodes[n.ty].is_must
+        let reset = mode == .Dest && p.nodes[n.ty].is_must
+        if moving && (n.coerce == 2 || n.base < 0 || p.nodes[p.nodes[n.base].ty].k == .Ref) {
+            panic(p.error(x, "cannot move borrowed must"))
+        }
+        var found = false
+        for i in 0..self.state.slots.len() {
+            let slot = self.state.slots[i]
+            if !origin_conflicts(target, Origin { root: slot.sym, field: slot.field }) { continue }
+            if (moving || reset) && target.field >= 0 && (slot.field < 0 || p.nodes[slot.field].ty != n.ty) {
+                panic(p.error(x, "must fields require take self"))
+            }
+            found = true
+            if reset {
+                if slot.active { panic(p.error(x, "cannot overwrite live must")) }
+                self.state.slots[i].active = true
+            } else {
+                if !slot.active { panic(p.error(x, "use of moved must")) }
+                if moving { self.state.slots[i].active = false }
+            }
+        }
+        if moving || reset {
+            if !found { panic(p.error(x, "must ownership requires take parameter")) }
+            if moving { self.write(mut p, x, target) }
+        }
+    }
+
+    fn write(mut self, mut p: Program, x: i64, target: Origin) {
+        for src in self.pending {
+            if origin_conflicts(src, target) { panic(p.error(x, "target is borrowed by argument")) }
+        }
+        for i in 0..self.state.loans.len() {
+            if origin_conflicts(self.state.loans[i].source, target) {
+                self.state.loans[i].invalid = x
+            }
+        }
+    }
+
+    fn returned(mut self, mut p: Program, x: i64, sources: Vec[Origin]) {
+        let f = p.nodes[self.current]
+        if self.state.reachable {
+            for slot in self.state.slots { consumed(mut p, x, slot) }
+        }
+        if p.nodes[f.ty].k != .Ref || !self.state.reachable { return }
+        for o in sources {
+            var src = f.prov
+            while src >= 0 && p.nodes[src].sym != o.root { src = p.nodes[src].next }
+            if src < 0 { panic(p.error(x, "provenance escape outside declared sources")) }
+        }
+    }
+
+    fn call(mut self, mut p: Program, x: i64) -> Vec[Origin] {
+        let n = p.nodes[x]
+        let f = p.nodes[n.sym]
+        let saved = self.pending.len()
+        var writes = Vec[Origin].new()
+        var result = Vec[Origin].new()
+        var arg = n.list
+        var param = f.list
+        var receiver = n.b >= 0
+        while receiver || arg >= 0 {
+            let e = if receiver { n.b } else { p.nodes[arg].a }
+            let moving = f.k == .Variant || (f.k == .Fn && p.nodes[param].take)
+            let src = self.walk(mut p, e, if moving { .Move } else { .Read })
+            if !self.state.reachable { break }
+            if receiver && f.k == .Builtin {
+                if f.s == "push" || f.s == "pop" || f.s == "set" || f.s == "clear" {
+                    extend(mut writes, src)
+                } else if p.nodes[p.nodes[e].ty].k == .Ref { extend(mut self.pending, src) }
+            } else {
+                let formal = p.nodes[param]
+                if formal.take && !p.nodes[formal.ty].is_must {
+                    for o in src { self.write(mut p, x, o) }
+                }
+                var borrowed = src
+                if receiver && formal.list >= 0 {
+                    borrowed.clear()
+                    var reads = Vec[Origin].new()
+                    var proj = formal.list
+                    while proj >= 0 {
+                        let fields = project(mut p, src, p.nodes[proj].sym)
+                        extend(mut borrowed, fields)
+                        if p.nodes[proj].writable { extend(mut writes, fields) }
+                        else { extend(mut reads, fields) }
+                        proj = p.nodes[proj].next
+                    }
+                    // Nested projections may collapse onto one top-level
+                    // field. Do not alias a receiver against itself.
+                    for read in reads {
+                        var covered = false
+                        for write in writes {
+                            if origin_conflicts(read, write) { covered = true }
+                        }
+                        if !covered { self.pending.push(read) }
+                    }
+                } else if formal.writable { extend(mut writes, src) }
+                else if formal.by_ptr || p.nodes[formal.ty].k == .Ref || (!moving && p.nodes[formal.ty].is_must) {
+                    extend(mut self.pending, src)
+                }
+                var source = f.prov
+                while source >= 0 {
+                    if p.nodes[source].sym == param { extend(mut result, borrowed) }
+                    source = p.nodes[source].next
+                }
+                param = formal.next
+            }
+            if receiver { receiver = false } else { arg = p.nodes[arg].next }
+        }
+        if self.state.reachable {
+            for o in writes {
+                for slot in self.state.slots {
+                    if !slot.active && origin_conflicts(o, Origin { root: slot.sym, field: slot.field }) {
+                        panic(p.error(x, "must moved while borrowed by mut argument"))
+                    }
+                }
+                self.write(mut p, x, o)
+            }
+        }
+        while self.pending.len() > saved { self.pending.pop() }
+        result
+    }
+
+    fn branch(mut self, mut p: Program, x: i64) -> Vec[Origin] {
+        let n = p.nodes[x]
+        self.walk(mut p, n.a, if n.k == .Match { .Move } else { .Read })
+        let entry = self.state
+        var joined = entry
+        var result = Vec[Origin].new()
+        if n.k == .Match || n.c >= 0 { joined.reachable = false }
+        var arm = if n.k == .If { n.b } else { n.list }
+        while arm >= 0 {
+            self.state = entry
+            let body = if n.k == .If { arm } else { p.nodes[arm].b }
+            self.depth += 1
+            if n.k == .Match && p.nodes[arm].sym >= 0 {
+                var arg = p.nodes[p.nodes[arm].a].list
+                while arg >= 0 {
+                    let id = p.nodes[arg].a
+                    if p.nodes[id].s != "_" { self.bind(mut p, id) }
+                    arg = p.nodes[arg].next
+                }
+            }
+            let src = self.walk(mut p, body, if n.ty == p.unit { .Discard } else { .Move })
+            if self.state.reachable {
+                if n.k == .Match && p.nodes[n.ty].k == .Ref {
+                    for o in src {
+                        if o.root > arm { panic(p.error(arm, "provenance escape from match arm")) }
+                    }
+                }
+                extend(mut result, src)
+            }
+            self.leave(mut p, arm)
+            while self.state.loans.len() > entry.loans.len() { self.state.loans.pop() }
+            joined.merge(mut p, x, self.state, false)
+            arm = if n.k == .Match { p.nodes[arm].next } else if arm == n.b { n.c } else { -1 }
+        }
+        self.state = joined
+        result
+    }
+
+    fn loop(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        let saved = self.pending.len()
+        if n.k == .For {
+            let src = self.walk(mut p, n.a, .Read)
+            if n.b >= 0 { self.walk(mut p, n.b, .Read) }
+            else {
+                // Iteration keeps the borrowed vector's data pointer until loop exit.
+                var base = n.a
+                while p.nodes[base].k == .Dot || p.nodes[base].k == .Index { base = p.nodes[base].a }
+                if p.nodes[n.a].coerce == 2 || p.nodes[p.nodes[base].ty].k == .Ref {
+                    extend(mut self.pending, src)
+                }
+            }
+        }
+        let oldback = self.back
+        let oldout = self.out
+        self.back = self.state
+        self.out = self.state
+        // Bindings are immutable. A back edge can only invalidate an outer
+        // loan, so a second traversal sees every loop-carried invalidation.
+        while true {
+            let entry = self.back
+            self.state = entry
+            if n.k == .While { self.walk(mut p, n.a, .Read) }
+            self.out.merge(mut p, x, self.state, true)
+            self.walk(mut p, n.c, .Discard)
+            self.back.merge(mut p, x, self.state, true)
+            var changed = false
+            for i in 0..entry.loans.len() {
+                if entry.loans[i].invalid < 0 && self.back.loans[i].invalid >= 0 { changed = true }
+            }
+            if !changed { break }
+        }
+        self.state = self.out
+        self.back = oldback
+        self.out = oldout
+        while self.pending.len() > saved { self.pending.pop() }
+    }
+
+    fn walk(mut self, mut p: Program, x: i64, mode: Access) -> Vec[Origin] {
+        var result = Vec[Origin].new()
+        if !self.state.reachable { return result }
+        let n = p.nodes[x]
+        match n.k {
+            .Name => {
+                for loan in self.state.loans {
+                    if loan.sym == n.sym {
+                        if loan.invalid >= 0 { panic(p.error(loan.invalid, "target is still borrowed by " + n.s)) }
+                        result.push(loan.source)
+                    }
+                }
+                if result.len() == 0 { result.push(Origin { root: n.sym, field: -1 }) }
+            }
+            .Dot => {
+                if p.nodes[n.sym].k == .Field { result = project(mut p, self.walk(mut p, n.a, .Path), n.sym) }
+            }
+            .Index => {
+                result = self.walk(mut p, n.a, .Read)
+                let saved = self.pending.len()
+                if p.nodes[p.nodes[n.a].ty].k == .Ref { extend(mut self.pending, result) }
+                self.walk(mut p, n.b, .Read)
+                while self.pending.len() > saved { self.pending.pop() }
+            }
+            .Borrow => result = self.walk(mut p, n.a, .Read)
+            .Call => result = self.call(mut p, x)
+            .Let => {
+                let src = self.walk(mut p, n.a, .Move)
+                self.bind(mut p, x)
+                if p.nodes[n.ty].k == .Ref {
+                    for o in src {
+                        if o.root < 0 { panic(p.error(x, "cannot bind reference to temporary")) }
+                        self.state.loans.push(Loan { sym: x, source: o, invalid: -1 })
+                    }
+                }
+            }
+            .Assign => {
+                let dest = self.walk(mut p, n.a, .Path)
+                self.walk(mut p, n.b, .Move)
+                if self.state.reachable {
+                    for o in dest {
+                        self.access(mut p, n.a, o, .Dest)
+                        self.write(mut p, x, o)
+                    }
+                }
+            }
+            .Block => {
+                self.depth += 1
+                let count = self.state.loans.len()
+                var i = n.list
+                while i >= 0 && self.state.reachable {
+                    let tail = p.nodes[i].next < 0 && !p.nodes[i].semi && n.ty != p.unit
+                    result = self.walk(mut p, i, if tail { .Move } else { .Discard })
+                    i = p.nodes[i].next
+                }
+                if p.nodes[n.ty].k == .Ref {
+                    // Parser allocates a block before all its local declarations.
+                    for o in result {
+                        if o.root > x { panic(p.error(x, "provenance escape from block")) }
+                    }
+                }
+                self.leave(mut p, x)
+                while self.state.loans.len() > count { self.state.loans.pop() }
+            }
+            .Return => {
+                if n.a >= 0 { self.returned(mut p, x, self.walk(mut p, n.a, .Move)) }
+                else { self.returned(mut p, x, Vec[Origin].new()) }
+                self.state.reachable = false
+            }
+            .If => result = self.branch(mut p, x)
+            .Match => result = self.branch(mut p, x)
+            .While => self.loop(mut p, x)
+            .For => self.loop(mut p, x)
+            .Break => { self.out.merge(mut p, x, self.state, true); self.state.reachable = false }
+            .Continue => { self.back.merge(mut p, x, self.state, true); self.state.reachable = false }
+            .Unary => self.walk(mut p, n.a, .Read)
+            .Binary => {
+                self.walk(mut p, n.a, .Read)
+                let before = self.state
+                self.walk(mut p, n.b, .Read)
+                if n.s == "&&" || n.s == "||" { self.state.merge(mut p, x, before, false) }
+            }
+            .Init => {
+                var i = n.list
+                while i >= 0 {
+                    self.walk(mut p, p.nodes[i].a, .Move)
+                    i = p.nodes[i].next
+                }
+            }
+            _ => {}
+        }
+        if n.ty == p.never { self.state.reachable = false }
+        if self.state.reachable && n.k != .Let && n.k != .For {
+            if p.nodes[n.ty].is_must && (mode == .Discard || (mode != .Move && n.coerce != 2 && !p.place(x))) {
+                panic(p.error(x, "discarded must value"))
+            }
+            if p.nodes[n.ty].is_must && mode == .Move && n.coerce == 2 { panic(p.error(x, "cannot move borrowed must")) }
+            if p.place(x) && mode != .Path {
+                for o in result { self.access(mut p, x, o, mode) }
+            }
+        }
+        if !p.place(x) && p.nodes[n.ty].k != .Ref && n.coerce != 2 {
+            result.clear()
+        }
+        if result.len() == 0 { result.push(Origin { root: -1, field: -1 }) }
+        result
+    }
+}
+
+fn check_flow(mut p: Program, f: i64) {
+    let start = State { loans: Vec.new(), slots: Vec.new(), reachable: true }
+    var flow = Flow { current: f, depth: 0, state: start, back: start, out: start, pending: Vec.new() }
+    let body = p.nodes[f].b
+    var i = p.nodes[f].list
+    while i >= 0 {
+        flow.bind(mut p, i)
+        i = p.nodes[i].next
+    }
+    let src = flow.walk(mut p, body, .Move)
+    flow.returned(mut p, body, src)
 }
 
 pub fn check_program(mut p: Program) {
@@ -754,5 +1345,6 @@ pub fn check_program(mut p: Program) {
             i = p.nodes[i].next
         }
         checker.check(mut p, p.nodes[f].b, p.nodes[f].ty)
+        check_flow(mut p, f)
     }
 }

@@ -1,0 +1,7 @@
+// EXPECT_ERROR: borrowed
+fn inc(mut x: i64) -> i64 { x += 1; x }
+fn use_ref(x: ref i64, y: i64) {}
+fn main() {
+    var x = 2
+    use_ref(ref x, inc(mut x))
+}

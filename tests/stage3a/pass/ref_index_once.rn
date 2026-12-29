@@ -1,0 +1,14 @@
+fn bump(mut count: i64) -> i64 {
+    count += 1
+    1
+}
+fn id(s: str) -> ref str { s }
+fn main() {
+    var v = Vec[str].new()
+    v.push("a")
+    v.push("b")
+    let r = ref v
+    var count = 0
+    let value = id(r[bump(mut count)])
+    assert(count == 1 && value == "b", "index evaluated once")
+}

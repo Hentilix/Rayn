@@ -1,0 +1,24 @@
+pub must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+    fn close(take self) { println(i64_to_str(self.id)) }
+    fn read(self) -> i64 { self.id }
+}
+must struct Tx { a: File, b: File }
+impl Tx {
+    fn done(take self) { self.a.close(); finish(take self.b) }
+}
+fn finish(take f: File) { f.close() }
+fn forward(take f: File) -> File { f }
+fn consume(take f: File, early: bool) {
+    if early { finish(take f); return }
+    if f.read() > 0 { f.close() } else { finish(take f) }
+}
+fn main() {
+    let a = File.open(1)
+    let b = forward(take a)
+    let tx = Tx { a: b, b: File.open(2) }
+    tx.done()
+    consume(File.open(3), true)
+    consume(File.open(4), false)
+}

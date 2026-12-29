@@ -1,0 +1,7 @@
+// EXPECT_ERROR: borrowed
+fn view(v: Vec[i64]) -> ref Vec[i64] { v }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    for item in view(v) { v.push(item) }
+}

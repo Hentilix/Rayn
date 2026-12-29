@@ -1,0 +1,8 @@
+// EXPECT_ERROR: borrowed
+fn inc(mut x: i64) { x += 1 }
+fn main() {
+    var x = 2
+    let r = ref x
+    inc(mut x)
+    println(i64_to_str(r))
+}

@@ -1,0 +1,5 @@
+// EXPECT_ERROR: provenance escape
+fn main() {
+    let x = 1
+    let r = if true { let y = 2; ref y } else { ref x }
+}

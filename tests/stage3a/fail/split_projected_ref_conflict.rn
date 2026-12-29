@@ -1,0 +1,11 @@
+// EXPECT_ERROR: borrowed
+struct Game { x: i64, y: i64 }
+impl Game {
+    fn get(self.{x, y}) -> ref i64 { self.x }
+}
+fn main() {
+    var g = Game { x: 1, y: 2 }
+    let r = g.get()
+    g.y += 1
+    println(i64_to_str(r))
+}

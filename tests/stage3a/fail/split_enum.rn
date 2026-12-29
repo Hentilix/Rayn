@@ -1,0 +1,4 @@
+// EXPECT_ERROR: projection
+enum E { A }
+impl E { fn bad(self.{A}) {} }
+fn main() {}

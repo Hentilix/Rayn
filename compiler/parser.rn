@@ -33,6 +33,11 @@ fn append(mut p: Program, parent: i64, mut tail: i64, item: i64) {
     tail = item
 }
 
+fn identifier(s: str) -> bool {
+    s != "" && (alpha(s.byte_at(0)) || s.byte_at(0) == b'_') &&
+        !oneof(s, "fn pub var let if else for in while match return break continue struct enum impl use mut true false")
+}
+
 impl Parser {
     fn peek(mut self) -> str { self.tokens[self.pos].s }
     fn at(mut self, s: str) -> bool { self.peek() == s }
@@ -59,14 +64,15 @@ impl Parser {
         p.add(k, self.file, t.line, t.col, t.s)
     }
     fn name(mut self, mut p: Program, k: NodeKind) -> i64 {
-        let s = self.peek()
-        if s == "" || (!alpha(s.byte_at(0)) && s.byte_at(0) != b'_') ||
-            oneof(s, "fn pub var let if else for in while match return break continue struct enum impl use mut true false") {
-            self.fail("expected identifier")
-        }
+        if !identifier(self.peek()) { self.fail("expected identifier") }
         self.node(mut p, k)
     }
     fn typename(mut self, mut p: Program) -> i64 {
+        if self.at("ref") && identifier(self.tokens[self.pos + 1].s) {
+            let r = self.node(mut p, .Ref)
+            p.nodes[r].a = self.typename(mut p)
+            return r
+        }
         var x = self.name(mut p, .Type)
         if self.eat(".") {
             let y = self.name(mut p, .Type)
@@ -115,6 +121,11 @@ impl Parser {
             self.need(")")
             return x
         }
+        if self.at("ref") && identifier(self.tokens[self.pos + 1].s) {
+            let r = self.node(mut p, .Borrow)
+            p.nodes[r].a = self.expr(mut p, 10, head)
+            return r
+        }
         if self.at("if") { return self.condition(mut p) }
         if self.at("match") { return self.selection(mut p) }
         if self.eat(".") { return self.name(mut p, .Dot) }
@@ -159,6 +170,10 @@ impl Parser {
                     if call {
                         arg = p.add(.Arg, self.file, t.line, t.col, t.s)
                         p.nodes[arg].writable = self.eat("mut")
+                        if !p.nodes[arg].writable && self.at("take") && identifier(self.tokens[self.pos + 1].s) {
+                            self.pos += 1
+                            p.nodes[arg].take = true
+                        }
                     } else {
                         arg = self.name(mut p, .Arg)
                         self.need(":")
@@ -242,16 +257,45 @@ impl Parser {
         var tail = -1
         while !self.eat(")") {
             let writable = self.eat("mut")
+            let moving = !writable && self.at("take") && self.tokens[self.pos + 1].s != ":"
+            if moving { self.pos += 1 }
             let arg = self.name(mut p, .Param)
             p.nodes[arg].writable = writable
+            p.nodes[arg].take = moving
             if !(method && tail < 0 && p.nodes[arg].s == "self") {
                 self.need(":")
                 p.nodes[arg].a = self.typename(mut p)
+            } else if self.eat(".") {
+                if writable || moving { self.fail("invalid projection receiver") }
+                self.need("{")
+                self.lines()
+                var last = -1
+                while true {
+                    let write = self.eat("mut")
+                    let field = self.name(mut p, .Proj)
+                    p.nodes[field].writable = write
+                    append(mut p, arg, mut last, field)
+                    self.separator("}")
+                    if self.eat("}") { break }
+                }
+                p.nodes[arg].by_ptr = true
             }
             append(mut p, f, mut tail, arg)
             self.separator(")")
         }
         if self.eat("->") { p.nodes[f].a = self.typename(mut p) }
+        if self.at("of") && self.tokens[self.pos + 1].s == "(" {
+            self.pos += 2
+            self.lines()
+            var last = -1
+            while true {
+                let src = self.name(mut p, .Name)
+                if last < 0 { p.nodes[f].prov = src } else { p.nodes[last].next = src }
+                last = src
+                self.separator(")")
+                if self.eat(")") { break }
+            }
+        }
         p.nodes[f].b = self.block(mut p)
         p.functions.push(f)
         f
@@ -282,12 +326,15 @@ impl Parser {
     }
     fn declaration(mut self, mut p: Program) -> i64 {
         let visible = self.eat("pub")
+        let required = self.at("must") && self.tokens[self.pos + 1].s == "struct"
+        if required { self.pos += 1 }
         var x = -1
         if self.at("fn") { x = self.function(mut p, false) }
         else if self.at("struct") || self.at("enum") {
             let record = self.at("struct")
             self.pos += 1
             x = self.name(mut p, if record { .Struct } else { .Enum })
+            p.nodes[x].is_must = required
             p.types.push(x)
             self.need("{")
             self.lines()

@@ -1,0 +1,8 @@
+// EXPECT_ERROR: borrowed
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    let r = ref v[0]
+    v.push(2)
+    println(i64_to_str(r))
+}

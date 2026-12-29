@@ -1,0 +1,17 @@
+struct Item { id: i64, name: str }
+fn second(v: ref Vec[Item]) -> ref Item { v[1] }
+fn name(i: Item) -> ref str { i.name }
+fn main() {
+    var v = Vec[Item].new()
+    v.push(Item { id: 1, name: "first" })
+    v.push(Item { id: 257, name: "second" })
+    let r = ref v
+    let t = name(second(r))
+    let n = ref r[1].id
+    assert(t == "second" && n == 257, "stride and forwarding")
+    var bytes = Vec[u8].new()
+    bytes.push(b'a')
+    bytes.push(b'b')
+    let c: ref u8 = bytes[1]
+    assert(c == b'b', "byte stride")
+}

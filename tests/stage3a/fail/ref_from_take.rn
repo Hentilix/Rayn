@@ -1,0 +1,4 @@
+// EXPECT_ERROR: take
+must struct File { id: i64 }
+fn bad(take x: File) -> ref File of(x) { x }
+fn main() {}

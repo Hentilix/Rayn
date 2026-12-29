@@ -1,0 +1,11 @@
+// EXPECT_ERROR: overwrite
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+    fn close(take self) { println(i64_to_str(self.id)) }
+}
+fn main() {
+    var f = File.open(1)
+    f = File.open(2)
+    f.close()
+}

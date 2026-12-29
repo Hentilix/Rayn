@@ -1,0 +1,19 @@
+must struct F { n: i64 }
+impl F { fn close(take self) { assert(self.n == 42, "value") } }
+enum Result { Ok(F), Err }
+fn finish(take r: Result, flag: bool) {
+    let f = match r {
+        .Ok(v) => v
+        .Err => return
+    }
+    match flag {
+        true => { f.close(); return }
+        false => f.close()
+    }
+}
+fn main() {
+    let a = F { n: 42 }
+    let r: Result = .Ok(a)
+    finish(take r, true)
+    finish(Result.Err, false)
+}

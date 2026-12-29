@@ -1,0 +1,8 @@
+// EXPECT_ERROR: borrowed
+must struct F { n: i64 }
+impl F { fn close(take self) {} }
+fn consume(mut a: F, take b: F) { b.close(); a.n = 1 }
+fn main() {
+    var f = F { n: 0 }
+    consume(mut f, take f)
+}

@@ -1,0 +1,4 @@
+// EXPECT_ERROR: projection
+struct G { x: i64, name: str }
+impl G { fn bad(self.{x}) { println(self.name) } }
+fn main() {}

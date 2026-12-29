@@ -1,0 +1,3 @@
+// EXPECT_ERROR: provenance escape
+fn bad(x: i64) -> ref i64 { let y = 1; ref y }
+fn main() {}

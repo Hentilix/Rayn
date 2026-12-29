@@ -1,0 +1,11 @@
+// EXPECT_ERROR: borrowed
+struct Bag { items: Vec[i64] }
+fn main() {
+    var b = Bag { items: Vec.new() }
+    b.items.push(1)
+    let rb = ref b
+    for item in rb.items {
+        b.items.clear()
+        b.items.push(item)
+    }
+}

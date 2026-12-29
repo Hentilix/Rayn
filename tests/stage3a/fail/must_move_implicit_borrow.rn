@@ -1,0 +1,10 @@
+// EXPECT_ERROR: borrowed
+must struct F { n: i64 }
+impl F { fn close(take self) {} }
+fn main() {
+    let f = F { n: 1 }
+    let r: ref F = f
+    let copy: F = r
+    copy.close()
+    f.close()
+}

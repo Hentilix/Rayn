@@ -1,0 +1,10 @@
+// EXPECT_ERROR: loop
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+    fn close(take self) { println(i64_to_str(self.id)) }
+}
+fn main() {
+    let f = File.open(1)
+    while true { f.close() }
+}

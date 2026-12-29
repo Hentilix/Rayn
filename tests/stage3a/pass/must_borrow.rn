@@ -1,0 +1,13 @@
+must struct File { id: i64 }
+impl File {
+    fn close(take self) { println(i64_to_str(self.id)) }
+    fn read(self) -> i64 { self.id }
+}
+fn id(f: File) -> ref i64 { f.id }
+fn main() {
+    let f = File { id: 99 }
+    let a = ref f
+    let r = id(f)
+    assert(a.read() == r && r == 99, "last use")
+    f.close()
+}

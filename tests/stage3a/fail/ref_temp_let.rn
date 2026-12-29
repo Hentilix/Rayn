@@ -1,0 +1,5 @@
+// EXPECT_ERROR: temporary
+fn pick(a: str, b: str, flag: bool) -> ref str of(a, b) { if flag { a } else { b } }
+fn main() {
+    let r = pick("a", "b", true)
+}

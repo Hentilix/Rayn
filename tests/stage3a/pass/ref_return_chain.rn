@@ -1,0 +1,11 @@
+struct Item { name: str, n: i64 }
+fn get(v: Vec[Item]) -> ref Item { v[0] }
+fn identity(s: str) -> ref str { s }
+fn name(v: Vec[Item]) -> ref str { identity(get(v).name) }
+fn main() {
+    var v = Vec[Item].new()
+    v.push(Item { name: "kept", n: 42 })
+    let s = name(v)
+    assert(s == "kept", "nested return by address")
+    println(s)
+}

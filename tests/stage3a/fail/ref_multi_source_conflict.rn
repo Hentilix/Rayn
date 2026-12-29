@@ -1,0 +1,9 @@
+// EXPECT_ERROR: borrowed
+fn pick(a: str, b: str, flag: bool) -> ref str of(a, b) { if flag { a } else { b } }
+fn main() {
+    let a = "a"
+    var b = "b"
+    let r = pick(a, b, true)
+    b = "c"
+    println(r)
+}

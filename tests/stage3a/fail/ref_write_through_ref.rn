@@ -1,0 +1,7 @@
+// EXPECT_ERROR: immutable
+struct P { x: i64 }
+fn main() {
+    var p = P { x: 2 }
+    let r = ref p
+    r.x = 1
+}

@@ -1,0 +1,6 @@
+// EXPECT_ERROR: must
+must struct File { id: i64 }
+enum Res { Ok(File), Err }
+fn main() {
+    let v = Vec[Res].new()
+}

@@ -1,0 +1,30 @@
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+    fn close(take self) { println(i64_to_str(self.id)) }
+}
+enum OpenRes { Ok(File), Err(i64) }
+fn open(id: i64) -> OpenRes {
+    if id < 0 { .Err(id) } else { .Ok(File.open(id)) }
+}
+fn main() {
+    for i in 0..4 {
+        let result = open(i - 1)
+        match result {
+            .Ok(file) => file.close()
+            .Err(code) => { assert(code == -1, "error"); continue }
+        }
+        let local = File.open(i)
+        if i == 2 { local.close(); break }
+        local.close()
+    }
+    var f = File.open(1)
+    var k = 2
+    while k < 5 {
+        f.close()
+        f = File.open(k)
+        k += 1
+    }
+    assert(f.id == 4, "reset")
+    f.close()
+}

@@ -1,0 +1,6 @@
+// EXPECT_ERROR: borrowed
+fn inc(a: ref i64, mut b: i64) { b += a }
+fn main() {
+    var x = 2
+    inc(x, mut x)
+}

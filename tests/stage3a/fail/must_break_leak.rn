@@ -1,0 +1,8 @@
+// EXPECT_ERROR: unconsumed
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+}
+fn main() {
+    while true { let f = File.open(1); break }
+}

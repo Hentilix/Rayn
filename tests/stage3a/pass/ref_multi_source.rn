@@ -1,0 +1,12 @@
+fn pick(a: str, b: str, first: bool) -> ref str of(a, b) {
+    if first { a } else { b }
+}
+fn pass(s: ref str, ignored: bool) -> ref str { s }
+fn main() {
+    let a = "left"
+    let b = "right"
+    let s = pass(pass(pick(a, b, false), false), true)
+    assert(s == "right" && pass(a, true) == "left", "forwarded reference")
+    println(pick("a", "b", true))
+    eprintln(s)
+}

@@ -1,0 +1,11 @@
+// EXPECT_ERROR: borrowed
+struct Game { name: str, score: i64, level: i64 }
+impl Game {
+    fn tick(self.{mut score, level}) { self.score += self.level }
+}
+fn main() {
+    var g = Game { name: "p", score: 1, level: 2 }
+    let r = ref g.score
+    g.tick()
+    println(i64_to_str(r))
+}

@@ -1,0 +1,19 @@
+struct Point { x: i64, y: i64 }
+fn trim_head(s: str) -> ref str { s }
+fn get_x(p: Point) -> ref i64 { return ref p.x }
+fn first(v: Vec[i64]) -> ref i64 { v[0] }
+fn second(v: Vec[str]) -> ref str { v[1] }
+fn main() {
+    let s = "hello"
+    let r = trim_head(s)
+    let p = Point { x: 42, y: 2 }
+    let x = get_x(p)
+    var v = Vec[i64].new()
+    v.push(100)
+    var words = Vec[str].new()
+    words.push("bad")
+    words.push("right")
+    let w = second(words)
+    assert(r == "hello" && x + first(v) == 142 && w == "right", "source address")
+    println(w)
+}

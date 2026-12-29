@@ -1,0 +1,9 @@
+// EXPECT_ERROR: borrowed
+struct Pair { a: i64, b: i64 }
+impl Pair {
+    fn add(self.{a}, mut n: i64) { n += self.a }
+}
+fn main() {
+    var p = Pair { a: 1, b: 2 }
+    p.add(mut p.a)
+}

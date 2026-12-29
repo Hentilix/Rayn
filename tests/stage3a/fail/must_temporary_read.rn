@@ -1,0 +1,9 @@
+// EXPECT_ERROR: must
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+    fn read(self) -> i64 { self.id }
+}
+fn main() {
+    println(i64_to_str(File.open(1).read()))
+}

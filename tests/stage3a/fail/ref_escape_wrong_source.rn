@@ -1,0 +1,3 @@
+// EXPECT_ERROR: provenance escape
+fn bad(a: str, b: str) -> ref str of(a) { return b }
+fn main() {}

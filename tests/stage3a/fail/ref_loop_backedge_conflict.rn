@@ -1,0 +1,6 @@
+// EXPECT_ERROR: borrowed
+fn main() {
+    var x = 1
+    let r = ref x
+    while x < 3 { println(i64_to_str(r)); x += 1 }
+}

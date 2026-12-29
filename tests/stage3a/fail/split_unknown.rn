@@ -1,0 +1,7 @@
+// EXPECT_ERROR: projection
+struct Game { name: str, score: i64, level: i64 }
+impl Game {
+    fn tick(self.{mut score, level}) { self.score += self.level }
+    fn bad(self.{missing}) {}
+}
+fn main() {}

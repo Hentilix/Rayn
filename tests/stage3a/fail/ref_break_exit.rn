@@ -1,0 +1,7 @@
+// EXPECT_ERROR: borrowed
+fn main() {
+    var x = 0
+    let r = ref x
+    for i in 0..3 { x += 1; break }
+    println(i64_to_str(r))
+}

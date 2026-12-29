@@ -1,0 +1,11 @@
+// EXPECT_ERROR: expected take
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+    fn close(take self) { println(i64_to_str(self.id)) }
+}
+fn consume(take f: File) { f.close() }
+fn main() {
+    let f = File.open(1)
+    consume(f)
+}

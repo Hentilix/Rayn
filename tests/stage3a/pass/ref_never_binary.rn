@@ -1,0 +1,12 @@
+enum Kind { A, B }
+fn add(r: ref i64, fail: bool) -> i64 {
+    if fail { panic("no") + r } else { 1 + r }
+}
+fn equal(r: ref Kind, fail: bool) -> bool {
+    if fail { panic("no") == r } else { .A == r }
+}
+fn main() {
+    let n = 41
+    let kind = Kind.A
+    assert(add(n, false) == 42 && equal(kind, false), "never and ref")
+}

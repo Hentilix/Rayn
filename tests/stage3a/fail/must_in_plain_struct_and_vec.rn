@@ -1,0 +1,4 @@
+// EXPECT_ERROR: must
+must struct File { id: i64 }
+struct Bad { f: File }
+fn main() {}

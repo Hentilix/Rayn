@@ -1,0 +1,14 @@
+fn echo(x: ref i64) -> ref i64 { x }
+fn main() {
+    var x = 3
+    let a = 5
+    let r = ref x
+    if x == 3 { x = 4 } else { println(i64_to_str(r)) }
+    let v: ref i64 = match x { 4 => a, _ => x }
+    assert(echo(v) == 5, "match")
+    for i in 0..2 {
+        let b = ref x
+        assert(b >= 4, "last use")
+        x += 1
+    }
+}

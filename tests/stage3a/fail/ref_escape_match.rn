@@ -1,0 +1,6 @@
+// EXPECT_ERROR: provenance escape
+enum E { Value(i64) }
+fn bad(e: E) -> ref i64 {
+    match e { .Value(v) => ref v }
+}
+fn main() {}

@@ -1,0 +1,10 @@
+// EXPECT_ERROR: must
+must struct File { id: i64 }
+impl File {
+    fn open(id: i64) -> File { File { id: id } }
+}
+enum Res { Ok(File), Err }
+fn main() {
+    let r: Res = .Ok(File.open(1))
+    match r { .Ok(_) => {}, .Err => {} }
+}

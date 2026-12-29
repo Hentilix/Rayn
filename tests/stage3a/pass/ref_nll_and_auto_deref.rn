@@ -1,0 +1,17 @@
+struct Point { x: i64 }
+fn main() {
+    var x = 7
+    let r: ref i64 = x
+    let y: i64 = r
+    assert(-r + 10 == 3 && r == y, "arithmetic")
+    x = 8
+    let p = Point { x: x }
+    let q = ref p
+    var v = Vec[i64].new()
+    v.push(q.x)
+    let a = ref v
+    let s = "abc"
+    let b = ref s
+    assert(a.get(0) == 8 && a[0] == q.x && b.len() == 3, "methods")
+    v.clear()
+}

@@ -1,0 +1,21 @@
+struct Counter { n: i64 }
+impl Counter {
+    fn inc(mut self) { self.n += 1 }
+    fn read(self.{n}) -> ref i64 { self.n }
+}
+struct Game { score: Counter, level: i64 }
+impl Game {
+    fn tick(self.{mut score}) { self.score.inc() }
+    fn score_ref(self.{score}) -> ref i64 { self.score.read() }
+}
+fn main() {
+    var g = Game { score: Counter { n: 7 }, level: 9 }
+    let l = ref g.level
+    g.tick()
+    assert(l == 9, "unrelated field")
+    let r = g.score_ref()
+    g.level = 10
+    assert(r == 8, "subfield")
+    let c = ref g.score
+    assert(c.read() == 8, "shared receiver")
+}

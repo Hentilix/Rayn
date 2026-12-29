@@ -1,0 +1,10 @@
+fn take(ref: i64, take: i64) -> i64 { ref + take }
+fn main() {
+    let must = 1
+    let of = 2
+    let copy = take(must, of)
+    assert(take(1, 2) == 3, "two-argument take")
+    let ref = copy
+    let take = 4
+    assert(ref + take == 7, "contextual names")
+}

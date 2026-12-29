@@ -1,0 +1,9 @@
+// EXPECT_ERROR: borrowed
+struct Box { x: i64 }
+fn consume(take value: Box) {}
+fn main() {
+    let b = Box { x: 1 }
+    let r = ref b.x
+    consume(take b)
+    println(i64_to_str(r))
+}

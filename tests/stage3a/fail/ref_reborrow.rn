@@ -1,0 +1,9 @@
+// EXPECT_ERROR: borrowed
+struct Game { x: i64, y: i64 }
+fn main() {
+    var g = Game { x: 1, y: 2 }
+    let whole = ref g
+    let r = ref whole.x
+    g.x = 3
+    println(i64_to_str(r))
+}

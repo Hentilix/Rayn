@@ -1,0 +1,11 @@
+struct Game { level: i64, score: i64 }
+impl Game {
+    fn tick(self.{mut score, level}) { self.score += self.level }
+}
+struct State { game: Game, name: str }
+fn main() {
+    var state = State { game: Game { level: 2, score: 40 }, name: "ok" }
+    let n = ref state.name
+    state.game.tick()
+    assert(n == "ok" && state.game.score == 42, "nested receiver")
+}
