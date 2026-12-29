@@ -1,0 +1,8 @@
+// EXPECT_ERROR: discarded must value
+must struct F {}
+impl F { fn close(take self) { println("closed") } }
+fn open() -> F { println("opened"); F {} }
+effect S { sync get() }
+fn main() {
+    handle { S.get() } with { S.get() => open() }
+}

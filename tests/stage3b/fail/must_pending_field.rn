@@ -1,0 +1,14 @@
+// EXPECT_ERROR: live must
+must struct F {}
+impl F { fn close(take self) {} }
+must struct Pair { f: F, n: i64 }
+impl Pair { fn close(take self) { self.f.close() } }
+effect A { abort fail() }
+fn get() -> i64 with A { A.fail() }
+fn consume(take pair: Pair) { pair.close() }
+fn main() {
+    handle {
+        let f = F {}
+        consume(Pair { f: f, n: get() })
+    } with { A.fail() => {} }
+}

@@ -194,12 +194,13 @@ impl Emitter {
     // Cache index values, never addresses across a potentially mutating expression.
     fn indices(mut self, mut p: Program, x: i64) {
         let n = p.nodes[x]
-        if n.base < 0 || n.k == .Name { return }
+        if n.base < 0 || n.k == .Deref || n.k == .Name { return }
         self.indices(mut p, n.a)
         if !self.terminated && n.k == .Index && n.ir == "" { p.nodes[x].ir = self.generate(mut p, n.b) }
     }
     fn address(mut self, mut p: Program, x: i64) -> str {
         let n = p.nodes[x]
+        if n.k == .Deref { return self.generate(mut p, n.a) }
         if n.k == .Name { return p.nodes[n.sym].addr }
         if n.k == .Dot && p.nodes[n.sym].k == .Field {
             let ty = p.nodes[n.a].ty
@@ -406,7 +407,8 @@ impl Emitter {
             else if p.nodes[u].k == .Vector {
                 if !arg.writable { val = self.spill(mut p, u, val) }
                 args += "ptr " + val
-            } else { args += "i64 " + val }
+            } else if u == p.raw_ptr { args += "ptr " + val }
+            else { args += "i64 " + val }
             i = arg.next
         }
         if t == p.string {
@@ -415,6 +417,7 @@ impl Emitter {
             self.emit("call void @rn_" + s + "(" + args + "ptr " + dest + ")")
             return self.load(mut p, t, dest)
         }
+        if t == p.raw_ptr { return self.ins("call ptr @rn_" + s + "(" + args + ")") }
         if t == p.integer || t == p.boolean {
             let r = self.ins("call i64 @rn_" + s + "(" + args + ")")
             if t == p.boolean { return self.ins("icmp ne i64 " + r + ", 0") }
@@ -607,6 +610,8 @@ impl Emitter {
     fn raw(mut self, mut p: Program, x: i64, n: Node) -> str {
         let t = n.ty
         match n.k {
+            .Deref => return self.load(mut p, t, self.address(mut p, x))
+            .Zero => return "zeroinitializer"
             .Borrow => return self.address(mut p, n.a)
             .Block => {
                 var v = "poison"
@@ -722,6 +727,9 @@ impl Emitter {
     fn module(mut self, mut p: Program) -> str {
         vec_push_str(mut self.out, "source_filename = \"rayn\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n")
         vec_push_str(mut self.out, "%rn.str = type { ptr, i64 }\n%rn.vec = type { ptr, i64, i64 }\n")
+        if p.nodes[p.raw_ptr].state != 0 {
+            vec_push_str(mut self.out, "declare ptr @rn_alloc(i64)\ndeclare void @rn_free(ptr)\n")
+        }
         vec_push_str(mut self.out, "declare void @rn_rt_init(i32, ptr)\n")
         vec_push_str(mut self.out, "declare void @rn_panic(ptr, i64) noreturn\n")
         vec_push_str(mut self.out, "declare void @rn_exit(i64) noreturn\n")

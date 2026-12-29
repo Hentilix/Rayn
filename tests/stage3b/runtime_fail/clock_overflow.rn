@@ -1,0 +1,8 @@
+// EXPECT_ERROR: virtual clock overflow
+fn main() {
+    with sim(0) {
+        Clock.sleep(9223372036854775807)
+        Clock.sleep(1)
+        println(i64_to_str(Clock.now()))
+    }
+}

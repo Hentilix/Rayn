@@ -1,0 +1,3 @@
+// EXPECT_ERROR: resume called more than once
+effect C { ctl c() }
+fn main() { handle { C.c() } with { C.c() => { resume(); resume() } } }

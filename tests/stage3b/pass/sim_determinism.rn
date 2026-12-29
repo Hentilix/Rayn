@@ -1,0 +1,44 @@
+fn draw(seed: i64) -> i64 {
+    with sim(seed) {
+        Clock.sleep(2)
+        assert(Clock.now() == 2, "initial time")
+        let n = Random.next_i64()
+        println(i64_to_str(n))
+        let x = Random.range(2, 9)
+        assert(x >= 2 && x < 9, "range")
+        return n
+    }
+}
+effect Stop { abort stop() }
+effect Yield { ctl tick() }
+fn main() {
+    let a = draw(42)
+    let b = draw(0)
+    let c = draw(1)
+    let d = draw(-1)
+    assert(a == draw(42) && a == -4767286540954276203, "seed 42")
+    assert(b == -2152535657050944081 && c == -7995527694508729151 && d == -1956407806741107680, "seeds")
+    with sim(1) {
+        Clock.sleep(4)
+        for i in 0..3 {
+            with sim(2) {
+                Clock.sleep(10)
+                Random.next_i64()
+                if i == 0 { continue }
+                break
+            }
+        }
+        handle {
+            Clock.sleep(1)
+            assert(Clock.now() == 16 && Random.next_i64() == c, "forward")
+        } with {
+            Clock.now() => Clock.now() + 10
+            Clock.sleep(ms) => Clock.sleep(ms * 2)
+        }
+        handle { with sim(2) { Stop.stop() } } with { Stop.stop() => {} }
+        handle { with sim(2) { Yield.tick(); assert(Clock.now() == 0, "resume") } } with {
+            Yield.tick() => { assert(Clock.now() == 6, "outer"); resume() }
+        }
+        assert(Clock.now() == 6, "restore")
+    }
+}

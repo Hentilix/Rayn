@@ -1,0 +1,5 @@
+// EXPECT_ERROR: sync arm
+effect S { sync s() }
+fn f() throws i64 { throw 1 }
+fn g() throws i64 { handle { S.s() } with { S.s() => f()? } }
+fn main() {}

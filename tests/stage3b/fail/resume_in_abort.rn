@@ -1,0 +1,3 @@
+// EXPECT_ERROR: outside ctl arm
+effect A { abort a() }
+fn main() { handle { A.a() } with { A.a() => resume() } }

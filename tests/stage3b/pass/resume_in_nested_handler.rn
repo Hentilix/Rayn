@@ -1,0 +1,8 @@
+effect C { ctl c() -> i64 }
+effect D { ctl d() -> i64 }
+fn main() {
+    let x = handle { C.c() } with {
+        C.c() => handle { resume(D.d()) } with { D.d() => resume(2) }
+    }
+    assert(x == 2, "nested")
+}

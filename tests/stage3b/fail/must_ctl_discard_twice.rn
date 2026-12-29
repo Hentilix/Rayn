@@ -1,0 +1,11 @@
+// EXPECT_ERROR: use of moved must
+must struct F {}
+impl F {
+    fn close(take self) { println("closed") }
+}
+effect C { ctl go() }
+fn main() {
+    let f = F {}
+    handle { f.close(); C.go(); panic("unreachable") } with { C.go() => {} }
+    f.close()
+}

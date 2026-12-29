@@ -1,0 +1,21 @@
+effect Mixed { abort fail(x: str); ctl ask(v: bool) -> bool; sync inc(n: i64) -> i64 }
+fn run(mut n: i64) -> str with Mixed {
+    var v = Vec[i64].new()
+    v.push(1)
+    v.push(2)
+    for i in v {
+        n += Mixed.inc(i)
+        if Mixed.ask(n == 5) { Mixed.fail("fail") }
+    }
+    "ok"
+}
+fn main() {
+    var n = 0
+    let x = handle { run(mut n) } with {
+        Mixed.ask(v) => resume(v) + "!"
+        Mixed.inc(x) => x + 1
+        Mixed.fail(s) => s
+        return(s) => s + "done"
+    }
+    assert(n == 5 && x == "fail!!", "mixed")
+}

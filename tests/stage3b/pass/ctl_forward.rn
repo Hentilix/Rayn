@@ -1,0 +1,10 @@
+effect C { ctl go(x: i64) -> i64 }
+fn main() {
+    let v = handle {
+        handle { C.go(1) + C.go(2) } with {
+            C.go(x) => resume(C.go(x + 5)) + 1
+        }
+    } with { C.go(v) => resume(v) * 2 }
+    println(i64_to_str(v))
+    assert(v == 60, "ctl forward")
+}

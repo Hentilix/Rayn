@@ -1,0 +1,28 @@
+must struct Token { id: i64 }
+impl Token {
+    fn close(take self) { println("CLOSE " + i64_to_str(self.id)) }
+}
+effect Outer { ctl out() -> i64 }
+effect Inner { ctl inn() -> i64 }
+
+fn main() {
+    let ans = handle {
+        let x = Outer.out()
+        x + 10
+    } with {
+        Outer.out() => {
+            handle {
+                let y = Inner.inn()
+                resume(y)
+            } with {
+                Inner.inn() => {
+                    let t = Token { id: 7 }
+                    let r = resume(1)
+                    t.close()
+                    r
+                }
+            }
+        }
+    }
+    assert(ans == 11, "non-escaping outer resume preserves must across inner resume")
+}

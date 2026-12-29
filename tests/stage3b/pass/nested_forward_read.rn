@@ -1,0 +1,16 @@
+effect S { sync get() }
+effect T { sync read(); sync write() }
+effect U { sync forward() }
+fn main() {
+    var x = 1
+    handle {
+        handle {
+            let r = ref x
+            S.get()
+            assert(r == 1, "read only")
+        } with { S.get() => handle { U.forward() } with { U.forward() => T.read() } }
+    } with {
+        T.read() => assert(x == 1, "read")
+        T.write() => { x = 2 }
+    }
+}

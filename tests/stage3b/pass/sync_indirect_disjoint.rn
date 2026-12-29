@@ -1,0 +1,17 @@
+effect S { sync read(); sync write() }
+effect T { sync step() }
+fn run() with S { S.write(); S.read() }
+fn main() {
+    var x = 1
+    var y = 10
+    let r = ref x
+    handle { run() } with {
+        S.read() => assert(r == 1, "disjoint read")
+        S.write() => { y = 20 }
+    }
+    assert(y == 20, "disjoint write")
+    handle { T.step() } with {
+        T.step() => { assert(r == 1, "single direct call"); x = 2 }
+    }
+    assert(x == 2, "updated after single call")
+}

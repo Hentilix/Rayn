@@ -1,0 +1,14 @@
+// EXPECT_ERROR: live must
+must struct F {}
+impl F {
+    fn close(take self) { println("closed") }
+}
+effect C { ctl go() }
+effect A { abort fail() }
+fn main() {
+    handle {
+        handle { C.go(); A.fail() } with {
+            C.go() => { let f = F {}; println("opened"); resume(); f.close() }
+        }
+    } with { A.fail() => println("escaped") }
+}

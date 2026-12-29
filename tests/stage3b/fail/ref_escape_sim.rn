@@ -1,0 +1,2 @@
+// EXPECT_ERROR: provenance escape
+fn main() { let r = with sim(1) { let x = 1; ref x } }

@@ -1,0 +1,9 @@
+fn resume(effect: i64, abort: i64, sync: i64, ctl: i64) -> i64 with {} {
+    let with = effect + abort
+    let handle = sync + ctl
+    let throws = with + handle
+    let throw = throws
+    let sim = throw + 1
+    sim
+}
+fn main() { assert(resume(1, 2, 3, 4) == 11, "keywords") }

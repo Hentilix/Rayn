@@ -1,0 +1,60 @@
+effect S { sync ping() }
+effect Y { ctl emit(v: i64) -> i64 }
+enum Color { Red, Green, Blue }
+
+fn callee(r: ref i64) -> i64 with Y {
+    let d = Y.emit(1)
+    r + d
+}
+fn pick(x: i64) -> ref i64 of(x) with Y {
+    Y.emit(1)
+    ref x
+}
+fn check_color(c: ref Color) -> i64 with Y {
+    let d = Y.emit(1)
+    let base = match c {
+        .Red => 10,
+        .Green => 100,
+        .Blue => 1000
+    }
+    base + d
+}
+fn id(x: i64) -> ref i64 of(x) { ref x }
+fn return_arm_lit() -> i64 with Y {
+    handle {
+        40
+    } with {
+        S.ping() => {},
+        return(x) => {
+            let r = ref x
+            let d = Y.emit(2)
+            r + d
+        }
+    }
+}
+fn caller() -> i64 with Y {
+    let a = callee(42)
+    let b = pick(42) + 0
+    let c = check_color(Color.Green)
+    let d = callee(id(40))
+    let e = return_arm_lit()
+    assert(a == 43, "literal ref across ctl")
+    assert(b == 42, "literal by_ptr across ctl")
+    assert(c == 101, "payloadless enum ref across ctl")
+    assert(d == 41, "pure by_ptr literal into ctl callee")
+    assert(e == 42, "return arm literal ref across ctl")
+    a + b + c + d + e
+}
+fn main() {
+    let total = handle {
+        caller()
+    } with {
+        Y.emit(v) => {
+            let pad1 = v * 111111
+            let pad2 = pad1 + 222222
+            assert(pad2 > 0, "clobber stack")
+            resume(v)
+        }
+    }
+    assert(total == 269, "total")
+}

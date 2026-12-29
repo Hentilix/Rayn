@@ -1,0 +1,11 @@
+fn f() -> i64 {
+    throw if true { return 42 } else { return 0 }
+}
+fn main() {
+    var x = 0
+    while true {
+        x = f()
+        throw if true { break } else { break }
+    }
+    assert(x == 42, "throw with never operand lowers cleanly")
+}

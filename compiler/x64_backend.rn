@@ -442,7 +442,7 @@ impl Emitter {
     }
     fn read(mut self, mut p: Program, t: i64) -> i64 {
         if !aggregate(mut p, t) {
-            self.mem(if t == p.integer || p.nodes[t].k == .Ref { 0x8b } else { 0xb6 }, 0, 0, 0)
+            self.mem(if t == p.integer || t == p.raw_ptr || p.nodes[t].k == .Ref { 0x8b } else { 0xb6 }, 0, 0, 0)
             return self.save()
         }
         let dest = self.slot(p.nodes[t].size)
@@ -459,7 +459,7 @@ impl Emitter {
     // Evaluate each lvalue index once. Re-walk the path after possible reallocation.
     fn indices(mut self, mut p: Program, x: i64) {
         let n = p.nodes[x]
-        if n.base < 0 || n.k == .Name { return }
+        if n.base < 0 || n.k == .Deref || n.k == .Name { return }
         self.indices(mut p, n.a)
         if !self.terminated && n.k == .Index && self.idx_slot[x] == 0 {
             self.idx_slot[x] = self.generate(mut p, n.b)
@@ -467,7 +467,10 @@ impl Emitter {
     }
     fn address(mut self, mut p: Program, x: i64) {
         let n = p.nodes[x]
-        if n.k == .Name {
+        if n.k == .Deref {
+            let ptr = self.generate(mut p, n.a)
+            if !self.terminated { self.load(0, ptr) }
+        } else if n.k == .Name {
             let off = self.local_off[n.sym]
             if self.local_is_ptr[n.sym] { self.load(0, off) } else { self.lea(0, off) }
         } else if n.k == .Dot && p.nodes[n.sym].k == .Field {
@@ -655,7 +658,7 @@ impl Emitter {
         }
         self.external("rn_" + s)
         if n.ty == p.never { self.terminated = true }
-        if n.ty == p.integer || n.ty == p.boolean {
+        if n.ty == p.raw_ptr || n.ty == p.integer || n.ty == p.boolean {
             if n.ty == p.boolean {
                 self.three(0x48, 0x85, 0xc0)
                 self.setcc(5)
@@ -940,7 +943,13 @@ impl Emitter {
             if self.terminated { return 0 }
             return self.save()
         }
-        if n.k == .Name || n.k == .Index || n.k == .Dot {
+        if n.k == .Zero {
+            let dest = self.slot(p.nodes[t].size)
+            self.lea(7, dest)
+            self.transfer(if aggregate(mut p, t) { p.nodes[t].size } else { 8 }, true)
+            return dest
+        }
+        if n.k == .Deref || n.k == .Name || n.k == .Index || n.k == .Dot {
             if n.k == .Dot && p.nodes[n.sym].k == .Variant { return self.construct(mut p, n) }
             self.address(mut p, x)
             if self.terminated { return 0 }
@@ -1058,7 +1067,7 @@ impl Emitter {
 }
 
 fn aggregate(mut p: Program, t: i64) -> bool {
-    t != p.integer && t != p.byte && t != p.boolean && t != p.unit && t != p.never && p.nodes[t].k != .Ref
+    t != p.integer && t != p.byte && t != p.boolean && t != p.unit && t != p.never && t != p.raw_ptr && p.nodes[t].k != .Ref
 }
 
 fn argreg(k: i64) -> i64 {

@@ -1,0 +1,2 @@
+// EXPECT_ERROR: main cannot declare effects
+fn main() with Random { Random.next_i64() }

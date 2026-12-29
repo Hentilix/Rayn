@@ -1,0 +1,18 @@
+// EXPECT_ERROR: target is borrowed by argument
+effect Ping { sync ping() }
+fn bump(mut x: i64) with Ping {
+    Ping.ping()
+    x += 5
+}
+fn main() {
+    var v: Vec[i64] = Vec.new()
+    v.push(10)
+    handle {
+        bump(mut v[0])
+    } with {
+        Ping.ping() => {
+            for i in 0..100 { v.push(i) }
+        }
+    }
+    println(i64_to_str(v[0]))
+}

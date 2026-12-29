@@ -1,0 +1,6 @@
+// EXPECT_ERROR: unconsumed must
+must struct F {}
+impl F { fn close(take self) {} }
+fn main() {
+    handle { F {} } with { return(v) => {} }
+}

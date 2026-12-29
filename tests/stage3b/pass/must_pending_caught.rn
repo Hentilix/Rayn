@@ -1,0 +1,13 @@
+must struct F {}
+impl F {
+    fn close(take self, mut closed: i64) { closed += 1 }
+}
+effect A { abort fail() }
+fn consume(take f: F, n: i64, mut closed: i64) { assert(n == 0, "caught"); f.close(mut closed) }
+fn get() -> i64 with A { A.fail() }
+fn main() {
+    var closed = 0
+    let f = F {}
+    consume(take f, handle { get() } with { A.fail() => 0 }, mut closed)
+    assert(closed == 1, "closed exactly once")
+}

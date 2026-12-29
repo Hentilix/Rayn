@@ -1,0 +1,12 @@
+must struct F {}
+impl F {
+    fn close(take self, mut closed: i64) { closed += 1 }
+    fn use_it(self) { println("used") }
+}
+effect S { sync get() }
+fn main() {
+    var closed = 0
+    let f = F {}
+    handle { S.get(); f.close(mut closed) } with { S.get() => f.use_it() }
+    assert(closed == 1, "closed exactly once")
+}

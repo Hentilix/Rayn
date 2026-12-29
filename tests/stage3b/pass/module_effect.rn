@@ -1,0 +1,6 @@
+use lib.source
+fn plus() -> i64 with source.Source { source.read() + source.Source.get() }
+fn main() {
+    let n = handle { plus() } with { source.Source.get() => 17 }
+    assert(n == 34, "public effect")
+}

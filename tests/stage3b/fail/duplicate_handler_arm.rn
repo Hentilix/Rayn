@@ -1,0 +1,3 @@
+// EXPECT_ERROR: duplicate handler arm
+effect S { sync s() }
+fn main() { handle { S.s() } with { S.s() => {}, S.s() => {} } }

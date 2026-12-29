@@ -1,0 +1,15 @@
+// EXPECT_ERROR: live must
+must struct F {}
+impl F {
+    fn close(take self) { println("closed") }
+}
+effect A { abort fail() }
+fn consume(take f: F, n: i64) { f.close() }
+fn get() -> i64 with A { A.fail() }
+fn main() {
+    handle {
+        let f = F {}
+        println("opened")
+        consume(take f, get())
+    } with { A.fail() => println("aborted") }
+}

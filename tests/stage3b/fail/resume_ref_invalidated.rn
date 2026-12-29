@@ -1,0 +1,8 @@
+// EXPECT_ERROR: still borrowed
+effect C { ctl go() }
+fn main() {
+    var x = 17
+    let r = handle { C.go(); ref x } with { C.go() => resume() }
+    x = 18
+    assert(r == 17, "loan")
+}

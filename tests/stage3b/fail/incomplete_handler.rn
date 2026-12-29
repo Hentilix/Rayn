@@ -1,0 +1,2 @@
+// EXPECT_ERROR: incomplete handler
+fn main() { handle { Clock.now() } with { Clock.now() => 0 } }

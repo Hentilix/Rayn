@@ -1,0 +1,14 @@
+struct B { n: i64 }
+enum Err { Bad(i64) }
+fn fail(x: i64) throws Err { throw .Bad(x) }
+fn main() {
+    var throw = B { n: 7 }
+    assert(throw.n == 7, "field read")
+    throw.n = 9
+    assert(1 + throw.n + 2 == 12, "field arithmetic")
+    let r = ref throw.n
+    assert(r == 9, "field borrow")
+    var code = 0
+    handle { fail(4)? } with { throw(e) => match e { .Bad(v) => { code = v } } }
+    assert(code == 4, "variant throw still works")
+}

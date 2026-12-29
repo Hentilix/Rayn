@@ -1,0 +1,14 @@
+// EXPECT_ERROR: live must
+must struct F {}
+impl F {
+    fn close(take self) { println("closed") }
+}
+effect C { ctl go() }
+effect D { ctl drop() }
+fn main() {
+    handle {
+        handle { C.go(); D.drop() } with {
+            C.go() => { let f = F {}; println("opened"); resume(); f.close() }
+        }
+    } with { D.drop() => println("escaped") }
+}

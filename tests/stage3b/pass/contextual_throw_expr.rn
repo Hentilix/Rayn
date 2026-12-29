@@ -1,0 +1,12 @@
+fn fail(x: i64) throws i64 {
+    if x < 0 { throw -1 }
+    throw (x + 2)
+}
+fn main() {
+    var code = 0
+    handle { fail(-1)? } with { throw(e) => { code = e } }
+    assert(code == -1, "negative throw")
+    handle { fail(1)? } with { throw(e) => { code = e } }
+    assert(code == 3, "parenthesized throw")
+    if handle { true } with {} { println("condition") }
+}

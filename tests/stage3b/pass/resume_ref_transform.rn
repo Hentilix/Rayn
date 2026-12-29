@@ -1,0 +1,9 @@
+effect C { ctl go() }
+fn main() {
+    let x = 17
+    let r = handle { C.go(); 1 } with {
+        C.go() => resume()
+        return(n) => ref x
+    }
+    assert(r == 17, "return provenance")
+}

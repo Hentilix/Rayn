@@ -1,0 +1,16 @@
+// EXPECT_ERROR: still borrowed
+effect S { sync get() }
+effect U { sync forward() }
+effect T { sync write() }
+fn main() {
+    var x = 1
+    handle {
+        handle {
+            let r = ref x
+            S.get()
+            println(i64_to_str(r))
+        } with {
+            S.get() => handle { U.forward() } with { U.forward() => T.write() }
+        }
+    } with { T.write() => { x = 2 } }
+}

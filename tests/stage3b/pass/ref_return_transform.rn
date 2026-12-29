@@ -1,0 +1,5 @@
+fn main() {
+    let x = 1
+    let r = handle { 3 } with { return(y) => ref x }
+    assert(r == 1, "ref")
+}

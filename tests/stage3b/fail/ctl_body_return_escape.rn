@@ -1,0 +1,3 @@
+// EXPECT_ERROR: return escapes
+effect C { ctl c() }
+fn main() { handle { C.c(); return } with { C.c() => {} } }

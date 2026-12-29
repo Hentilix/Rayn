@@ -1,0 +1,1152 @@
+// Typed lowering. All generated names are arena symbols, never looked up in
+// user modules. Only Ptr, Deref and Zero require additional backend support.
+use ast.{Program, NodeKind, precedence}
+
+fn node(mut p: Program, k: NodeKind, t: i64, a: i64, b: i64) -> i64 {
+    let x = p.add(k, 0, 1, 1, "")
+    p.nodes[x].ty = t
+    p.nodes[x].a = a
+    p.nodes[x].b = b
+    x
+}
+
+fn append(mut p: Program, x: i64, v: i64) {
+    let last = p.nodes[x].scope
+    if last < 0 { p.nodes[x].list = v } else { p.nodes[last].next = v }
+    p.nodes[x].scope = v
+}
+
+fn record(mut p: Program, s: str) -> i64 {
+    let t = p.add(.Struct, 0, 1, 1, s)
+    p.nodes[t].ir = "%" + s + i64_to_str(t)
+    p.nodes[t].align = 8
+    p.types.push(t)
+    t
+}
+
+fn field(mut p: Program, t: i64, ty: i64, s: str) -> i64 {
+    let f = node(mut p, .Field, ty, -1, -1)
+    p.nodes[f].s = s
+    p.nodes[f].index = p.nodes[t].index
+    p.nodes[t].index += 1
+    let a = p.nodes[ty].align
+    p.nodes[t].size = (p.nodes[t].size + a - 1) / a * a + p.nodes[ty].size
+    append(mut p, t, f)
+    f
+}
+
+fn finish(mut p: Program, t: i64) {
+    p.nodes[t].size = (p.nodes[t].size + 7) / 8 * 8
+}
+
+fn function(mut p: Program, s: str, t: i64) -> i64 {
+    let f = node(mut p, .Fn, t, -1, -1)
+    p.nodes[f].ir = "@" + s + i64_to_str(f)
+    p.functions.push(f)
+    f
+}
+
+fn param(mut p: Program, f: i64, t: i64, write: bool) -> i64 {
+    let a = node(mut p, .Param, t, 0, -1)
+    p.nodes[a].writable = write
+    append(mut p, f, a)
+    a
+}
+
+fn name(mut p: Program, s: i64) -> i64 {
+    let x = node(mut p, .Name, p.nodes[s].ty, -1, -1)
+    p.nodes[x].sym = s
+    p.nodes[x].base = s
+    x
+}
+
+fn dot(mut p: Program, v: i64, f: i64) -> i64 {
+    let x = node(mut p, .Dot, p.nodes[f].ty, v, -1)
+    p.nodes[x].sym = f
+    p.nodes[x].base = p.nodes[v].base
+    x
+}
+
+fn ptr(mut p: Program, v: i64) -> i64 { node(mut p, .Borrow, p.raw_ptr, v, -1) }
+fn load(mut p: Program, v: i64, t: i64) -> i64 {
+    let x = node(mut p, .Deref, t, v, -1)
+    p.nodes[x].base = x
+    x
+}
+fn zero(mut p: Program, t: i64) -> i64 { node(mut p, .Zero, t, -1, -1) }
+fn num(mut p: Program, n: i64) -> i64 {
+    if n < 0 {
+        let x = node(mut p, .Unary, p.integer, num(mut p, -n), -1)
+        p.nodes[x].s = "-"
+        return x
+    }
+    let x = node(mut p, .Literal, p.integer, -1, -1)
+    p.nodes[x].ir = i64_to_str(n)
+    x
+}
+fn binary(mut p: Program, a: i64, op: str, b: i64) -> i64 {
+    let cmp = precedence(op) == 3
+    let x = node(mut p, .Binary, if cmp { p.boolean } else { p.nodes[a].ty }, a, b)
+    p.nodes[x].s = op
+    x
+}
+fn block(mut p: Program) -> i64 { node(mut p, .Block, p.unit, -1, -1) }
+fn assign(mut p: Program, b: i64, dest: i64, v: i64) {
+    let x = node(mut p, .Assign, p.unit, dest, v)
+    p.nodes[x].s = "="
+    append(mut p, b, x)
+}
+fn local(mut p: Program, b: i64, v: i64) -> i64 {
+    let x = node(mut p, .Let, p.nodes[v].ty, v, -1)
+    append(mut p, b, x)
+    name(mut p, x)
+}
+fn ret(mut p: Program, b: i64, v: i64) {
+    append(mut p, b, node(mut p, .Return, p.never, v, -1))
+}
+fn when(mut p: Program, b: i64, test: i64) -> i64 {
+    let yes = block(mut p)
+    append(mut p, b, node(mut p, .If, p.unit, test, yes))
+    yes
+}
+fn call(mut p: Program, f: i64) -> i64 {
+    let x = node(mut p, .Call, p.nodes[f].ty, -1, -1)
+    p.nodes[x].sym = f
+    x
+}
+fn arg(mut p: Program, x: i64, a: i64) {
+    append(mut p, x, node(mut p, .Arg, -1, a, -1))
+}
+fn invoke(mut p: Program, f: i64, a: i64) -> i64 {
+    let x = call(mut p, f)
+    arg(mut p, x, a)
+    x
+}
+fn forever(mut p: Program, b: i64, body: i64) {
+    let yes = node(mut p, .Literal, p.boolean, -1, -1)
+    p.nodes[yes].ir = "true"
+    let loop = node(mut p, .While, p.unit, yes, -1)
+    p.nodes[loop].c = body
+    append(mut p, b, loop)
+}
+
+// A scope copies its evidence, sharing only the signal fields in the root.
+// Jumping to an outer block therefore restores *all* bindings atomically.
+struct ABI {
+    ev: i64, root: i64, abort: i64, ctl: i64, resume: i64,
+    alloc: i64, free: i64, drive: i64, drop: i64, header: i64,
+    pc: i64, child: i64, child_fn: i64, parent: i64, saved: i64, evidence: i64,
+    steps: i64, sizes: i64, random: i64
+}
+
+struct Binding { sym: i64, place: i64 }
+struct Lower {
+    abi: ABI, bindings: Vec[Binding], frame: i64, obj: i64, ev: i64, pc: i64,
+    cases: i64, b: i64, stop: i64, advance: i64, unwind: i64,
+    heap: bool, result: i64, output: i64, runner: i64, reply: i64
+}
+
+fn valued(mut p: Program, t: i64) -> bool { t != p.unit && t != p.never }
+
+impl Lower {
+    fn bind(mut self, sym: i64, place: i64) { self.bindings.push(Binding { sym: sym, place: place }) }
+    fn find(mut self, sym: i64) -> i64 {
+        var i = self.bindings.len()
+        while i > 0 {
+            i -= 1
+            if self.bindings[i].sym == sym { return self.bindings[i].place }
+        }
+        panic("missing lowered binding " + i64_to_str(sym))
+    }
+    fn slot(mut self, mut p: Program, t: i64) -> i64 {
+        if !valued(mut p, t) { return -1 }
+        dot(mut p, self.obj, field(mut p, self.frame, t, "tmp"))
+    }
+    fn put(mut self, mut p: Program, dest: i64, v: i64) {
+        if dest >= 0 && v >= 0 { assign(mut p, self.b, dest, v) }
+    }
+    fn snapshot(mut self, mut p: Program, v: i64) -> i64 {
+        if v < 0 { return -1 }
+        let dest = self.slot(mut p, p.nodes[v].ty)
+        if dest >= 0 { self.put(mut p, dest, v) }
+        else { append(mut p, self.b, v) }
+        dest
+    }
+    fn label(mut self, mut p: Program) -> i64 {
+        let b = block(mut p)
+        let id = p.nodes[self.cases].index
+        p.nodes[self.cases].index += 1
+        p.nodes[b].index = id
+        append(mut p, self.cases, node(mut p, .Arm, -1, num(mut p, id), b))
+        b
+    }
+    fn jump_from(mut self, mut p: Program, b: i64, dest: i64) {
+        assign(mut p, b, self.pc, num(mut p, p.nodes[dest].index))
+        append(mut p, b, node(mut p, .Continue, p.never, -1, -1))
+    }
+    fn jump(mut self, mut p: Program, dest: i64) { self.jump_from(mut p, self.b, dest) }
+    fn branch(mut self, mut p: Program, test: i64, dest: i64) {
+        self.jump_from(mut p, when(mut p, self.b, test), dest)
+    }
+    fn signal(mut self, mut p: Program, f: i64) -> i64 {
+        dot(mut p, load(mut p, dot(mut p, self.ev, self.abi.root), self.abi.ev), f)
+    }
+    fn exit(mut self, mut p: Program, v: i64) {
+        // A bottom-typed tail (e.g. sim containing return) has no value edge.
+        if v < 0 && valued(mut p, self.result) { self.jump(mut p, self.unwind); return }
+        if self.heap {
+            self.put(mut p, self.output, v)
+            ret(mut p, self.b, num(mut p, 0))
+        } else { ret(mut p, self.b, if valued(mut p, self.result) { v } else { -1 }) }
+    }
+    fn start(mut self, mut p: Program, fn_id: i64, frame: i64, result: i64, heap: bool) {
+        let b = block(mut p)
+        p.nodes[fn_id].b = b
+        self.frame = frame
+        self.heap = heap
+        self.result = result
+        if heap {
+            let fp = name(mut p, param(mut p, fn_id, p.raw_ptr, false))
+            self.obj = load(mut p, fp, frame)
+            self.ev = load(mut p, dot(mut p, self.obj, self.abi.evidence), self.abi.ev)
+            self.pc = dot(mut p, self.obj, self.abi.pc)
+            if valued(mut p, result) { self.output = dot(mut p, self.obj, p.nodes[frame].base) }
+        } else {
+            self.obj = local(mut p, b, zero(mut p, frame))
+            self.pc = self.slot(mut p, p.integer)
+        }
+        self.cases = node(mut p, .Match, p.unit, self.pc, -1)
+        forever(mut p, b, self.cases)
+        if heap { ret(mut p, b, num(mut p, 2)) }
+        else { ret(mut p, b, if valued(mut p, result) { zero(mut p, result) } else { -1 }) }
+        self.b = self.label(mut p)
+        self.unwind = self.label(mut p)
+        if heap { ret(mut p, self.unwind, num(mut p, 2)) }
+        else { ret(mut p, self.unwind, if valued(mut p, result) { zero(mut p, result) } else { -1 }) }
+    }
+
+    // Keep places as paths. Only the index computations are evaluated before
+    // later arguments, so a Vec reallocation cannot leave a stale address.
+    fn path(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        if n.k == .Name { return self.find(n.sym) }
+        if !p.place(x) { return self.expr(mut p, x) }
+        let a = self.path(mut p, n.a)
+        if a < 0 { return -1 }
+        if n.k == .Dot { return dot(mut p, a, n.sym) }
+        let i = self.expr(mut p, n.b)
+        if i < 0 { return -1 }
+        node(mut p, .Index, p.nodes[p.unwrap_ref(p.nodes[a].ty)].a, a, i)
+    }
+    fn expr(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        if n.coerce != 0 {
+            p.nodes[x].coerce = 0
+            p.nodes[x].ty = if n.coerce == 1 { p.nodes[n.ty].a } else { n.owner }
+            if n.coerce == 1 {
+                var v = self.path(mut p, x)
+                if v < 0 { return -1 }
+                if !p.place(v) { v = self.snapshot(mut p, v) }
+                return self.snapshot(mut p, node(mut p, .Borrow, n.ty, v, -1))
+            }
+            return self.snapshot(mut p, load(mut p, self.expr(mut p, x), n.ty))
+        }
+        if p.place(x) { return self.snapshot(mut p, self.path(mut p, x)) }
+        match n.k {
+            .Literal => return x
+            .Dot => return x
+            .Borrow => {
+                var v = self.path(mut p, n.a)
+                if v < 0 { return -1 }
+                if !p.place(v) { v = self.snapshot(mut p, v) }
+                return self.snapshot(mut p, node(mut p, .Borrow, n.ty, v, -1))
+            }
+            .Block => {
+                var v = -1
+                var i = n.list
+                while i >= 0 {
+                    let next = p.nodes[i].next
+                    v = self.expr(mut p, i)
+                    if p.nodes[i].ty == p.never { break }
+                    i = next
+                }
+                if valued(mut p, n.ty) { return v }
+            }
+            .Let => {
+                let v = self.expr(mut p, n.a)
+                let dest = self.slot(mut p, n.ty)
+                self.put(mut p, dest, v)
+                self.bind(x, dest)
+            }
+            .Assign => {
+                let dest = self.path(mut p, n.a)
+                if dest < 0 { return -1 }
+                let old = if n.s == "=" { -1 } else { self.snapshot(mut p, dest) }
+                var v = self.expr(mut p, n.b)
+                if v < 0 { return -1 }
+                if old >= 0 { v = binary(mut p, old, n.s.slice(0, 1), v) }
+                self.put(mut p, dest, v)
+            }
+            .Unary => {
+                let a = self.expr(mut p, n.a)
+                if a < 0 { return -1 }
+                p.nodes[x].a = a
+                return self.snapshot(mut p, x)
+            }
+            .Binary => {
+                let a = self.expr(mut p, n.a)
+                if a < 0 { return -1 }
+                if n.s == "&&" || n.s == "||" {
+                    let dest = self.snapshot(mut p, a)
+                    let end = self.label(mut p)
+                    let test = if n.s == "||" { a } else { binary(mut p, a, "==", zero(mut p, p.boolean)) }
+                    self.branch(mut p, test, end)
+                    self.put(mut p, dest, self.expr(mut p, n.b))
+                    self.jump(mut p, end)
+                    self.b = end
+                    return dest
+                }
+                let b = self.expr(mut p, n.b)
+                if b < 0 { return -1 }
+                p.nodes[x].a = a
+                p.nodes[x].b = b
+                return self.snapshot(mut p, x)
+            }
+            .Init => {
+                var i = n.list
+                while i >= 0 {
+                    let v = self.expr(mut p, p.nodes[i].a)
+                    if v < 0 { return -1 }
+                    p.nodes[i].a = v
+                    i = p.nodes[i].next
+                }
+                return self.snapshot(mut p, x)
+            }
+            .If => {
+                let test = self.expr(mut p, n.a)
+                if test < 0 { return -1 }
+                let yes = self.label(mut p)
+                let end = self.label(mut p)
+                let dest = self.slot(mut p, n.ty)
+                self.branch(mut p, test, yes)
+                if n.c >= 0 { self.put(mut p, dest, self.expr(mut p, n.c)) }
+                self.jump(mut p, end)
+                self.b = yes
+                self.put(mut p, dest, self.expr(mut p, n.b))
+                self.jump(mut p, end)
+                self.b = end
+                return dest
+            }
+            .Match => {
+                let v = self.expr(mut p, n.a)
+                if v < 0 { return -1 }
+                let sel = node(mut p, .Match, p.unit, v, -1)
+                append(mut p, self.b, sel)
+                let end = self.label(mut p)
+                let dest = self.slot(mut p, n.ty)
+                var i = n.list
+                while i >= 0 {
+                    let a = p.nodes[i]
+                    let b = block(mut p)
+                    let arm = node(mut p, .Arm, -1, a.a, b)
+                    p.nodes[arm].sym = a.sym
+                    append(mut p, sel, arm)
+                    if a.sym >= 0 {
+                        var j = p.nodes[a.a].list
+                        while j >= 0 {
+                            let id = p.nodes[j].a
+                            if p.nodes[id].s != "_" {
+                                let slot = self.slot(mut p, p.nodes[id].ty)
+                                assign(mut p, b, slot, name(mut p, id))
+                                self.bind(id, slot)
+                            }
+                            j = p.nodes[j].next
+                        }
+                    }
+                    self.b = self.label(mut p)
+                    self.jump_from(mut p, b, self.b)
+                    self.put(mut p, dest, self.expr(mut p, a.b))
+                    self.jump(mut p, end)
+                    i = a.next
+                }
+                self.b = end
+                return dest
+            }
+            .Return => {
+                let v = if n.a < 0 { -1 } else { self.expr(mut p, n.a) }
+                self.exit(mut p, v)
+            }
+            .Break => self.jump(mut p, self.stop)
+            .Continue => self.jump(mut p, self.advance)
+            .While => self.loop(mut p, x)
+            .For => self.loop(mut p, x)
+            .Try => return self.expr(mut p, n.a)
+            .Call => return self.invoke_call(mut p, x)
+            .Throw => {
+                let v = self.expr(mut p, n.a)
+                if v >= 0 { self.perform(mut p, invoke(mut p, n.sym, v)) }
+            }
+            .Handle => return self.handler(mut p, x)
+            .Sim => return self.handler(mut p, x)
+            .Resume => return self.resume_call(mut p, x)
+            _ => panic("invalid node in effect lowering")
+        }
+        -1
+    }
+
+    fn loop(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        let stop = self.stop
+        let advance = self.advance
+        let test = self.label(mut p)
+        let body = self.label(mut p)
+        let done = self.label(mut p)
+        var step = test
+        if n.k == .While {
+            self.jump(mut p, test)
+            self.b = test
+            let v = self.expr(mut p, n.a)
+            if v >= 0 { self.branch(mut p, v, body) }
+        } else {
+            let v = self.expr(mut p, n.a)
+            if v < 0 { return }
+            let index = self.snapshot(mut p, if n.b >= 0 { v } else { num(mut p, 0) })
+            var limit = -1
+            if n.b >= 0 { limit = self.expr(mut p, n.b) }
+            else {
+                let len = p.add(.Builtin, 0, 1, 1, "len")
+                p.nodes[len].ty = p.integer
+                p.nodes[len].owner = p.nodes[v].ty
+                let size = call(mut p, len)
+                p.nodes[size].b = v
+                limit = self.snapshot(mut p, size)
+            }
+            if limit < 0 { return }
+            self.jump(mut p, test)
+            step = self.label(mut p)
+            self.b = step
+            if n.inclusive { self.branch(mut p, binary(mut p, index, "==", limit), done) }
+            self.put(mut p, index, binary(mut p, index, "+", num(mut p, 1)))
+            self.jump(mut p, test)
+            self.b = test
+            self.branch(mut p, binary(mut p, index, if n.inclusive { "<=" } else { "<" }, limit), body)
+            let item = if n.b >= 0 { index } else { node(mut p, .Index, n.ty, v, index) }
+            let dest = self.slot(mut p, n.ty)
+            assign(mut p, body, dest, item)
+            self.bind(x, dest)
+        }
+        self.jump(mut p, done)
+        self.b = body
+        self.stop = done
+        self.advance = step
+        self.expr(mut p, n.c)
+        self.jump(mut p, step)
+        self.stop = stop
+        self.advance = advance
+        self.b = done
+    }
+    fn invoke_call(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        let f = p.nodes[n.sym]
+        let c = call(mut p, n.sym)
+        var formal = f.list
+        if n.b >= 0 {
+            var place = false
+            if f.k == .Fn {
+                place = p.nodes[formal].writable || p.nodes[formal].by_ptr
+                formal = p.nodes[formal].next
+            } else { place = f.s == "push" || f.s == "pop" || f.s == "clear" || f.s == "set" }
+            var v = if place { self.path(mut p, n.b) } else { self.expr(mut p, n.b) }
+            if v < 0 { return -1 }
+            if place && !p.place(v) { v = self.snapshot(mut p, v) }
+            p.nodes[c].b = v
+        }
+        var i = n.list
+        while i >= 0 {
+            let a = p.nodes[i]
+            let by_addr = a.writable || p.nodes[formal].by_ptr
+            var v = if by_addr { self.path(mut p, a.a) } else { self.expr(mut p, a.a) }
+            if v < 0 { return -1 }
+            if by_addr && !p.place(v) { v = self.snapshot(mut p, v) }
+            arg(mut p, c, v)
+            p.nodes[p.nodes[c].scope].writable = a.writable
+            formal = p.nodes[formal].next
+            i = a.next
+        }
+        if f.k == .EffectOp { return self.perform(mut p, c) }
+        if f.k == .Fn && (f.eff_kind & 4) != 0 { return self.child_call(mut p, c) }
+        if f.k == .Fn && f.eff_kind != 0 { arg(mut p, c, self.ev) }
+        let v = self.snapshot(mut p, c)
+        if f.k == .Fn && (f.eff_kind & 1) != 0 { self.check_abort(mut p) }
+        v
+    }
+    fn check_abort(mut self, mut p: Program) {
+        let target = self.signal(mut p, self.abi.abort)
+        self.branch(mut p, binary(mut p, target, "!=", zero(mut p, p.raw_ptr)), self.unwind)
+    }
+
+    fn perform(mut self, mut p: Program, c: i64) -> i64 {
+        let id = p.nodes[c].sym
+        let op = p.nodes[id]
+        let e = p.nodes[op.owner]
+        if op.eff_kind == 2 {
+            p.nodes[c].sym = op.base
+            arg(mut p, c, self.ev)
+            return self.snapshot(mut p, c)
+        }
+        let target = dot(mut p, self.ev, e.base)
+        let payload = load(mut p, target, e.owner)
+        self.put(mut p, dot(mut p, payload, p.nodes[e.owner].a), num(mut p, id))
+        var i = p.nodes[c].list
+        var j = op.list
+        while i >= 0 {
+            self.put(mut p, dot(mut p, payload, p.nodes[j].index), p.nodes[i].a)
+            i = p.nodes[i].next
+            j = p.nodes[j].next
+        }
+        if op.eff_kind == 1 {
+            self.put(mut p, self.signal(mut p, self.abi.abort), target)
+            self.jump(mut p, self.unwind)
+            return -1
+        }
+        let dest = self.slot(mut p, op.ty)
+        self.put(mut p, self.signal(mut p, self.abi.ctl), target)
+        self.put(mut p, self.signal(mut p, self.abi.resume), if dest < 0 { zero(mut p, p.raw_ptr) } else { ptr(mut p, dest) })
+        let next = self.label(mut p)
+        self.put(mut p, self.pc, num(mut p, p.nodes[next].index))
+        ret(mut p, self.b, num(mut p, 1))
+        self.b = next
+        dest
+    }
+
+    fn captures(mut self, mut p: Program, env: i64) {
+        var i = p.nodes[p.nodes[env].ty].list
+        while i >= 0 {
+            let sym = p.nodes[i].sym
+            if sym >= 0 { self.bind(sym, load(mut p, dot(mut p, env, i), p.nodes[sym].ty)) }
+            i = p.nodes[i].next
+        }
+    }
+
+    fn handler(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        let outer = self.ev
+        let env_ty = record(mut p, "__Env_H")
+        let prev = field(mut p, env_ty, p.raw_ptr, "prev")
+        if n.k == .Sim {
+            p.nodes[env_ty].a = field(mut p, env_ty, p.integer, "time")
+            p.nodes[env_ty].b = field(mut p, env_ty, p.integer, "state")
+            sim_arms(mut p, x, p.eff_clock)
+            sim_arms(mut p, x, p.eff_random)
+        } else {
+            // Only sync arms and extracted ctl thunks need closure storage.
+            let start = if n.eff_kind == 3 { x } else { n.arms }
+            if start >= 0 {
+                for i in start..n.index {
+                    let sym = p.nodes[i].sym
+                    if p.nodes[i].k != .Name || sym < 0 || sym >= x { continue }
+                    var j = p.nodes[env_ty].list
+                    while j >= 0 && p.nodes[j].sym != sym { j = p.nodes[j].next }
+                    if j >= 0 { continue }
+                    let f = field(mut p, env_ty, p.raw_ptr, "capture")
+                    p.nodes[f].sym = sym
+                }
+            }
+        }
+        finish(mut p, env_ty)
+        let env = self.slot(mut p, env_ty)
+        self.put(mut p, dot(mut p, env, prev), ptr(mut p, outer))
+        if n.k == .Sim {
+            let seed = self.expr(mut p, n.b)
+            if seed < 0 { return -1 }
+            self.put(mut p, dot(mut p, env, p.nodes[env_ty].a), num(mut p, 0))
+            self.put(mut p, dot(mut p, env, p.nodes[env_ty].b), seed)
+        } else {
+            var f = p.nodes[prev].next
+            while f >= 0 {
+                self.put(mut p, dot(mut p, env, f), ptr(mut p, self.find(p.nodes[f].sym)))
+                f = p.nodes[f].next
+            }
+        }
+        let inner = self.snapshot(mut p, outer)
+        var i = p.nodes[x].arms
+        while i >= 0 {
+            let a = p.nodes[i]
+            if a.owner >= 0 {
+                let e = p.nodes[a.owner]
+                var first = p.nodes[x].arms
+                while p.nodes[first].owner != a.owner { first = p.nodes[first].next }
+                if first == i {
+                    let payload = self.slot(mut p, e.owner)
+                    self.put(mut p, dot(mut p, payload, p.nodes[e.owner].b), ptr(mut p, env))
+                    self.put(mut p, dot(mut p, inner, e.index), num(mut p, x))
+                    self.put(mut p, dot(mut p, inner, e.base), ptr(mut p, payload))
+                }
+                if a.eff_kind == 2 { sync_arm(mut p, self.abi, x, i, env_ty) }
+            }
+            i = a.next
+        }
+        if n.eff_kind == 3 { return self.control_handler(mut p, x, env, inner) }
+        let old = self.unwind
+        let caught = self.label(mut p)
+        let end = self.label(mut p)
+        self.ev = inner
+        self.unwind = caught
+        let v = self.expr(mut p, n.a)
+        self.ev = outer
+        self.unwind = old
+        let dest = self.slot(mut p, n.ty)
+        self.normal(mut p, x, v, dest, end)
+        self.b = caught
+        self.arms(mut p, x, inner, 1, dest, end)
+        self.jump(mut p, old)
+        self.b = end
+        dest
+    }
+
+    fn normal(mut self, mut p: Program, x: i64, v: i64, dest: i64, end: i64) {
+        var i = p.nodes[x].arms
+        while i >= 0 && p.nodes[i].eff_kind != 0 { i = p.nodes[i].next }
+        if i >= 0 {
+            if p.nodes[i].list >= 0 {
+                self.bind(p.nodes[i].list, if p.place(v) { v } else { self.snapshot(mut p, v) })
+            }
+            self.put(mut p, dest, self.expr(mut p, p.nodes[i].b))
+        } else { self.put(mut p, dest, v) }
+        self.jump(mut p, end)
+    }
+
+    fn arms(mut self, mut p: Program, x: i64, inner: i64, kind: i64, dest: i64, end: i64) {
+        let target = self.signal(mut p, if kind == 1 { self.abi.abort } else { self.abi.ctl })
+        var i = p.nodes[x].arms
+        while i >= 0 {
+            let a = p.nodes[i]
+            if a.eff_kind == kind {
+                let e = p.nodes[a.owner]
+                let payload_ptr = dot(mut p, inner, e.base)
+                let payload = load(mut p, payload_ptr, e.owner)
+                let op = dot(mut p, payload, p.nodes[e.owner].a)
+                let hit = self.label(mut p)
+                let test = binary(mut p, target, "==", payload_ptr)
+                self.branch(mut p, binary(mut p, test, "&&", binary(mut p, op, "==", num(mut p, a.sym))), hit)
+                let next = self.b
+                self.b = hit
+                self.put(mut p, target, zero(mut p, p.raw_ptr))
+                var j = a.list
+                while j >= 0 {
+                    let val = dot(mut p, payload, p.nodes[p.nodes[j].sym].index)
+                    self.bind(j, self.snapshot(mut p, val))
+                    j = p.nodes[j].next
+                }
+                self.put(mut p, dest, self.expr(mut p, a.b))
+                self.jump(mut p, end)
+                self.b = next
+            }
+            i = a.next
+        }
+    }
+
+    fn allocate(mut self, mut p: Program, t: i64, ev: i64) -> i64 {
+        // Frame sizes become known only after lowering recursive callees.
+        let size = num(mut p, 0)
+        p.nodes[size].sym = t
+        append(mut p, self.abi.sizes, size)
+        let fp = self.snapshot(mut p, invoke(mut p, self.abi.alloc, size))
+        let obj = load(mut p, fp, t)
+        self.put(mut p, dot(mut p, obj, self.abi.child_fn), num(mut p, p.nodes[t].sym))
+        self.put(mut p, dot(mut p, obj, self.abi.evidence), ptr(mut p, ev))
+        obj
+    }
+    fn child_call(mut self, mut p: Program, c: i64) -> i64 {
+        let f = p.nodes[p.nodes[c].sym]
+        let obj = self.allocate(mut p, f.index, self.ev)
+        var i = f.list
+        var j = p.nodes[c].list
+        while i >= 0 {
+            let a = p.nodes[i]
+            var v = if a.a < 0 { p.nodes[c].b } else { p.nodes[j].a }
+            if (a.writable || a.by_ptr) && p.nodes[p.nodes[v].ty].k != .Ref {
+                if !p.place(v) { v = self.snapshot(mut p, v) }
+                v = ptr(mut p, v)
+            }
+            self.put(mut p, dot(mut p, obj, a.index), v)
+            if a.a >= 0 { j = p.nodes[j].next }
+            i = a.next
+        }
+        self.run(mut p, obj, f.ty)
+    }
+
+    // A step never calls another step on the native stack. Request descent
+    // (3) and let the dispatch loop walk the parent links on 0/1/2.
+    fn descend(mut self, mut p: Program, child: i64) -> i64 {
+        self.put(mut p, dot(mut p, self.obj, self.abi.child), child)
+        let drive = self.label(mut p)
+        self.jump(mut p, drive)
+        let after = self.label(mut p)
+        assign(mut p, drive, self.pc, num(mut p, p.nodes[after].index))
+        ret(mut p, drive, num(mut p, 3))
+        self.b = after
+        drive
+    }
+    fn suspend(mut self, mut p: Program, drive: i64) {
+        self.put(mut p, self.pc, num(mut p, p.nodes[drive].index))
+        ret(mut p, self.b, num(mut p, 1))
+    }
+    fn run(mut self, mut p: Program, obj: i64, ty: i64) -> i64 {
+        let fp = p.nodes[obj].a
+        if self.heap {
+            let drive = self.descend(mut p, fp)
+            let ok = self.label(mut p)
+            let target = self.signal(mut p, self.abi.ctl)
+            self.branch(mut p, binary(mut p, target, "==", zero(mut p, p.raw_ptr)), ok)
+            self.suspend(mut p, drive)
+            self.b = ok
+            self.put(mut p, dot(mut p, self.obj, self.abi.child), zero(mut p, p.raw_ptr))
+        } else { append(mut p, self.b, invoke(mut p, self.abi.drive, fp)) }
+        var v = -1
+        if valued(mut p, ty) {
+            v = self.snapshot(mut p, dot(mut p, obj, p.nodes[p.nodes[obj].ty].base))
+        }
+        append(mut p, self.b, invoke(mut p, self.abi.drop, fp))
+        self.check_abort(mut p)
+        v
+    }
+
+    fn control_handler(mut self, mut p: Program, x: i64, env: i64, inner: i64) -> i64 {
+        let n = p.nodes[x]
+        let ty = p.nodes[env].ty
+        let body_ty = p.nodes[n.a].ty
+        let thunk = frame_type(mut p, self.abi, body_ty, "__step_body")
+        let closure = field(mut p, thunk, p.raw_ptr, "env")
+        var body = context(self.abi)
+        body.start(mut p, p.nodes[thunk].sym, thunk, body_ty, true)
+        body.captures(mut p, load(mut p, dot(mut p, body.obj, closure), ty))
+        // A nested body still sees the lexically enclosing arm's resume.
+        // Its own arms will instead bind a fresh runner below.
+        var enclosing = -1
+        if self.runner >= 0 {
+            enclosing = field(mut p, thunk, p.raw_ptr, "enclosing")
+            body.runner = load(mut p, dot(mut p, body.obj, enclosing), p.nodes[self.runner].ty)
+            body.reply = dot(mut p, body.runner, p.nodes[self.reply].sym)
+        }
+        let v = body.expr(mut p, n.a)
+        body.exit(mut p, v)
+        finish(mut p, thunk)
+
+        let runner = frame_type(mut p, self.abi, n.ty, "__run_H")
+        let cap = field(mut p, runner, p.raw_ptr, "env")
+        p.nodes[runner].a = cap
+        var run = context(self.abi)
+        run.start(mut p, p.nodes[runner].sym, runner, n.ty, true)
+        run.runner = run.obj
+        run.captures(mut p, load(mut p, dot(mut p, run.obj, cap), ty))
+        run.drive_handler(mut p, x, thunk)
+        finish(mut p, runner)
+
+        let child = self.allocate(mut p, thunk, inner)
+        self.put(mut p, dot(mut p, child, closure), ptr(mut p, env))
+        if enclosing >= 0 { self.put(mut p, dot(mut p, child, enclosing), ptr(mut p, self.runner)) }
+        let obj = self.allocate(mut p, runner, self.ev)
+        self.put(mut p, dot(mut p, obj, cap), ptr(mut p, env))
+        self.put(mut p, dot(mut p, obj, self.abi.saved), ptr(mut p, child))
+        self.run(mut p, obj, n.ty)
+    }
+
+    fn drive_handler(mut self, mut p: Program, x: i64, thunk: i64) {
+        let saved = dot(mut p, self.obj, self.abi.saved)
+        let fp = self.snapshot(mut p, saved)
+        let body = load(mut p, fp, thunk)
+        let inner = load(mut p, dot(mut p, body, self.abi.evidence), self.abi.ev)
+        let done = self.label(mut p)
+        let aborted = self.label(mut p)
+        let end = self.label(mut p)
+        let dest = self.slot(mut p, self.result)
+        self.put(mut p, saved, zero(mut p, p.raw_ptr))
+        let drive = self.descend(mut p, fp)
+        let nil = zero(mut p, p.raw_ptr)
+        self.branch(mut p, binary(mut p, self.signal(mut p, self.abi.abort), "!=", nil), aborted)
+        self.branch(mut p, binary(mut p, self.signal(mut p, self.abi.ctl), "==", nil), done)
+        // Park this continuation while the arm may itself perform effects.
+        self.put(mut p, saved, fp)
+        let child = dot(mut p, self.obj, self.abi.child)
+        self.put(mut p, child, nil)
+        self.reply = self.snapshot(mut p, self.signal(mut p, self.abi.resume))
+        self.arms(mut p, x, inner, 3, dest, end)
+        self.put(mut p, child, fp)
+        self.put(mut p, saved, nil)
+        self.suspend(mut p, drive)
+        self.b = aborted
+        self.put(mut p, saved, fp)
+        self.put(mut p, child, nil)
+        self.arms(mut p, x, inner, 1, dest, end)
+        self.jump(mut p, self.unwind)
+        self.b = done
+        self.put(mut p, saved, fp)
+        self.put(mut p, child, nil)
+        let v = if p.nodes[thunk].base < 0 { -1 } else { dot(mut p, body, p.nodes[thunk].base) }
+        self.normal(mut p, x, v, dest, end)
+        self.b = end
+        self.exit(mut p, dest)
+    }
+    fn resume_call(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        if n.list >= 0 {
+            let v = self.expr(mut p, p.nodes[n.list].a)
+            if v < 0 { return -1 }
+            self.put(mut p, load(mut p, self.reply, p.nodes[v].ty), v)
+        }
+        let runner = p.nodes[self.runner].ty
+        let obj = self.allocate(mut p, runner, self.ev)
+        let cap = p.nodes[runner].a
+        self.put(mut p, dot(mut p, obj, cap), dot(mut p, self.runner, cap))
+        // Moving the saved pointer is the one-shot ownership transfer.
+        let saved = dot(mut p, self.runner, self.abi.saved)
+        self.put(mut p, dot(mut p, obj, self.abi.saved), saved)
+        self.put(mut p, saved, zero(mut p, p.raw_ptr))
+        self.run(mut p, obj, p.nodes[runner].ty)
+    }
+}
+fn context(abi: ABI) -> Lower {
+    Lower { abi: abi, bindings: Vec.new(), frame: -1, obj: -1, ev: -1, pc: -1,
+        cases: -1, b: -1, stop: -1, advance: -1, unwind: -1,
+        heap: false, result: -1, output: -1, runner: -1, reply: -1 }
+}
+fn sim_arms(mut p: Program, x: i64, e: i64) {
+    var op = p.nodes[e].list
+    while op >= 0 {
+        let a = node(mut p, .HandlerArm, -1, -1, -1)
+        p.nodes[a].owner = e
+        p.nodes[a].sym = op
+        p.nodes[a].eff_kind = 2
+        p.nodes[a].next = p.nodes[x].arms
+        p.nodes[x].arms = a
+        op = p.nodes[op].next
+    }
+}
+
+fn require(mut p: Program, b: i64, test: i64, msg: str) {
+    let text = node(mut p, .Literal, p.string, -1, -1)
+    p.nodes[text].ir = msg
+    p.nodes[text].size = msg.len()
+    let f = p.add(.Builtin, 0, 1, 1, "assert")
+    p.nodes[f].ty = p.unit
+    let c = invoke(mut p, f, test)
+    arg(mut p, c, text)
+    append(mut p, b, c)
+}
+
+fn mix(mut p: Program, z: i64, k: i64, mask: i64) -> i64 {
+    let shift = binary(mut p, z, ">>", num(mut p, k))
+    binary(mut p, z, "^", binary(mut p, shift, "&", num(mut p, mask)))
+}
+
+fn splitmix(mut p: Program) -> i64 {
+    let f = function(mut p, "__splitmix64", p.integer)
+    let state = name(mut p, param(mut p, f, p.integer, true))
+    let b = block(mut p)
+    p.nodes[f].b = b
+    assign(mut p, b, state, binary(mut p, state, "+", num(mut p, -7046029254386353131)))
+    let z = local(mut p, b, state)
+    assign(mut p, b, z, binary(mut p, mix(mut p, z, 30, 17179869183), "*", num(mut p, -4658895280553007687)))
+    assign(mut p, b, z, binary(mut p, mix(mut p, z, 27, 137438953471), "*", num(mut p, -7723592293110705685)))
+    ret(mut p, b, mix(mut p, z, 31, 8589934591))
+    f
+}
+
+fn simulate(mut p: Program, abi: ABI, f: i64, env: i64, s: str) {
+    let b = block(mut p)
+    p.nodes[f].b = b
+    let ty = p.nodes[p.nodes[env].ty]
+    let clock = dot(mut p, env, ty.a)
+    let state = dot(mut p, env, ty.b)
+    let a = p.nodes[p.nodes[f].list].next
+    if s == "now" { ret(mut p, b, clock) }
+    else if s == "sleep" {
+        let ms = name(mut p, a)
+        require(mut p, b, binary(mut p, ms, ">=", num(mut p, 0)), "negative sleep")
+        let remaining = binary(mut p, num(mut p, 9223372036854775807), "-", clock)
+        require(mut p, b, binary(mut p, ms, "<=", remaining), "virtual clock overflow")
+        assign(mut p, b, clock, binary(mut p, clock, "+", ms))
+    } else {
+        let next = invoke(mut p, abi.random, state)
+        if s == "next_i64" { ret(mut p, b, next) }
+        else {
+            let lo = name(mut p, a)
+            let hi = name(mut p, p.nodes[a].next)
+            require(mut p, b, binary(mut p, lo, "<", hi), "empty random range")
+            let bits = binary(mut p, next, "&", num(mut p, 9223372036854775807))
+            ret(mut p, b, binary(mut p, lo, "+", binary(mut p, bits, "%", binary(mut p, hi, "-", lo))))
+        }
+    }
+}
+
+fn sync_arm(mut p: Program, abi: ABI, x: i64, i: i64, ty: i64) {
+    let a = p.nodes[i]
+    let op = p.nodes[a.sym]
+    let f = function(mut p, "__sync_H_op", op.ty)
+    let env = load(mut p, name(mut p, param(mut p, f, p.raw_ptr, false)), ty)
+    var l = context(abi)
+    l.ev = load(mut p, dot(mut p, env, p.nodes[ty].list), abi.ev)
+    l.captures(mut p, env)
+    var j = op.list
+    var k = a.list
+    while j >= 0 {
+        let id = param(mut p, f, p.nodes[j].ty, false)
+        if k >= 0 { l.bind(k, name(mut p, id)); k = p.nodes[k].next }
+        j = p.nodes[j].next
+    }
+    if p.nodes[x].k == .Sim { simulate(mut p, abi, f, env, op.s) }
+    else {
+        l.start(mut p, f, record(mut p, "__Locals"), op.ty, false)
+        let v = l.expr(mut p, a.b)
+        l.exit(mut p, v)
+        finish(mut p, l.frame)
+    }
+    let dispatch = p.nodes[op.base]
+    let e = p.nodes[op.owner]
+    let ev = name(mut p, dispatch.scope)
+    let id = dot(mut p, ev, e.index)
+    let payload = load(mut p, dot(mut p, ev, e.base), e.owner)
+    let c = invoke(mut p, f, dot(mut p, payload, p.nodes[e.owner].b))
+    j = dispatch.list
+    while j != dispatch.scope {
+        arg(mut p, c, name(mut p, j))
+        j = p.nodes[j].next
+    }
+    let b = when(mut p, dispatch.b, binary(mut p, id, "==", num(mut p, x)))
+    if op.ty == p.unit { append(mut p, b, c); ret(mut p, b, -1) }
+    else { ret(mut p, b, c) }
+}
+
+fn frame_type(mut p: Program, abi: ABI, t: i64, prefix: str) -> i64 {
+    let frame = record(mut p, "__Frame_f")
+    p.nodes[frame].ty = t
+    var i = p.nodes[abi.header].list
+    while i >= 0 {
+        field(mut p, frame, p.nodes[i].ty, p.nodes[i].s)
+        i = p.nodes[i].next
+    }
+    let step = function(mut p, prefix, p.integer)
+    p.nodes[frame].sym = step
+    append(mut p, abi.steps, step)
+    if valued(mut p, t) { p.nodes[frame].base = field(mut p, frame, t, "ret_val") }
+    frame
+}
+
+fn trampoline(mut p: Program, abi: ABI) {
+    let b = block(mut p)
+    p.nodes[abi.drive].b = b
+    let fp = local(mut p, b, name(mut p, param(mut p, abi.drive, p.raw_ptr, false)))
+    let obj = load(mut p, fp, abi.header)
+    let child = dot(mut p, obj, abi.child)
+    let parent = dot(mut p, obj, abi.parent)
+    let id = dot(mut p, obj, abi.child_fn)
+    let status = local(mut p, b, num(mut p, 0))
+    let loop = block(mut p)
+    forever(mut p, b, loop)
+    let sel = node(mut p, .Match, p.unit, id, -1)
+    append(mut p, loop, sel)
+    var i = p.nodes[abi.steps].list
+    while i >= 0 {
+        let hit = block(mut p)
+        assign(mut p, hit, status, invoke(mut p, i, fp))
+        append(mut p, sel, node(mut p, .Arm, -1, num(mut p, i), hit))
+        i = p.nodes[i].next
+    }
+    let down = when(mut p, loop, binary(mut p, status, "==", num(mut p, 3)))
+    assign(mut p, down, dot(mut p, load(mut p, child, abi.header), abi.parent), fp)
+    assign(mut p, down, fp, child)
+    append(mut p, down, node(mut p, .Continue, p.never, -1, -1))
+    ret(mut p, when(mut p, loop, binary(mut p, parent, "==", zero(mut p, p.raw_ptr))), -1)
+    assign(mut p, loop, fp, parent)
+
+    // Iterative postorder. A suspended arm can own both an active child
+    // and an unresumed continuation. Clear each edge before descending.
+    let d = block(mut p)
+    p.nodes[abi.drop].b = d
+    let cur = local(mut p, d, name(mut p, param(mut p, abi.drop, p.raw_ptr, false)))
+    let frame = load(mut p, cur, abi.header)
+    let up = dot(mut p, frame, abi.parent)
+    let nil = zero(mut p, p.raw_ptr)
+    assign(mut p, d, up, nil)
+    let walk = block(mut p)
+    forever(mut p, d, walk)
+    for k in 0..2 {
+        let edge = dot(mut p, frame, if k == 0 { abi.child } else { abi.saved })
+        let hit = when(mut p, walk, binary(mut p, edge, "!=", nil))
+        let next = local(mut p, hit, edge)
+        assign(mut p, hit, edge, nil)
+        assign(mut p, hit, dot(mut p, load(mut p, next, abi.header), abi.parent), cur)
+        assign(mut p, hit, cur, next)
+        append(mut p, hit, node(mut p, .Continue, p.never, -1, -1))
+    }
+    let prev = local(mut p, walk, up)
+    append(mut p, walk, invoke(mut p, abi.free, cur))
+    ret(mut p, when(mut p, walk, binary(mut p, prev, "==", nil)), -1)
+    assign(mut p, walk, cur, prev)
+}
+
+// An Effect stores its two evidence fields in index/base and the payload
+// type in owner. Payload a/b identify the operation tag and closure pointer.
+// A sync operation's base is its dispatcher. Other parameters use index
+// for their typed payload field.
+fn evidence(mut p: Program, abi: ABI, e: i64) {
+    let key = "h" + i64_to_str(e)
+    p.nodes[e].index = field(mut p, abi.ev, p.integer, key + "_id")
+    p.nodes[e].base = field(mut p, abi.ev, p.raw_ptr, key + "_env")
+    let payload = record(mut p, "__Payload_E")
+    p.nodes[e].owner = payload
+    p.nodes[payload].a = field(mut p, payload, p.integer, "op")
+    p.nodes[payload].b = field(mut p, payload, p.raw_ptr, "env")
+    var op = p.nodes[e].list
+    while op >= 0 {
+        let n = p.nodes[op]
+        var i = n.list
+        if n.eff_kind == 2 {
+            let f = function(mut p, "__perform_E_op", n.ty)
+            p.nodes[f].b = block(mut p)
+            p.nodes[op].base = f
+            while i >= 0 {
+                param(mut p, f, p.nodes[i].ty, false)
+                i = p.nodes[i].next
+            }
+            param(mut p, f, abi.ev, true)
+        } else {
+            while i >= 0 {
+                p.nodes[i].index = field(mut p, payload, p.nodes[i].ty, p.nodes[i].s)
+                i = p.nodes[i].next
+            }
+        }
+        op = n.next
+    }
+    finish(mut p, payload)
+}
+
+fn prepare(mut p: Program, abi: ABI, f: i64) {
+    let n = p.nodes[f]
+    var i = n.list
+    if (n.eff_kind & 4) != 0 {
+        let frame = frame_type(mut p, abi, n.ty, "__step_f")
+        p.nodes[f].index = frame
+        while i >= 0 {
+            let a = p.nodes[i]
+            let t = if a.writable || a.by_ptr { p.raw_ptr } else { a.ty }
+            p.nodes[i].index = field(mut p, frame, t, a.s)
+            i = a.next
+        }
+    } else {
+        p.functions.push(f)
+        if n.eff_kind != 0 {
+            while i >= 0 {
+                p.nodes[f].scope = i
+                i = p.nodes[i].next
+            }
+            p.nodes[f].base = param(mut p, f, abi.ev, true)
+        }
+    }
+}
+
+fn lower_function(mut p: Program, abi: ABI, f: i64) {
+    let n = p.nodes[f]
+    if n.arms < 0 && n.eff_kind == 0 { return }
+    var l = context(abi)
+    if (n.eff_kind & 4) != 0 {
+        l.start(mut p, p.nodes[n.index].sym, n.index, n.ty, true)
+    } else {
+        l.start(mut p, f, record(mut p, "__Locals"), n.ty, false)
+        if n.base >= 0 { l.ev = name(mut p, n.base) }
+        else {
+            l.ev = l.slot(mut p, abi.ev)
+            l.put(mut p, dot(mut p, l.ev, abi.root), ptr(mut p, l.ev))
+        }
+    }
+    var i = n.list
+    while i >= 0 && i != n.base {
+        let a = p.nodes[i]
+        var place = name(mut p, i)
+        if l.heap {
+            place = dot(mut p, l.obj, a.index)
+            if a.writable || a.by_ptr { place = load(mut p, place, a.ty) }
+        }
+        l.bind(i, place)
+        i = a.next
+    }
+    let v = l.expr(mut p, n.b)
+    l.exit(mut p, v)
+    finish(mut p, l.frame)
+}
+
+pub fn lower_effects(mut p: Program) {
+    var used = false
+    for f in p.functions {
+        if p.nodes[f].arms >= 0 { used = true }
+    }
+    if !used { return }
+    let functions = p.functions
+    p.functions.clear()
+    let ev = record(mut p, "__Ev")
+    let header = record(mut p, "__Frame")
+    let alloc = p.add(.Builtin, 0, 1, 1, "alloc")
+    let free = p.add(.Builtin, 0, 1, 1, "free")
+    p.nodes[alloc].ty = p.raw_ptr
+    p.nodes[free].ty = p.unit
+    var abi = ABI {
+        ev: ev, root: field(mut p, ev, p.raw_ptr, "root"),
+        abort: field(mut p, ev, p.raw_ptr, "abort_target"),
+        ctl: field(mut p, ev, p.raw_ptr, "ctl_target"),
+        resume: field(mut p, ev, p.raw_ptr, "ctl_resume_ptr"),
+        alloc: alloc, free: free, drive: -1, drop: -1, header: header,
+        pc: field(mut p, header, p.integer, "state"),
+        child: field(mut p, header, p.raw_ptr, "child"),
+        child_fn: field(mut p, header, p.integer, "child_fn"),
+        parent: field(mut p, header, p.raw_ptr, "parent"),
+        saved: field(mut p, header, p.raw_ptr, "saved"),
+        evidence: field(mut p, header, p.raw_ptr, "evidence"),
+        steps: block(mut p), sizes: block(mut p), random: -1
+    }
+    let count = p.nodes.len()
+    var ctl = false
+    for i in 0..count {
+        let n = p.nodes[i]
+        if n.k == .Sim {
+            p.nodes[p.eff_clock].payload = true
+            p.nodes[p.eff_random].payload = true
+            if abi.random < 0 { abi.random = splitmix(mut p) }
+        }
+        if n.k == .HandlerArm && n.owner >= 0 { p.nodes[n.owner].payload = true }
+        if n.k == .Call && n.sym >= 0 && p.nodes[n.sym].k == .EffectOp {
+            p.nodes[p.nodes[n.sym].owner].payload = true
+        }
+        if n.k == .Throw && n.sym >= 0 { p.nodes[p.nodes[n.sym].owner].payload = true }
+        if (n.k == .Handle && n.eff_kind == 3) || (n.k == .Fn && (n.eff_kind & 4) != 0) { ctl = true }
+    }
+    if ctl {
+        p.nodes[p.raw_ptr].state = 1
+        abi.drive = function(mut p, "__dispatch_step", p.unit)
+        abi.drop = function(mut p, "__drop_frame", p.unit)
+    }
+    for e in p.effects {
+        if p.nodes[e].payload { evidence(mut p, abi, e) }
+    }
+    finish(mut p, ev)
+    for f in functions { prepare(mut p, abi, f) }
+    for f in functions { lower_function(mut p, abi, f) }
+    for e in p.effects {
+        if !p.nodes[e].payload { continue }
+        var op = p.nodes[e].list
+        while op >= 0 {
+            let f = p.nodes[op].base
+            if f >= 0 {
+                require(mut p, p.nodes[f].b, zero(mut p, p.boolean), "invalid sync evidence")
+                ret(mut p, p.nodes[f].b, if p.nodes[f].ty == p.unit { -1 } else { zero(mut p, p.nodes[f].ty) })
+            }
+            op = p.nodes[op].next
+        }
+    }
+    if ctl { trampoline(mut p, abi) }
+    var size = p.nodes[abi.sizes].list
+    while size >= 0 {
+        p.nodes[size].ir = i64_to_str(p.nodes[p.nodes[size].sym].size)
+        size = p.nodes[size].next
+    }
+}

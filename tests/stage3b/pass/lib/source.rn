@@ -1,0 +1,2 @@
+pub effect Source { sync get() -> i64 }
+pub fn read() -> i64 with Source { Source.get() }

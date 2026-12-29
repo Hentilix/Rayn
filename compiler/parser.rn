@@ -2,7 +2,10 @@ use diag.{diagnostic}
 use ast.{Program, Module, NodeKind, precedence}
 use lexer.{Token, lex, alpha, digit, oneof}
 
-struct Parser { tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str }
+struct Parser {
+    tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str,
+    ident_mask: i64, throw_mask: i64, deferred_ambig: i64
+}
 
 pub fn load_module(mut p: Program, dir: str, path: str, from: i64) -> i64 {
     for i in 0..p.modules.len() {
@@ -13,7 +16,10 @@ pub fn load_module(mut p: Program, dir: str, path: str, from: i64) -> i64 {
     }
     let id = p.modules.len()
     p.modules.push(Module { path: path, loading: true, items: -1 })
-    var parser = Parser { tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir }
+    var parser = Parser {
+        tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir,
+        ident_mask: 0, throw_mask: 0, deferred_ambig: 0
+    }
     lex(path, mut parser.tokens)
     parser.lines()
     var tail = -1
@@ -106,7 +112,10 @@ impl Parser {
         while !self.eat("}") {
             let t = self.tokens[self.pos]
             let arm = p.add(.Arm, self.file, t.line, t.col, t.s)
+            let old_ident = self.ident_mask
+            self.ident_mask = 14
             p.nodes[arm].a = self.expr(mut p, 1, false)
+            self.ident_mask = old_ident
             self.need("=>")
             p.nodes[arm].b = if self.at("{") { self.block(mut p) } else { self.statement(mut p) }
             append(mut p, x, mut tail, arm)
@@ -114,8 +123,110 @@ impl Parser {
         }
         x
     }
+    fn handler(mut self, mut p: Program) -> i64 {
+        let h = self.node(mut p, .Handle)
+        p.nodes[h].a = self.block(mut p)
+        self.lines()
+        self.need("with")
+        self.need("{")
+        self.lines()
+        var tail = -1
+        while !self.eat("}") {
+            let t = self.tokens[self.pos]
+            let arm = p.add(.HandlerArm, self.file, t.line, t.col, t.s)
+            if self.at("return") || (self.at("throw") && self.tokens[self.pos + 1].s == "(") {
+                self.pos += 1
+            } else {
+                var e = self.name(mut p, .Type)
+                self.need(".")
+                if self.peek() != "" && self.tokens[self.pos + 1].s == "." {
+                    let qualified = self.name(mut p, .Type)
+                    p.nodes[qualified].a = e
+                    e = qualified
+                    self.need(".")
+                }
+                p.nodes[arm].a = e
+                p.nodes[arm].c = self.name(mut p, .Name)
+            }
+            self.need("(")
+            var last = -1
+            while !self.eat(")") {
+                let arg = self.name(mut p, .Param)
+                if t.s == "throw" && self.eat(":") { p.nodes[arg].a = self.typename(mut p) }
+                append(mut p, arm, mut last, arg)
+                self.separator(")")
+            }
+            self.need("=>")
+            p.nodes[arm].b = if self.at("{") { self.block(mut p) } else { self.statement(mut p) }
+            if tail < 0 { p.nodes[h].arms = arm } else { p.nodes[tail].next = arm }
+            tail = arm
+            self.separator("}")
+        }
+        // Exclusive end of the lexical range used for closure capture.
+        p.nodes[h].index = p.nodes.len()
+        h
+    }
+    // A condition named handle also precedes a block. Only a following
+    // with-clause distinguishes the handler from the ordinary expression.
+    fn handler_ahead(mut self) -> bool {
+        var depth = 1
+        var i = self.pos + 2
+        while depth > 0 {
+            let s = self.tokens[i].s
+            if s == "" { return false }
+            if s == "{" { depth += 1 }
+            if s == "}" { depth -= 1 }
+            i += 1
+        }
+        while self.tokens[i].s == "\n" { i += 1 }
+        self.tokens[i].s == "with" && self.tokens[i + 1].s == "{"
+    }
+    fn throw_ambig(mut self) -> i64 {
+        if !self.at("throw") { return 0 }
+        let next = self.tokens[self.pos + 1].s
+        if next == "." { return 1 }
+        if next == "-" { return 2 }
+        if next == "(" {
+            let after = self.tokens[self.pos + 2].s
+            if after == ")" || after == "" || after == "mut" || after == "\n" { return 0 }
+            if after == "take" && identifier(self.tokens[self.pos + 3].s) { return 0 }
+            var depth = 1
+            var i = self.pos + 2
+            while depth > 0 {
+                let s = self.tokens[i].s
+                if s == "" { return 0 }
+                if s == "(" || s == "[" || s == "{" { depth += 1 }
+                else if s == ")" || s == "]" || s == "}" { depth -= 1 }
+                else if (s == "," || s == "\n") && depth == 1 { return 0 }
+                i += 1
+            }
+            return 3
+        }
+        0
+    }
     fn primary(mut self, mut p: Program, head: bool) -> i64 {
         let t = self.tokens[self.pos]
+        if t.s == "" { self.fail("expected expression") }
+        let next = self.tokens[self.pos + 1].s
+        if self.at("handle") && next == "{" && self.handler_ahead() { return self.handler(mut p) }
+        if self.at("with") && next == "sim" && self.tokens[self.pos + 2].s == "(" {
+            let x = self.node(mut p, .Sim)
+            self.pos += 2
+            p.nodes[x].b = self.expr(mut p, 1, false)
+            self.need(")")
+            p.nodes[x].a = self.block(mut p)
+            return x
+        }
+        if self.at("throw") {
+            let ambig = self.throw_ambig()
+            let forced = ambig != 0 && (self.throw_mask & (1 << ambig)) != 0
+            let plain = next != "" && !oneof(next, ". ( ) [ ] { } , ; - ? .. ..= \n = += -= *= /= %= == != < <= > >= && || & | ^ << >> + * / %")
+            if forced || plain {
+                let x = self.node(mut p, .Throw)
+                p.nodes[x].a = self.expr(mut p, 1, head)
+                return x
+            }
+        }
         if self.eat("(") {
             let x = self.expr(mut p, 1, false)
             self.need(")")
@@ -144,10 +255,75 @@ impl Parser {
         self.name(mut p, .Name)
     }
     fn expr(mut self, mut p: Program, min: i64, head: bool) -> i64 {
+        let start = self.pos
+        let t = self.tokens[start]
+        let kind = self.throw_ambig()
+        if kind != 0 && ((self.ident_mask | self.throw_mask) & (1 << kind)) == 0 {
+            let old_ident = self.ident_mask
+            let old_throw = self.throw_mask
+            let old_def = self.deferred_ambig
+            self.ident_mask = old_ident | (1 << kind)
+            self.deferred_ambig = 0
+            let ident_node = self.expr_inner(mut p, min, head)
+            let pos1 = self.pos
+            self.ident_mask = old_ident
+            self.pos = start
+            self.throw_mask = old_throw | (1 << kind)
+            self.deferred_ambig = 0
+            let throw_node = self.expr_inner(mut p, min, head)
+            let pos2 = self.pos
+            self.throw_mask = old_throw
+            if pos1 == pos2 {
+                self.deferred_ambig = old_def
+                let x = p.add(.Throw, self.file, t.line, t.col, "throw")
+                p.nodes[x].a = throw_node
+                p.nodes[x].b = ident_node
+                p.nodes[x].c = kind
+                return x
+            }
+            self.pos = pos1
+            self.deferred_ambig = if old_def != 0 { old_def } else { kind }
+            return ident_node
+        }
+        if min == 1 {
+            let old_def = self.deferred_ambig
+            self.deferred_ambig = 0
+            let ident_node = self.expr_inner(mut p, 1, head)
+            let def = self.deferred_ambig
+            if def != 0 && ((self.ident_mask | self.throw_mask) & (1 << def)) == 0 {
+                let pos1 = self.pos
+                let old_throw = self.throw_mask
+                self.pos = start
+                self.throw_mask = old_throw | (1 << def)
+                self.deferred_ambig = 0
+                let throw_node = self.expr_inner(mut p, 1, head)
+                let pos2 = self.pos
+                self.throw_mask = old_throw
+                self.deferred_ambig = old_def
+                if pos1 == pos2 {
+                    let x = p.add(.Throw, self.file, t.line, t.col, "throw")
+                    p.nodes[x].a = throw_node
+                    p.nodes[x].b = ident_node
+                    p.nodes[x].c = def
+                    return x
+                }
+                self.pos = pos1
+                return ident_node
+            }
+            self.deferred_ambig = old_def
+            return ident_node
+        }
+        self.expr_inner(mut p, min, head)
+    }
+    fn expr_inner(mut self, mut p: Program, min: i64, head: bool) -> i64 {
         var x = self.primary(mut p, head)
         while true {
             let k = p.nodes[x].k
-            if self.eat(".") {
+            if self.at("?") {
+                let y = self.node(mut p, .Try)
+                p.nodes[y].a = x
+                x = y
+            } else if self.eat(".") {
                 let y = self.name(mut p, .Dot)
                 p.nodes[y].a = x
                 x = y
@@ -296,6 +472,19 @@ impl Parser {
                 if self.eat(")") { break }
             }
         }
+        if self.eat("throws") { p.nodes[f].throws = self.typename(mut p) }
+        if self.eat("with") {
+            if self.eat("{") { self.need("}") }
+            else {
+                var last = -1
+                while true {
+                    let e = self.typename(mut p)
+                    if last < 0 { p.nodes[f].effs = e } else { p.nodes[last].next = e }
+                    last = e
+                    if !self.eat(",") { break }
+                }
+            }
+        }
         p.nodes[f].b = self.block(mut p)
         p.functions.push(f)
         f
@@ -330,6 +519,35 @@ impl Parser {
         if required { self.pos += 1 }
         var x = -1
         if self.at("fn") { x = self.function(mut p, false) }
+        else if self.at("effect") && identifier(self.tokens[self.pos + 1].s) {
+            self.pos += 1
+            x = self.name(mut p, .Effect)
+            p.effects.push(x)
+            self.need("{")
+            self.lines()
+            var tail = -1
+            while !self.eat("}") {
+                let kind = match self.peek() {
+                    "abort" => 1, "sync" => 2, "ctl" => 3, _ => 0
+                }
+                if kind == 0 { self.fail("expected abort, sync or ctl") }
+                self.pos += 1
+                let op = self.name(mut p, .EffectOp)
+                p.nodes[op].eff_kind = kind
+                self.need("(")
+                var last = -1
+                while !self.eat(")") {
+                    let arg = self.name(mut p, .Param)
+                    self.need(":")
+                    p.nodes[arg].a = self.typename(mut p)
+                    append(mut p, op, mut last, arg)
+                    self.separator(")")
+                }
+                if self.eat("->") { p.nodes[op].a = self.typename(mut p) }
+                append(mut p, x, mut tail, op)
+                if self.eat(";") { self.lines() } else { self.separator("}") }
+            }
+        }
         else if self.at("struct") || self.at("enum") {
             let record = self.at("struct")
             self.pos += 1

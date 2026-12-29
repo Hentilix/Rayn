@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unhandled effect
+effect S { sync s() }
+fn main() { S.s() }

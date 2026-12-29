@@ -1,0 +1,6 @@
+effect C { ctl go() }
+fn main() {
+    let x = 17
+    let r = handle { C.go(); ref x } with { C.go() => resume() }
+    assert(r == 17, "resume provenance")
+}

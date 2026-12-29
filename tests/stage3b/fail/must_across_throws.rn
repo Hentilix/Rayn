@@ -1,0 +1,5 @@
+// EXPECT_ERROR: live must
+must struct F {}
+impl F { fn close(take self) {} }
+fn f() throws i64 { throw 1 }
+fn main() { handle { let v = F {}; f()?; v.close() } with { throw(e) => {} } }

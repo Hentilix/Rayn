@@ -1,0 +1,17 @@
+effect Log { sync log(v: i64) }
+effect Counter { sync inc() -> i64 }
+struct Box { n: i64 }
+impl Box {
+    fn tick(self) with Log, Counter { Log.log(self.n + Counter.inc()) }
+}
+fn run(b: Box) with Counter, Log { b.tick(); b.tick() }
+fn main() {
+    var b = Box { n: 0 }
+    var count = 0
+    var log = Vec[i64].new()
+    handle { run(Box { n: 10 }) } with {
+        Log.log(x) => { log.push(x); count += 1 }
+        Counter.inc() => { b.n += 1; b.n }
+    }
+    assert(count == 2 && b.n == 2 && log[0] == 11 && log[1] == 12, "captures")
+}

@@ -1,0 +1,5 @@
+// EXPECT_ERROR: must consumed inconsistently
+must struct F {}
+impl F { fn close(take self) {} }
+effect A { abort a() }
+fn main() { let v = F {}; handle { if true { A.a() }; v.close() } with { A.a() => {} } }

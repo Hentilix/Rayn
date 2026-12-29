@@ -1,7 +1,7 @@
 use diag.{diagnostic}
 use ast.{Program, NodeKind, precedence}
 
-struct Checker { locals: i64, current: i64, loops: i64 }
+struct Checker { locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
 
 fn scalar(mut p: Program, k: NodeKind, s: str, ir: str, size: i64) -> i64 {
     let t = p.add(k, 0, 1, 1, s)
@@ -74,6 +74,9 @@ fn global(mut p: Program, m: i64, s: str) -> i64 {
         } else if n.k != .Impl && n.s == s { return d }
         d = n.next
     }
+    if s == "Clock" || s == "Random" { simulation_effects(mut p) }
+    if s == "Clock" { return p.eff_clock }
+    if s == "Random" { return p.eff_random }
     -1
 }
 
@@ -215,6 +218,102 @@ fn provenance(mut p: Program, f: i64) {
     }
 }
 
+// Operation kinds are 1 (abort), 2 (sync), 3 (ctl). Effect and function
+// summaries use one bit per kind, including mixed declarations.
+fn effect_name(mut p: Program, x: i64) -> i64 {
+    let n = p.nodes[x]
+    var e = global(mut p, n.file, n.s)
+    if n.a >= 0 {
+        let m = global(mut p, n.file, p.nodes[n.a].s)
+        if m < 0 || p.nodes[m].k != .Use { panic(p.error(x, "expected module")) }
+        e = exported(mut p, p.nodes[m].module, x)
+    }
+    if e < 0 || p.nodes[e].k != .Effect || n.k != .Type || n.b >= 0 {
+        panic(p.error(x, "unknown effect '" + n.s + "'"))
+    }
+    p.nodes[x].sym = e
+    e
+}
+
+fn base_effect(mut p: Program, s: str) -> i64 {
+    let e = p.add(.Effect, 0, 1, 1, s)
+    p.effects.push(e)
+    e
+}
+
+fn operation(mut p: Program, e: i64, s: str, ret: i64, a: i64, b: i64) {
+    let op = builtin(mut p, e, s, ret, a, b, false)
+    p.builtins.pop()
+    p.nodes[op].k = .EffectOp
+    p.nodes[op].next = p.nodes[e].list
+    p.nodes[e].list = op
+    p.nodes[op].eff_kind = if ret == p.never { 1 } else { 2 }
+    p.nodes[e].state = p.nodes[op].eff_kind
+}
+
+fn throwing(mut p: Program, t: i64, x: i64) -> i64 {
+    if p.nodes[t].k == .Ref || p.nodes[t].is_must { panic(p.error(x, "invalid error type")) }
+    for e in p.effects {
+        if p.nodes[e].ty == t { return e }
+    }
+    let e = base_effect(mut p, "Throw[" + p.nodes[t].s + "]")
+    p.nodes[e].ty = t
+    operation(mut p, e, "throw", p.never, t, -1)
+    e
+}
+
+fn effect_declarations(mut p: Program) {
+    for e in p.effects {
+        let n = p.nodes[e]
+        var op = n.list
+        if op < 0 { panic(p.error(e, "empty effect")) }
+        while op >= 0 {
+            distinct(mut p, n.list, op)
+            let kind = p.nodes[op].eff_kind
+            p.nodes[e].state = p.nodes[e].state | (1 << (kind - 1))
+            p.nodes[op].owner = e
+            let a = p.nodes[op].a
+            var t = p.unit
+            if a >= 0 && p.nodes[a].s != "void" { t = resolve(mut p, a) }
+            if p.nodes[t].k == .Ref { panic(p.error(op, "ref in effect result")) }
+            if kind == 1 && t != p.unit { panic(p.error(op, "abort cannot return")) }
+            p.nodes[op].ty = if kind == 1 { p.never } else { t }
+            var i = p.nodes[op].list
+            while i >= 0 {
+                distinct(mut p, p.nodes[op].list, i)
+                let u = resolve(mut p, p.nodes[i].a)
+                if kind != 2 && p.nodes[u].k == .Ref { panic(p.error(i, "ref in effect argument")) }
+                if p.nodes[u].is_must { panic(p.error(i, "cannot pass must to effect")) }
+                p.nodes[i].ty = u
+                i = p.nodes[i].next
+            }
+            op = p.nodes[op].next
+        }
+    }
+}
+
+// Delay synthetic symbols so effect-free programs retain the same arena
+// indices, including the names of generated Vec copy helpers.
+fn simulation_effects(mut p: Program) {
+    if p.eff_clock >= 0 { return }
+    p.eff_clock = base_effect(mut p, "Clock")
+    operation(mut p, p.eff_clock, "now", p.integer, -1, -1)
+    operation(mut p, p.eff_clock, "sleep", p.unit, p.integer, -1)
+    p.eff_random = base_effect(mut p, "Random")
+    operation(mut p, p.eff_random, "next_i64", p.integer, -1, -1)
+    operation(mut p, p.eff_random, "range", p.integer, p.integer, p.integer)
+}
+
+fn handles(mut p: Program, h: i64, e: i64) -> bool {
+    if p.nodes[h].k == .Sim { return e == p.eff_clock || e == p.eff_random }
+    var arm = p.nodes[h].arms
+    while arm >= 0 {
+        if p.nodes[arm].owner == e { return true }
+        arm = p.nodes[arm].next
+    }
+    false
+}
+
 fn signature(mut p: Program, f: i64, owner: i64) {
     let n = p.nodes[f]
     p.nodes[f].owner = owner
@@ -245,6 +344,21 @@ fn signature(mut p: Program, f: i64, owner: i64) {
         i = p.nodes[i].next
     }
     provenance(mut p, f)
+    if n.throws >= 0 {
+        p.nodes[f].throws = throwing(mut p, resolve(mut p, n.throws), f)
+        p.nodes[f].eff_kind = 1
+    }
+    var eff = n.effs
+    while eff >= 0 {
+        let e = effect_name(mut p, eff)
+        var prev = n.effs
+        while prev != eff {
+            if p.nodes[prev].sym == e { panic(p.error(eff, "duplicate effect")) }
+            prev = p.nodes[prev].next
+        }
+        p.nodes[f].eff_kind = p.nodes[f].eff_kind | p.nodes[e].state
+        eff = p.nodes[eff].next
+    }
 }
 
 fn declare(mut p: Program) {
@@ -282,6 +396,7 @@ fn declare(mut p: Program) {
         }
     }
     for t in p.types { layout(mut p, t) }
+    effect_declarations(mut p)
     // A vector can point forward to an enum whose payload was not laid out yet.
     for t in p.vectors {
         let elem = p.nodes[t].a
@@ -310,6 +425,7 @@ fn declare(mut p: Program) {
         (p.nodes[f].ty != p.unit && p.nodes[f].ty != p.integer) {
         panic(diagnostic(p.modules[0].path, 1, 1, "expected fn main() or fn main() -> i64"))
     }
+    if p.nodes[f].eff_kind != 0 { panic(p.error(f, "main cannot declare effects")) }
     p.entry = f
 }
 
@@ -481,6 +597,16 @@ fn literal(mut p: Program, x: i64) -> i64 {
     p.integer
 }
 
+fn mark_escape(mut p: Program, h: i64) {
+    if p.nodes[h].state != 0 { return }
+    p.nodes[h].state = 1
+    var edge = p.nodes[h].prov
+    while edge >= 0 {
+        mark_escape(mut p, p.nodes[edge].sym)
+        edge = p.nodes[edge].next
+    }
+}
+
 impl Checker {
     fn local(mut self, mut p: Program, s: str) -> i64 {
         var v = self.locals
@@ -530,6 +656,212 @@ impl Checker {
         p.nodes[sym].ty
     }
 
+    fn record_write(mut self, mut p: Program, x: i64) {
+        let root = p.nodes[x].base
+        var arm = self.arm
+        while arm >= 0 && root >= 0 && root < arm {
+            let w = p.add(.Name, 0, 1, 1, "")
+            p.nodes[w].sym = root
+            var field = x
+            while p.nodes[field].k == .Dot || p.nodes[field].k == .Index {
+                if p.nodes[p.nodes[field].a].k == .Name && p.nodes[field].k == .Dot {
+                    p.nodes[w].owner = p.nodes[field].sym
+                }
+                field = p.nodes[field].a
+            }
+            p.nodes[w].next = p.nodes[arm].effs
+            p.nodes[arm].effs = w
+            arm = p.nodes[arm].scope
+        }
+    }
+    fn require_effect(mut self, mut p: Program, x: i64, e: i64, flags: i64, direct: i64) {
+        if self.sync && (flags & 5) != 0 { panic(p.error(x, "sync arm cannot abort or suspend")) }
+        p.nodes[self.current].arms = x
+        var h = self.handler
+        while h >= 0 {
+            if p.nodes[e].ty >= 0 && p.nodes[h].throws >= 0 {
+                let arm = p.nodes[h].throws
+                if p.nodes[arm].owner >= 0 && p.nodes[arm].owner != e {
+                    panic(p.error(arm, "ambiguous throw arm: annotate error type"))
+                }
+                p.nodes[arm].owner = e
+                p.nodes[arm].sym = p.nodes[e].list
+            }
+            if handles(mut p, h, e) {
+                // Forwarding can invalidate a loan created inside the inner body.
+                // Outer arm writes become known only after checking that body.
+                if self.arm >= 0 && h < self.arm && p.nodes[h].k == .Handle {
+                    var target = p.nodes[h].arms
+                    while target >= 0 {
+                        let op = p.nodes[target].sym
+                        if p.nodes[target].owner == e && (direct < 0 || direct == op) {
+                            var caller = self.arm
+                            while caller > h {
+                                let edge = p.add(.Name, 0, 1, 1, "")
+                                p.nodes[edge].sym = target
+                                p.nodes[edge].next = p.nodes[caller].prov
+                                p.nodes[caller].prov = edge
+                                caller = p.nodes[caller].scope
+                            }
+                        }
+                        target = p.nodes[target].next
+                    }
+                }
+                break
+            }
+            // An outward transfer can bypass cleanup following resume.
+            if (flags & 5) != 0 { mark_escape(mut p, h) }
+            h = p.nodes[h].scope
+        }
+        if (flags & 5) != 0 {
+            var arm = self.arm
+            while arm >= 0 && p.nodes[arm].base > h {
+                mark_escape(mut p, p.nodes[arm].base)
+                arm = p.nodes[arm].scope
+            }
+        }
+        if h >= 0 { return }
+        let f = p.nodes[self.current]
+        if f.throws == e { return }
+        var i = f.effs
+        while i >= 0 {
+            if p.nodes[i].sym == e { return }
+            i = p.nodes[i].next
+        }
+        panic(p.error(x, "unhandled effect " + p.nodes[e].s))
+    }
+
+    fn check_handler(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let n = p.nodes[x]
+        let old = self.handler
+        let loops = self.loops
+        let boundary = self.boundary
+        let arm = self.arm
+        let sync = self.sync
+        p.nodes[self.current].arms = x
+        p.nodes[x].scope = old
+        var i = n.arms
+        var transform = -1
+        var control = false
+        if n.k == .Sim {
+            simulation_effects(mut p)
+            self.value(mut p, n.b, p.integer)
+        }
+        while i >= 0 {
+            let a = p.nodes[i]
+            if a.a >= 0 {
+                let e = effect_name(mut p, a.a)
+                let op = lookup(mut p, p.nodes[e].list, p.nodes[a.c].s)
+                if op < 0 { panic(p.error(i, "unknown operation")) }
+                p.nodes[i].owner = e
+                p.nodes[i].sym = op
+                p.nodes[i].eff_kind = p.nodes[op].eff_kind
+                if p.nodes[op].eff_kind == 3 { control = true }
+            } else if a.s == "return" {
+                if transform >= 0 { panic(p.error(i, "duplicate handler arm")) }
+                transform = i
+            } else {
+                if a.list < 0 || p.nodes[a.list].next >= 0 { panic(p.error(i, "expected one error binding")) }
+                p.nodes[i].eff_kind = 1
+                let ty = p.nodes[a.list].a
+                if ty < 0 {
+                    if p.nodes[x].throws >= 0 { panic(p.error(i, "duplicate handler arm")) }
+                    p.nodes[x].throws = i
+                } else {
+                    let e = throwing(mut p, resolve(mut p, ty), i)
+                    p.nodes[i].owner = e
+                    p.nodes[i].sym = p.nodes[e].list
+                }
+            }
+            i = a.next
+        }
+        if control { self.loops = 0; self.boundary = true; p.nodes[x].eff_kind = 3 }
+        self.handler = x
+        // Discarding a handler result does not erase the type of resume.
+        let expected = if control && want == p.unit { -1 } else { want }
+        let body = self.check(mut p, n.a, if transform >= 0 { -1 } else { expected })
+        self.handler = old
+        self.loops = 0
+        self.boundary = true
+        var result = body
+        if expected == p.unit && result != p.never { result = p.unit }
+        i = n.arms
+        while i >= 0 {
+            let a = p.nodes[i]
+            if a.eff_kind != 0 {
+                if a.owner < 0 { panic(p.error(i, "cannot infer throw arm: annotate error type")) }
+                var op = p.nodes[a.owner].list
+                while op >= 0 {
+                    var j = n.arms
+                    var seen = false
+                    while j >= 0 {
+                        if p.nodes[j].sym == op {
+                            if seen { panic(p.error(j, "duplicate handler arm")) }
+                            seen = true
+                        }
+                        j = p.nodes[j].next
+                    }
+                    if !seen { panic(p.error(i, "incomplete handler for " + p.nodes[a.owner].s)) }
+                    op = p.nodes[op].next
+                }
+            }
+            i = a.next
+        }
+        for phase in 0..4 {
+            let kind = if phase == 2 { 3 } else if phase == 3 { 2 } else { phase }
+            i = n.arms
+            while i >= 0 {
+                let a = p.nodes[i]
+                if a.eff_kind == kind {
+                    let save = self.locals
+                    p.nodes[i].scope = arm
+                    p.nodes[i].base = x
+                    self.arm = i
+                    self.sync = sync || kind == 2
+                    var arg = a.list
+                    if kind == 0 {
+                        if (arg < 0) != (body == p.unit || body == p.never) || (arg >= 0 && p.nodes[arg].next >= 0) {
+                            panic(p.error(i, "invalid return arm bindings"))
+                        }
+                        if arg >= 0 {
+                            p.nodes[arg].a = n.a
+                            p.nodes[arg].take = p.nodes[body].is_must
+                            self.bind(mut p, arg, body)
+                        }
+                    } else {
+                        var param = p.nodes[a.sym].list
+                        while arg >= 0 && param >= 0 {
+                            distinct(mut p, a.list, arg)
+                            self.bind(mut p, arg, p.nodes[param].ty)
+                            p.nodes[arg].sym = param
+                            arg = p.nodes[arg].next
+                            param = p.nodes[param].next
+                        }
+                        if arg >= 0 || param >= 0 { panic(p.error(i, "wrong handler arity")) }
+                    }
+                    var hint = result
+                    if kind == 0 || hint == p.never { hint = expected }
+                    if kind == 2 { hint = p.nodes[a.sym].ty }
+                    if kind == 3 {
+                        if hint < 0 { hint = p.unit }
+                        p.nodes[i].ty = hint
+                    }
+                    var t = self.check(mut p, a.b, hint)
+                    if hint == p.unit && t != p.never { t = p.unit }
+                    if kind == 0 { result = t }
+                    else if kind != 2 { result = unify(mut p, i, result, t) }
+                    self.locals = save
+                }
+                i = a.next
+            }
+        }
+        self.loops = loops
+        self.boundary = boundary
+        self.arm = arm
+        self.sync = sync
+        result
+    }
+
     fn call(mut self, mut p: Program, x: i64, want: i64) -> i64 {
         let n = p.nodes[x]
         let callee = p.nodes[n.a]
@@ -537,6 +869,28 @@ impl Checker {
         var f = -1
         var receiver = -1
         if callee.k == .Name {
+            if s == "resume" && self.arm >= 0 {
+                let arm = p.nodes[self.arm]
+                if arm.eff_kind != 3 { panic(p.error(x, "resume outside ctl arm")) }
+                let ty = p.nodes[arm.sym].ty
+                if (n.list < 0) != (ty == p.unit) || (n.list >= 0 && (p.nodes[n.list].next >= 0 || p.nodes[n.list].writable || p.nodes[n.list].take)) {
+                    panic(p.error(x, "wrong resume arguments"))
+                }
+                if n.list >= 0 { self.value(mut p, p.nodes[n.list].a, ty) }
+                p.nodes[x].k = .Resume
+                p.nodes[x].sym = self.arm
+                let target = arm.base
+                var h = self.handler
+                while h > target {
+                    let edge = p.add(.Name, 0, 1, 1, "")
+                    p.nodes[edge].sym = h
+                    p.nodes[edge].next = p.nodes[target].prov
+                    p.nodes[target].prov = edge
+                    if p.nodes[target].state != 0 { mark_escape(mut p, h) }
+                    h = p.nodes[h].scope
+                }
+                return arm.ty
+            }
             f = global(mut p, n.file, s)
             if f < 0 { f = primitive(mut p, -1, s) }
         } else if callee.k == .Dot {
@@ -547,7 +901,7 @@ impl Checker {
                 var t = self.prefix(mut p, left, want)
                 if t >= 0 && p.nodes[t].k == .Use { f = exported(mut p, p.nodes[t].module, n.a) }
                 else if t >= 0 {
-                    if p.nodes[t].k == .Enum { f = lookup(mut p, p.nodes[t].list, s) }
+                    if p.nodes[t].k == .Enum || p.nodes[t].k == .Effect { f = lookup(mut p, p.nodes[t].list, s) }
                     if f < 0 && aggregate(mut p, t) { f = visible(mut p, n.a, method(mut p, t, s)) }
                     if f < 0 && static { f = primitive(mut p, t, s) }
                 } else {
@@ -560,8 +914,22 @@ impl Checker {
                 }
             }
         }
-        if f < 0 || (p.nodes[f].k != .Fn && p.nodes[f].k != .Builtin && p.nodes[f].k != .Variant) {
+        if f < 0 || (p.nodes[f].k != .Fn && p.nodes[f].k != .Builtin && p.nodes[f].k != .EffectOp && p.nodes[f].k != .Variant) {
             panic(p.error(n.a, "unknown function '" + s + "'"))
+        }
+        let fn_node = p.nodes[f]
+        if fn_node.k == .EffectOp {
+            self.require_effect(mut p, x, fn_node.owner, 1 << (fn_node.eff_kind - 1), f)
+        }
+        if fn_node.throws >= 0 {
+            if n.throws < 0 { panic(p.error(x, "throwing call requires ?")) }
+            self.require_effect(mut p, x, fn_node.throws, 1, -1)
+        } else if n.throws >= 0 { panic(p.error(x, "? requires throwing call")) }
+        var eff = fn_node.effs
+        while eff >= 0 {
+            let e = p.nodes[eff].sym
+            self.require_effect(mut p, x, e, p.nodes[e].state, -1)
+            eff = p.nodes[eff].next
         }
         p.nodes[x].sym = f
         p.nodes[x].b = receiver
@@ -572,12 +940,16 @@ impl Checker {
             if instance != (receiver >= 0) { panic(p.error(n.a, "invalid method receiver")) }
             if instance {
                 if receiver_write(mut p, receiver, param) {
+                    self.record_write(mut p, receiver)
                     borrow = p.nodes[receiver].base
+                } else if p.nodes[param].take {
+                    self.record_write(mut p, receiver)
                 }
                 param = p.nodes[param].next
             }
         } else if receiver >= 0 && (s == "push" || s == "pop" || s == "set" || s == "clear") {
             writable(mut p, receiver)
+            self.record_write(mut p, receiver)
         }
         if receiver >= 0 && p.nodes[p.nodes[receiver].ty].k == .Ref &&
             ((p.nodes[f].k == .Fn && !p.nodes[p.nodes[f].list].by_ptr) ||
@@ -603,8 +975,10 @@ impl Checker {
                 p.nodes[arg.a].ty = p.nodes[arg.a].owner
                 p.nodes[arg.a].coerce = 0
             }
+            if formal.take { self.record_write(mut p, arg.a) }
             if arg.writable {
                 writable(mut p, arg.a)
+                self.record_write(mut p, arg.a)
                 let base = p.nodes[arg.a].base
                 if borrow == base { panic(p.error(i, "mut alias with receiver")) }
                 var j = n.list
@@ -744,12 +1118,69 @@ impl Checker {
         result
     }
 
+    fn resolve_throw(mut self, mut p: Program, x: i64) {
+        if x < 0 || p.nodes[x].k != .Throw || p.nodes[x].b < 0 { return }
+        let n = p.nodes[x]
+        let use_ident = if n.c == 2 {
+            self.local(mut p, "throw") >= 0
+        } else if n.c == 3 {
+            let g = global(mut p, n.file, "throw")
+            g >= 0 && p.nodes[g].k == .Fn
+        } else {
+            let g = global(mut p, n.file, "throw")
+            self.local(mut p, "throw") >= 0 || (g >= 0 && p.nodes[g].k != .Fn)
+        }
+        let chosen = if use_ident { n.b } else { n.a }
+        let next = p.nodes[x].next
+        let semi = p.nodes[x].semi
+        p.nodes[x] = p.nodes[chosen]
+        p.nodes[x].next = next
+        p.nodes[x].semi = semi
+        p.nodes[chosen].k = .Void
+    }
+
     fn infer(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        self.resolve_throw(mut p, x)
         let n = p.nodes[x]
         let a = n.a
         let b = n.b
         let save = self.locals
         match n.k {
+            .Handle => self.check_handler(mut p, x, want)
+            .Sim => self.check_handler(mut p, x, want)
+            .Try => {
+                self.resolve_throw(mut p, a)
+                if p.nodes[a].k != .Call { panic(p.error(x, "? requires throwing call")) }
+                p.nodes[a].throws = x
+                let t = self.check(mut p, a, want)
+                if p.nodes[a].k != .Call { panic(p.error(x, "? requires throwing call")) }
+                t
+            }
+            .Throw => {
+                self.resolve_throw(mut p, a)
+                var e = p.nodes[self.current].throws
+                var h = self.handler
+                while h >= 0 {
+                    var i = p.nodes[h].arms
+                    while i >= 0 {
+                        let owner = p.nodes[i].owner
+                        if owner >= 0 && p.nodes[owner].ty >= 0 { e = owner; break }
+                        i = p.nodes[i].next
+                    }
+                    if i >= 0 { break }
+                    h = p.nodes[h].scope
+                }
+                let tag = if p.nodes[a].k == .Call { p.nodes[a].a } else { a }
+                let hint = if e >= 0 && p.nodes[tag].k == .Dot && p.nodes[tag].a < 0 { p.nodes[e].ty } else { -1 }
+                let t = self.value(mut p, a, hint)
+                p.nodes[self.current].arms = x
+                if t != p.never {
+                    e = throwing(mut p, t, x)
+                    self.require_effect(mut p, x, e, 1, p.nodes[e].list)
+                    p.nodes[x].sym = p.nodes[e].list
+                }
+                p.never
+            }
             .Borrow => {
                 let t = self.value(mut p, a, -1)
                 if !p.place(a) { panic(p.error(x, "expected place for ref")) }
@@ -827,6 +1258,7 @@ impl Checker {
             .Assign => {
                 let t = self.value(mut p, a, -1)
                 writable(mut p, a)
+                self.record_write(mut p, a)
                 let rhs = self.value(mut p, b, t)
                 if n.s != "=" && !numeric(mut p, t) && !(t == p.string && n.s == "+=") {
                     panic(p.error(x, "invalid compound assignment"))
@@ -839,6 +1271,7 @@ impl Checker {
                 if rhs == p.never { p.never } else { p.unit }
             }
             .Return => {
+                if self.boundary { panic(p.error(x, "return escapes handler")) }
                 let t = p.nodes[self.current].ty
                 if a >= 0 {
                     if t == p.unit { panic(p.error(x, "unexpected return value")) }
@@ -921,16 +1354,32 @@ impl Checker {
 // A loan is invalidated at the write, but only a use reachable from that
 // write makes it live there. Keep the offending write for the diagnostic.
 struct Origin { root: i64, field: i64 }
+struct Write { origin: Origin, at: i64 }
 struct Loan { sym: i64, source: Origin, invalid: i64 }
-struct MustSlot { sym: i64, field: i64, active: bool, depth: i64 }
+// MustSlot.state: 0 = moved, 1 = active on all paths, 2 = active on some call sites only.
+struct MustSlot { sym: i64, field: i64, state: i64, depth: i64 }
 enum Access { Read, Move, Discard, Path, Dest }
-struct State { loans: Vec[Loan], slots: Vec[MustSlot], reachable: bool }
+struct Guard {
+    node: i64, depth: i64, inflight: i64,
+    calls: Vec[State], in_cont: Vec[bool], writes: Vec[Write]
+}
+struct Continuation { outcome: State, sources: Vec[Origin], writes: Vec[Write], inflight: i64 }
+struct State { resumes: Vec[bool], suspended: Vec[bool], loans: Vec[Loan], slots: Vec[MustSlot], reachable: bool }
 struct Flow {
+    guards: Vec[Guard], protected: i64, inflight: i64, loop_inflight: i64,
+    continuation: Continuation, write_log: Vec[Write], recording: i64,
     current: i64, depth: i64, state: State, back: State, out: State, pending: Vec[Origin]
 }
 
 fn origin_conflicts(a: Origin, b: Origin) -> bool {
     a.root >= 0 && a.root == b.root && (a.field < 0 || b.field < 0 || a.field == b.field)
+}
+
+fn add_write(mut dest: Vec[Write], w: Write) {
+    for prev in dest {
+        if prev.origin.root == w.origin.root && prev.origin.field == w.origin.field { return }
+    }
+    dest.push(w)
 }
 
 fn extend(mut dest: Vec[Origin], sources: Vec[Origin]) {
@@ -954,7 +1403,8 @@ fn project(mut p: Program, sources: Vec[Origin], field: i64) -> Vec[Origin] {
 }
 
 fn consumed(mut p: Program, x: i64, slot: MustSlot) {
-    if !slot.active { return }
+    if slot.state == 0 { return }
+    if slot.state == 2 { panic(p.error(x, "must consumed inconsistently across branches")) }
     let sym = p.nodes[slot.sym]
     // A leaf take-self method is itself the terminal operation.
     if slot.field < 0 && sym.k == .Param && sym.a < 0 && p.nodes[sym.ty].k == .Struct { return }
@@ -962,20 +1412,47 @@ fn consumed(mut p: Program, x: i64, slot: MustSlot) {
 }
 
 impl State {
+    // A handler only sees bindings from outside its delimiter. Repeated sync/ctl
+    // arms may be called both before and after a move: mark differing slots as
+    // varied (2) so reads before resume fail, while ctl arms that always resume
+    // recover the continuation's consistent exit state.
+    fn at_call(mut self, mut p: Program, x: i64, mut entry: State, kind: i64) {
+        while entry.slots.len() > self.slots.len() { entry.slots.pop() }
+        while entry.loans.len() > self.loans.len() { entry.loans.pop() }
+        while entry.resumes.len() > self.resumes.len() { entry.resumes.pop() }
+        while entry.suspended.len() > self.suspended.len() { entry.suspended.pop() }
+        if kind >= 2 && self.reachable {
+            for j in 0..self.slots.len() {
+                if self.slots[j].state != entry.slots[j].state {
+                    self.slots[j].state = 2
+                    entry.slots[j].state = 2
+                }
+            }
+        }
+        self.merge(mut p, x, entry, false)
+    }
     fn merge(mut self, mut p: Program, x: i64, other: State, loop: bool) {
         if !other.reachable { return }
         if !self.reachable {
+            self.resumes = other.resumes
+            self.suspended = other.suspended
             self.loans = other.loans
             self.slots = other.slots
             self.reachable = true
             return
+        }
+        for i in 0..self.resumes.len() {
+            self.resumes[i] = self.resumes[i] || other.resumes[i]
+        }
+        for i in 0..self.suspended.len() {
+            self.suspended[i] = self.suspended[i] || other.suspended[i]
         }
         for i in 0..self.loans.len() {
             if other.loans[i].invalid >= 0 { self.loans[i].invalid = other.loans[i].invalid }
         }
         for i in self.slots.len()..other.slots.len() { consumed(mut p, x, other.slots[i]) }
         for i in 0..self.slots.len() {
-            if self.slots[i].active != other.slots[i].active {
+            if self.slots[i].state != other.slots[i].state {
                 if loop { panic(p.error(x, "must state changed across loop edge")) }
                 panic(p.error(x, "must consumed inconsistently across branches"))
             }
@@ -992,13 +1469,13 @@ impl Flow {
             var field = p.nodes[n.ty].list
             while field >= 0 {
                 if p.nodes[p.nodes[field].ty].is_must {
-                    self.state.slots.push(MustSlot { sym: sym, field: field, active: true, depth: self.depth })
+                    self.state.slots.push(MustSlot { sym: sym, field: field, state: 1, depth: self.depth })
                 }
                 field = p.nodes[field].next
             }
         }
         if self.state.slots.len() == start {
-            self.state.slots.push(MustSlot { sym: sym, field: -1, active: true, depth: self.depth })
+            self.state.slots.push(MustSlot { sym: sym, field: -1, state: 1, depth: self.depth })
         }
     }
 
@@ -1024,13 +1501,14 @@ impl Flow {
             if (moving || reset) && target.field >= 0 && (slot.field < 0 || p.nodes[slot.field].ty != n.ty) {
                 panic(p.error(x, "must fields require take self"))
             }
+            if (moving || reset) && i < self.protected { panic(p.error(x, "cannot consume outer must in repeated arm")) }
             found = true
             if reset {
-                if slot.active { panic(p.error(x, "cannot overwrite live must")) }
-                self.state.slots[i].active = true
+                if slot.state != 0 { panic(p.error(x, "cannot overwrite live must")) }
+                self.state.slots[i].state = 1
             } else {
-                if !slot.active { panic(p.error(x, "use of moved must")) }
-                if moving { self.state.slots[i].active = false }
+                if slot.state != 1 { panic(p.error(x, "use of moved must")) }
+                if moving { self.state.slots[i].state = 0 }
             }
         }
         if moving || reset {
@@ -1048,11 +1526,21 @@ impl Flow {
                 self.state.loans[i].invalid = x
             }
         }
+        if target.root >= 0 {
+            let w = Write { origin: target, at: x }
+            if self.recording > 0 { self.write_log.push(w) }
+            for k in 0..self.state.suspended.len() {
+                if self.state.suspended[k] && target.root < self.guards[k].node {
+                    add_write(mut self.guards[k].writes, w)
+                }
+            }
+        }
     }
 
     fn returned(mut self, mut p: Program, x: i64, sources: Vec[Origin]) {
         let f = p.nodes[self.current]
         if self.state.reachable {
+            if self.inflight > 0 { panic(p.error(x, "live must argument across return")) }
             for slot in self.state.slots { consumed(mut p, x, slot) }
         }
         if p.nodes[f.ty].k != .Ref || !self.state.reachable { return }
@@ -1063,10 +1551,287 @@ impl Flow {
         }
     }
 
+    fn arm_writes(mut self, mut p: Program, x: i64, arm: i64) {
+        var w = p.nodes[arm].effs
+        while w >= 0 {
+            self.write(mut p, x, Origin { root: p.nodes[w].sym, field: p.nodes[w].owner })
+            w = p.nodes[w].next
+        }
+        var edge = p.nodes[arm].prov
+        while edge >= 0 {
+            self.arm_writes(mut p, x, p.nodes[edge].sym)
+            edge = p.nodes[edge].next
+        }
+    }
+
+    fn find_guard(mut self, mut p: Program, e: i64) -> i64 {
+        var i = self.guards.len()
+        while i > 0 {
+            i -= 1
+            if handles(mut p, self.guards[i].node, e) { return i }
+        }
+        -1
+    }
+
+    fn perform(mut self, mut p: Program, x: i64, e: i64, op: i64) {
+        let g = self.find_guard(mut p, e)
+        var depth = -1
+        var inflight = 0
+        let flags = if op < 0 { p.nodes[e].state } else { 1 << (p.nodes[op].eff_kind - 1) }
+        if g >= 0 {
+            let h = self.guards[g].node
+            depth = self.guards[g].depth
+            inflight = self.guards[g].inflight
+            var arm = p.nodes[h].arms
+            while arm >= 0 {
+                let a = p.nodes[arm]
+                if a.owner == e && (op < 0 || op == a.sym) {
+                    var entry = self.state
+                    self.guards[g].calls[a.index].at_call(mut p, x, mut entry, a.eff_kind)
+                    if a.eff_kind != 2 && self.state.suspended[g] {
+                        self.guards[g].in_cont[a.index] = true
+                    }
+                    if a.eff_kind >= 2 { self.arm_writes(mut p, x, arm) }
+                    if a.eff_kind == 3 { self.state.suspended[g] = true }
+                }
+                arm = a.next
+            }
+        }
+        if (flags & 5) != 0 {
+            if self.inflight > inflight { panic(p.error(x, "live must argument across abort or ctl")) }
+            for slot in self.state.slots {
+                if slot.state != 0 && slot.depth > depth { panic(p.error(x, "live must across abort or ctl")) }
+            }
+        }
+    }
+
+    fn effect_suspend(mut self, mut p: Program, e: i64) {
+        let g = self.find_guard(mut p, e)
+        if g < 0 { return }
+        var arm = p.nodes[self.guards[g].node].arms
+        while arm >= 0 {
+            let a = p.nodes[arm]
+            if a.owner == e && a.eff_kind == 3 { self.state.suspended[g] = true }
+            arm = a.next
+        }
+    }
+
+    fn effect_writes(mut self, mut p: Program, x: i64, e: i64) {
+        let g = self.find_guard(mut p, e)
+        if g < 0 { return }
+        var arm = p.nodes[self.guards[g].node].arms
+        while arm >= 0 {
+            let a = p.nodes[arm]
+            if a.owner == e && a.eff_kind >= 2 { self.arm_writes(mut p, x, arm) }
+            arm = a.next
+        }
+    }
+
+    fn effect_call(mut self, mut p: Program, x: i64, e: i64) {
+        let g = self.find_guard(mut p, e)
+        var depth = -1
+        var inflight = 0
+        if g >= 0 {
+            let h = self.guards[g].node
+            depth = self.guards[g].depth
+            inflight = self.guards[g].inflight
+            var arm = p.nodes[h].arms
+            while arm >= 0 {
+                let a = p.nodes[arm]
+                if a.owner == e {
+                    var entry = self.state
+                    self.guards[g].calls[a.index].at_call(mut p, x, mut entry, a.eff_kind)
+                    if a.eff_kind != 2 && self.state.suspended[g] {
+                        self.guards[g].in_cont[a.index] = true
+                    }
+                }
+                arm = a.next
+            }
+        }
+        if (p.nodes[e].state & 5) != 0 {
+            if self.inflight > inflight { panic(p.error(x, "live must argument across abort or ctl")) }
+            for slot in self.state.slots {
+                if slot.state != 0 && slot.depth > depth { panic(p.error(x, "live must across abort or ctl")) }
+            }
+        }
+    }
+
+    fn handle_flow(mut self, mut p: Program, x: i64) -> Vec[Origin] {
+        let n = p.nodes[x]
+        if n.k == .Sim { self.walk(mut p, n.b, .Read) }
+        self.recording += 1
+        let entry = self.state
+        var empty = entry
+        empty.reachable = false
+        var calls = Vec[State].new()
+        var in_cont = Vec[bool].new()
+        var has_return = false
+        var has_ctl = false
+        var i = n.arms
+        while i >= 0 {
+            p.nodes[i].index = calls.len()
+            calls.push(empty)
+            in_cont.push(false)
+            if p.nodes[i].eff_kind == 0 { has_return = true }
+            if p.nodes[i].eff_kind == 3 { has_ctl = true }
+            i = p.nodes[i].next
+        }
+        self.guards.push(Guard {
+            node: x, depth: self.depth, inflight: self.inflight,
+            calls: calls, in_cont: in_cont, writes: Vec[Write].new()
+        })
+        self.state.suspended.push(false)
+        let is_ref = p.nodes[n.ty].k == .Ref || n.coerce == 2
+        let sources = self.walk(mut p, n.a, if n.ty == p.unit && p.nodes[n.a].ty == p.unit { .Discard } else { .Move })
+        let guard = self.guards.pop()
+        self.state.suspended.pop()
+        let normal = self.state
+        var joined = if has_return { empty } else { normal }
+        var result = Vec[Origin].new()
+        if !has_return && normal.reachable { result = sources }
+        var cont_outcome = joined
+        var cont_sources = result
+        var cont_writes = guard.writes
+        // Resolve return, abort, and sync arms first, independent of source order.
+        i = n.arms
+        while i >= 0 {
+            let a = p.nodes[i]
+            if a.eff_kind != 3 {
+                self.state = if a.eff_kind == 0 { normal } else { guard.calls[a.index] }
+                let called = self.state.reachable
+                if !called && a.eff_kind == 2 { self.state = entry }
+                let limit = self.protected
+                if a.eff_kind == 2 { self.protected = self.state.slots.len() }
+                self.depth += 1
+                if a.eff_kind == 0 && a.list >= 0 {
+                    if p.nodes[p.nodes[a.list].ty].k == .Ref {
+                        for o in sources { self.state.loans.push(Loan { sym: a.list, source: o, invalid: -1 }) }
+                    }
+                    self.bind(mut p, a.list)
+                }
+                let wmark = self.write_log.len()
+                let discard = if a.eff_kind == 2 { p.nodes[a.sym].ty == p.unit } else { n.ty == p.unit }
+                let src = self.walk(mut p, a.b, if discard { .Discard } else { .Move })
+                self.leave(mut p, i)
+                self.protected = limit
+                while self.state.loans.len() > entry.loans.len() { self.state.loans.pop() }
+                if called && a.eff_kind != 2 {
+                    let affects_cont = a.eff_kind == 0 || guard.in_cont[a.index]
+                    if affects_cont {
+                        for k in wmark..self.write_log.len() {
+                            let w = self.write_log[k]
+                            if w.origin.root >= 0 && w.origin.root < x { add_write(mut cont_writes, w) }
+                        }
+                    }
+                    if self.state.reachable {
+                        for slot in self.state.slots {
+                            if slot.state == 2 { panic(p.error(i, "must consumed inconsistently across branches")) }
+                        }
+                        joined.merge(mut p, x, self.state, false)
+                        if affects_cont { cont_outcome.merge(mut p, x, self.state, false) }
+                        if is_ref {
+                            for o in src {
+                                if o.root > x || o.root < 0 { panic(p.error(i, "provenance escape from handler")) }
+                            }
+                            extend(mut result, src)
+                            if affects_cont { extend(mut cont_sources, src) }
+                        }
+                    }
+                }
+            }
+            i = a.next
+        }
+        // Iterate ctl arms to a fixed point so resume sees outcomes, ref origins,
+        // and outer writes from subsequent ctl/abort/return paths in deep handlers.
+        if has_ctl {
+            let saved = self.continuation
+            while true {
+                let prev_reachable = cont_outcome.reachable
+                let prev_sources = cont_sources.len()
+                let prev_writes = cont_writes.len()
+                let prev_loans = cont_outcome.loans
+                let prev_resumes = cont_outcome.resumes
+                let prev_suspended = cont_outcome.suspended
+                self.continuation = Continuation {
+                    outcome: cont_outcome, sources: cont_sources,
+                    writes: cont_writes, inflight: self.inflight
+                }
+                i = n.arms
+                while i >= 0 {
+                    let a = p.nodes[i]
+                    if a.eff_kind == 3 {
+                        self.state = guard.calls[a.index]
+                        let called = self.state.reachable
+                        if !called { self.state = entry }
+                        let limit = self.protected
+                        self.protected = self.state.slots.len()
+                        self.state.resumes.push(false)
+                        self.depth += 1
+                        let wmark = self.write_log.len()
+                        let src = self.walk(mut p, a.b, if n.ty == p.unit { .Discard } else { .Move })
+                        self.leave(mut p, i)
+                        self.protected = limit
+                        self.state.resumes.pop()
+                        while self.state.loans.len() > entry.loans.len() { self.state.loans.pop() }
+                        if called {
+                            if guard.in_cont[a.index] {
+                                for k in wmark..self.write_log.len() {
+                                    let w = self.write_log[k]
+                                    if w.origin.root >= 0 && w.origin.root < x { add_write(mut cont_writes, w) }
+                                }
+                            }
+                            if self.state.reachable {
+                                for slot in self.state.slots {
+                                    if slot.state == 2 { panic(p.error(i, "must consumed inconsistently across branches")) }
+                                }
+                                joined.merge(mut p, x, self.state, false)
+                                if guard.in_cont[a.index] { cont_outcome.merge(mut p, x, self.state, false) }
+                                if is_ref {
+                                    for o in src {
+                                        if o.root > x || o.root < 0 { panic(p.error(i, "provenance escape from handler")) }
+                                    }
+                                    extend(mut result, src)
+                                    if guard.in_cont[a.index] { extend(mut cont_sources, src) }
+                                }
+                            }
+                        }
+                    }
+                    i = a.next
+                }
+                var changed = cont_outcome.reachable != prev_reachable ||
+                    cont_sources.len() != prev_sources ||
+                    cont_writes.len() != prev_writes
+                if !changed && cont_outcome.reachable && prev_reachable {
+                    for j in 0..prev_loans.len() {
+                        if prev_loans[j].invalid < 0 && cont_outcome.loans[j].invalid >= 0 { changed = true }
+                    }
+                    for j in 0..prev_resumes.len() {
+                        if prev_resumes[j] != cont_outcome.resumes[j] { changed = true }
+                    }
+                    for j in 0..prev_suspended.len() {
+                        if prev_suspended[j] != cont_outcome.suspended[j] { changed = true }
+                    }
+                }
+                if !changed { break }
+            }
+            self.continuation = saved
+        }
+        self.recording -= 1
+        if self.recording == 0 { self.write_log.clear() }
+        self.state = joined
+        if is_ref {
+            for o in result {
+                if o.root > x || o.root < 0 { panic(p.error(x, "provenance escape from handler")) }
+            }
+        }
+        result
+    }
+
     fn call(mut self, mut p: Program, x: i64) -> Vec[Origin] {
         let n = p.nodes[x]
         let f = p.nodes[n.sym]
         let saved = self.pending.len()
+        let inflight = self.inflight
         var writes = Vec[Origin].new()
         var result = Vec[Origin].new()
         var arg = n.list
@@ -1077,6 +1842,9 @@ impl Flow {
             let moving = f.k == .Variant || (f.k == .Fn && p.nodes[param].take)
             let src = self.walk(mut p, e, if moving { .Move } else { .Read })
             if !self.state.reachable { break }
+            // A moved argument belongs to the call expression until the
+            // last operand succeeds, including freshly constructed values.
+            if moving && p.nodes[p.nodes[e].ty].is_must { self.inflight += 1 }
             if receiver && f.k == .Builtin {
                 if f.s == "push" || f.s == "pop" || f.s == "set" || f.s == "clear" {
                     extend(mut writes, src)
@@ -1120,14 +1888,36 @@ impl Flow {
             }
             if receiver { receiver = false } else { arg = p.nodes[arg].next }
         }
+        self.inflight = inflight
         if self.state.reachable {
+            if f.throws >= 0 { self.effect_suspend(mut p, f.throws) }
+            var eff = f.effs
+            while eff >= 0 {
+                self.effect_suspend(mut p, p.nodes[eff].sym)
+                eff = p.nodes[eff].next
+            }
+            // The callee may mutate its arguments before transferring control.
             for o in writes {
                 for slot in self.state.slots {
-                    if !slot.active && origin_conflicts(o, Origin { root: slot.sym, field: slot.field }) {
+                    if slot.state != 1 && origin_conflicts(o, Origin { root: slot.sym, field: slot.field }) {
                         panic(p.error(x, "must moved while borrowed by mut argument"))
                     }
                 }
                 self.write(mut p, x, o)
+            }
+            extend(mut self.pending, writes)
+            if f.k == .EffectOp { self.perform(mut p, x, f.owner, n.sym) }
+            if f.throws >= 0 { self.effect_writes(mut p, x, f.throws) }
+            eff = f.effs
+            while eff >= 0 {
+                self.effect_writes(mut p, x, p.nodes[eff].sym)
+                eff = p.nodes[eff].next
+            }
+            if f.throws >= 0 { self.effect_call(mut p, x, f.throws) }
+            eff = f.effs
+            while eff >= 0 {
+                self.effect_call(mut p, x, p.nodes[eff].sym)
+                eff = p.nodes[eff].next
             }
         }
         while self.pending.len() > saved { self.pending.pop() }
@@ -1189,26 +1979,36 @@ impl Flow {
         }
         let oldback = self.back
         let oldout = self.out
+        let old_loop_inflight = self.loop_inflight
         self.back = self.state
         self.out = self.state
         // Bindings are immutable. A back edge can only invalidate an outer
-        // loan, so a second traversal sees every loop-carried invalidation.
+        // loan or mark suspension, so iterating to fixed point sees every edge.
         while true {
             let entry = self.back
             self.state = entry
             if n.k == .While { self.walk(mut p, n.a, .Read) }
             self.out.merge(mut p, x, self.state, true)
+            self.loop_inflight = self.inflight
             self.walk(mut p, n.c, .Discard)
+            self.loop_inflight = old_loop_inflight
             self.back.merge(mut p, x, self.state, true)
             var changed = false
             for i in 0..entry.loans.len() {
                 if entry.loans[i].invalid < 0 && self.back.loans[i].invalid >= 0 { changed = true }
+            }
+            for i in 0..entry.resumes.len() {
+                if entry.resumes[i] != self.back.resumes[i] { changed = true }
+            }
+            for i in 0..entry.suspended.len() {
+                if entry.suspended[i] != self.back.suspended[i] { changed = true }
             }
             if !changed { break }
         }
         self.state = self.out
         self.back = oldback
         self.out = oldout
+        self.loop_inflight = old_loop_inflight
         while self.pending.len() > saved { self.pending.pop() }
     }
 
@@ -1238,6 +2038,45 @@ impl Flow {
             }
             .Borrow => result = self.walk(mut p, n.a, .Read)
             .Call => result = self.call(mut p, x)
+            .Handle => result = self.handle_flow(mut p, x)
+            .Sim => result = self.handle_flow(mut p, x)
+            .Try => result = self.walk(mut p, n.a, mode)
+            .Throw => {
+                self.walk(mut p, n.a, .Move)
+                if self.state.reachable { self.perform(mut p, x, p.nodes[n.sym].owner, n.sym) }
+            }
+            .Resume => {
+                if n.list >= 0 { self.walk(mut p, p.nodes[n.list].a, .Move) }
+                let i = self.state.resumes.len() - 1
+                if self.state.resumes[i] { panic(p.error(x, "resume called more than once")) }
+                self.state.resumes[i] = true
+                let h = p.nodes[n.sym].base
+                if p.nodes[h].state != 0 {
+                    if self.inflight > self.continuation.inflight { panic(p.error(x, "live must argument across resume")) }
+                    for j in self.protected..self.state.slots.len() {
+                        if self.state.slots[j].state != 0 { panic(p.error(x, "live must across resume")) }
+                    }
+                }
+                let done = self.continuation.outcome
+                if !done.reachable {
+                    self.state.reachable = false
+                } else {
+                    for j in 0..done.slots.len() { self.state.slots[j].state = done.slots[j].state }
+                    for j in 0..done.loans.len() {
+                        if done.loans[j].invalid >= 0 { self.state.loans[j].invalid = done.loans[j].invalid }
+                    }
+                    for j in 0..done.resumes.len() {
+                        if done.resumes[j] { self.state.resumes[j] = true }
+                    }
+                    for j in 0..done.suspended.len() {
+                        if done.suspended[j] { self.state.suspended[j] = true }
+                    }
+                    for w in self.continuation.writes {
+                        self.write(mut p, w.at, w.origin)
+                    }
+                }
+                if p.nodes[n.ty].k == .Ref || n.coerce == 2 { result = self.continuation.sources }
+            }
             .Let => {
                 let src = self.walk(mut p, n.a, .Move)
                 self.bind(mut p, x)
@@ -1285,8 +2124,16 @@ impl Flow {
             .Match => result = self.branch(mut p, x)
             .While => self.loop(mut p, x)
             .For => self.loop(mut p, x)
-            .Break => { self.out.merge(mut p, x, self.state, true); self.state.reachable = false }
-            .Continue => { self.back.merge(mut p, x, self.state, true); self.state.reachable = false }
+            .Break => {
+                if self.inflight > self.loop_inflight { panic(p.error(x, "live must argument across break")) }
+                self.out.merge(mut p, x, self.state, true)
+                self.state.reachable = false
+            }
+            .Continue => {
+                if self.inflight > self.loop_inflight { panic(p.error(x, "live must argument across continue")) }
+                self.back.merge(mut p, x, self.state, true)
+                self.state.reachable = false
+            }
             .Unary => self.walk(mut p, n.a, .Read)
             .Binary => {
                 self.walk(mut p, n.a, .Read)
@@ -1295,11 +2142,15 @@ impl Flow {
                 if n.s == "&&" || n.s == "||" { self.state.merge(mut p, x, before, false) }
             }
             .Init => {
+                let inflight = self.inflight
                 var i = n.list
-                while i >= 0 {
-                    self.walk(mut p, p.nodes[i].a, .Move)
+                while i >= 0 && self.state.reachable {
+                    let value = p.nodes[i].a
+                    self.walk(mut p, value, .Move)
+                    if p.nodes[p.nodes[value].ty].is_must { self.inflight += 1 }
                     i = p.nodes[i].next
                 }
+                self.inflight = inflight
             }
             _ => {}
         }
@@ -1322,8 +2173,13 @@ impl Flow {
 }
 
 fn check_flow(mut p: Program, f: i64) {
-    let start = State { loans: Vec.new(), slots: Vec.new(), reachable: true }
-    var flow = Flow { current: f, depth: 0, state: start, back: start, out: start, pending: Vec.new() }
+    let start = State { resumes: Vec.new(), suspended: Vec.new(), loans: Vec.new(), slots: Vec.new(), reachable: true }
+    let continuation = Continuation { outcome: start, sources: Vec.new(), writes: Vec.new(), inflight: 0 }
+    var flow = Flow {
+        guards: Vec.new(), protected: 0, inflight: 0, loop_inflight: 0,
+        continuation: continuation, write_log: Vec.new(), recording: 0,
+        current: f, depth: 0, state: start, back: start, out: start, pending: Vec.new()
+    }
     let body = p.nodes[f].b
     var i = p.nodes[f].list
     while i >= 0 {
@@ -1338,7 +2194,7 @@ pub fn check_program(mut p: Program) {
     declare(mut p)
     primitives(mut p)
     for f in p.functions {
-        var checker = Checker { locals: -1, current: f, loops: 0 }
+        var checker = Checker { locals: -1, current: f, loops: 0, handler: -1, arm: -1, sync: false, boundary: false }
         var i = p.nodes[f].list
         while i >= 0 {
             checker.bind(mut p, i, p.nodes[i].ty)
@@ -1347,4 +2203,5 @@ pub fn check_program(mut p: Program) {
         checker.check(mut p, p.nodes[f].b, p.nodes[f].ty)
         check_flow(mut p, f)
     }
+    p.raw_ptr = scalar(mut p, .Ptr, "RawPtr", "ptr", 8)
 }

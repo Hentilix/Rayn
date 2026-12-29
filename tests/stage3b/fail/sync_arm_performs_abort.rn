@@ -1,0 +1,6 @@
+// EXPECT_ERROR: sync arm
+effect S { sync s() }
+effect A { abort a() }
+effect C { ctl c() }
+fn g() with A, C { handle { S.s() } with { S.s() => A.a() } }
+fn main() {  }

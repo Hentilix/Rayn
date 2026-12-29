@@ -30,6 +30,12 @@ _Noreturn void rn_panic(const uint8_t *msg, int64_t len) {
 }
 #define FAIL(msg) rn_panic((const uint8_t *)(msg), sizeof(msg)-1)
 
+void *rn_alloc(int64_t size) {
+    void *p = calloc(1, size > 0 ? (size_t)size : 1);
+    if (!p) FAIL("allocation failed");
+    return p;
+}
+void rn_free(void *p) { free(p); }
 static void *alloc_bytes(size_t n) {
     void *p = malloc(n ? n : 1);
     if (!p) FAIL("allocation failed");

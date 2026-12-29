@@ -1,0 +1,8 @@
+effect S { sync value() -> i64 }
+fn main() {
+    handle {
+        let x = handle { S.value() } with { S.value() => S.value() + 2 }
+        assert(x == 12 && S.value() == 10, "forward")
+        println(i64_to_str(x))
+    } with { S.value() => 10 }
+}

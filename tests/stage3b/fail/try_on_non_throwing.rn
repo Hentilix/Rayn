@@ -1,0 +1,2 @@
+// EXPECT_ERROR: requires throwing call
+fn main() { args_len()? }

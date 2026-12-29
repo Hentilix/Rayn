@@ -1,0 +1,5 @@
+// EXPECT_ERROR: outer must
+must struct F {}
+impl F { fn close(take self) {} }
+effect C { ctl c() }
+fn main() { let v = F {}; handle { C.c() } with { C.c() => v.close() }; v.close() }

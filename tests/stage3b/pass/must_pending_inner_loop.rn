@@ -1,0 +1,12 @@
+must struct F {}
+impl F { fn close(take self, mut closed: i64) { closed += 1 } }
+fn consume(take f: F, n: i64, mut closed: i64) {
+    assert(n == 4, "inner loop exit")
+    f.close(mut closed)
+}
+fn main() {
+    var closed = 0
+    let f = F {}
+    consume(take f, with sim(0) { var i = 0; while i < 5 { i += 1; if i == 2 { continue }; if i == 4 { break } }; i }, mut closed)
+    assert(closed == 1, "closed exactly once")
+}

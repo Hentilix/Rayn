@@ -1,0 +1,30 @@
+effect Fail { abort fail(code: i64) }
+enum Err { Bad(i64), Empty }
+fn read(i: i64) -> i64 throws Err {
+    if i < 0 { throw .Bad(i) }
+    i
+}
+fn load(i: i64) -> i64 throws Err { 5 + read(i)? }
+fn side(mut n: i64) -> i64 { n += 1; n }
+fn recurse(i: i64) -> i64 with Fail {
+    if i == 0 { Fail.fail(7) }
+    handle { recurse(i - 1) } with {
+        Fail.fail(code) => if i == 1 { Fail.fail(code + 1) } else { code }
+        return(x) => x + 1
+    }
+}
+fn main() {
+    var n = 0
+    let a = handle { side(mut n) + load(-2)? + side(mut n) } with {
+        throw(e) => match e { .Bad(v) => v, .Empty => 0 }
+        return(x) => x * 2
+    }
+    assert(a == -2 && n == 1, "abort order")
+    let b = handle { load(2)? } with { throw(e: Err) => 0, return(x) => x * 2 }
+    assert(b == 14, "normal")
+    let c = handle { with sim(1) { recurse(3) } } with { Fail.fail(code) => 0 }
+    assert(c == 9, "recursive target")
+    let d = handle { false && read(-1)? == 0 } with { throw(e) => true }
+    assert(!d, "short circuit")
+    println(i64_to_str(c))
+}

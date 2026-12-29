@@ -1,0 +1,19 @@
+// EXPECT_ERROR: target is borrowed by argument
+effect Y { ctl emit() }
+fn bump(mut x: i64) with Y {
+    Y.emit()
+    x += 5
+}
+fn main() {
+    var v: Vec[i64] = Vec.new()
+    v.push(10)
+    handle {
+        bump(mut v[0])
+    } with {
+        Y.emit() => {
+            for i in 0..100 { v.push(i) }
+            resume()
+        }
+    }
+    println(i64_to_str(v[0]))
+}

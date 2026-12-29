@@ -1,0 +1,2 @@
+// EXPECT_ERROR: provenance escape
+fn main() { let r = handle { let x = 1; ref x } with {} }

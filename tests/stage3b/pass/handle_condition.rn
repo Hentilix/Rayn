@@ -1,0 +1,4 @@
+fn main() {
+    let handle = true
+    if handle { println("ok") } else { panic("condition") }
+}

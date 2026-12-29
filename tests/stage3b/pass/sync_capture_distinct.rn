@@ -1,0 +1,9 @@
+effect S { sync before(); sync after() }
+fn main() {
+    var x = 1
+    let r = ref x
+    handle { S.before(); x = 2; S.after() } with {
+        S.before() => assert(r == 1, "before")
+        S.after() => assert(x == 2, "after")
+    }
+}

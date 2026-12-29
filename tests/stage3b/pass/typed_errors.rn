@@ -1,0 +1,13 @@
+fn a() throws i64 { throw 1 }
+fn b() throws str { throw "x" }
+fn main() {
+    let r = handle {
+        b()?
+        a()?
+        0
+    } with {
+        throw(e: i64) => e
+        throw(e: str) => e.len() + 1
+    }
+    assert(r == 2, "error dispatch")
+}

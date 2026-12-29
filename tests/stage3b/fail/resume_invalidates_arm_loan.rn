@@ -1,0 +1,12 @@
+// EXPECT_ERROR: still borrowed
+effect C { ctl go() }
+fn main() {
+    var x = 1
+    handle { C.go(); x = 2 } with {
+        C.go() => {
+            let r = ref x
+            resume()
+            println(i64_to_str(r))
+        }
+    }
+}

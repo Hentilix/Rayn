@@ -1,0 +1,4 @@
+fn throw() -> i64 { 3 }
+fn main() {
+    assert(throw() == 3, "no arguments")
+}

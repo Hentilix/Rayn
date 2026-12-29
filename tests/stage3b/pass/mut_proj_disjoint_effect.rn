@@ -1,0 +1,33 @@
+effect Ping { sync ping() }
+effect Abort { abort stop() }
+struct Box { a: i64, b: i64 }
+impl Box {
+    fn bump(self.{mut a}) with Ping {
+        Ping.ping()
+        self.a += 5
+    }
+}
+fn aborting_bump(mut x: i64) with Abort {
+    x += 3
+    Abort.stop()
+}
+fn main() {
+    var s = Box { a: 10, b: 1 }
+    handle {
+        s.bump()
+    } with {
+        Ping.ping() => { s.b += 7 }
+    }
+    assert(s.a == 15 && s.b == 8, "disjoint struct field write in sync handler")
+
+    var v: Vec[i64] = Vec.new()
+    v.push(10)
+    handle {
+        aborting_bump(mut v[0])
+    } with {
+        Abort.stop() => {
+            for i in 0..50 { v.push(i) }
+        }
+    }
+    assert(v[0] == 13 && v.len() == 51, "abort handler may mutate after callee unwinds")
+}

@@ -1,0 +1,4 @@
+effect C { ctl c() -> i64 }
+fn main() {
+    handle { C.c() + 2 } with { C.c() => { let x = resume(1); assert(x == 3, "resumed"); x } }
+}

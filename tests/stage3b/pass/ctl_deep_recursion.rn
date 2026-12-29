@@ -1,0 +1,11 @@
+effect C { ctl get(x: i64) -> i64 }
+fn descend(n: i64) -> i64 with C {
+    if n == 0 { return C.get(3) }
+    descend(n - 1) + 1
+}
+fn main() {
+    let d = handle { descend(50000) } with { C.get(x) => resume(x) }
+    assert(d == 50003, "deep resume")
+    let z = handle { descend(50000) } with { C.get(x) => 4 }
+    assert(z == 4, "deep abandon")
+}

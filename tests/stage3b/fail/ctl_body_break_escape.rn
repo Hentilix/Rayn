@@ -1,0 +1,3 @@
+// EXPECT_ERROR: outside loop
+effect C { ctl go() }
+fn main() { while true { handle { C.go(); break } with { C.go() => {} } } }

@@ -1,0 +1,13 @@
+// EXPECT_ERROR: live must
+must struct F {}
+impl F { fn close(take self) { println("closed") } }
+fn consume(take f: F, n: i64) { f.close() }
+fn main() {
+    var i = 0
+    while i < 1 {
+        i += 1
+        let f = F {}
+        println("opened")
+        consume(take f, with sim(0) { if Clock.now() == 0 { continue }; 3 })
+    }
+}

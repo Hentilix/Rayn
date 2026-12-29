@@ -1,0 +1,7 @@
+// EXPECT_ERROR: still borrowed
+effect C { ctl get() }
+fn main() {
+    var x = 1
+    let r = ref x
+    handle { x = 2; C.get() } with { C.get() => println(i64_to_str(r)) }
+}

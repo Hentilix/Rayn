@@ -1,0 +1,17 @@
+fn val(mut calls: i64) -> i64 { calls += 1; 2 }
+fn f_neg(mut calls: i64) throws i64 { throw -1 + val(mut calls) }
+fn f_paren(mut calls: i64) throws i64 { throw (1) + val(mut calls) }
+fn f_mul(mut calls: i64) throws i64 { throw (1 + 2) * val(mut calls) }
+fn f_rhs(mut calls: i64) throws i64 { 1 + throw -1 + val(mut calls); }
+fn main() {
+    var calls = 0
+    var code = 0
+    handle { f_neg(mut calls)? } with { throw(e) => { code = e } }
+    assert(calls == 1 && code == 1, "throw -1 + val()")
+    handle { f_paren(mut calls)? } with { throw(e) => { code = e } }
+    assert(calls == 2 && code == 3, "throw (1) + val()")
+    handle { f_mul(mut calls)? } with { throw(e) => { code = e } }
+    assert(calls == 3 && code == 6, "throw (1 + 2) * val()")
+    handle { f_rhs(mut calls)? } with { throw(e) => { code = e } }
+    assert(calls == 4 && code == 1, "1 + throw -1 + val()")
+}

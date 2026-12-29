@@ -1,0 +1,4 @@
+// EXPECT_ERROR: expected enum type
+fn main() {
+    let _ = throw.n
+}

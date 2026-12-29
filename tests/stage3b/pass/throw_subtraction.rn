@@ -1,0 +1,4 @@
+fn main() {
+    let throw = 4
+    assert(throw - 1 == 3, "subtraction")
+}

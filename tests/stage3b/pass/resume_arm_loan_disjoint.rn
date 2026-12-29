@@ -1,0 +1,21 @@
+struct P { a: i64, b: i64 }
+effect C { ctl go() }
+fn main() {
+    var x = 1
+    handle { x = 2; C.go() } with {
+        C.go() => {
+            let r = ref x
+            resume()
+            assert(r == 2, "write before suspend")
+        }
+    }
+    var p = P { a: 7, b: 8 }
+    handle { C.go(); p.b = 9 } with {
+        C.go() => {
+            let r = ref p.a
+            resume()
+            assert(r == 7, "disjoint field write")
+        }
+    }
+    assert(p.b == 9, "other field updated")
+}

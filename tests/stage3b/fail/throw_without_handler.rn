@@ -1,0 +1,2 @@
+// EXPECT_ERROR: unhandled effect
+fn main() { throw 42 }

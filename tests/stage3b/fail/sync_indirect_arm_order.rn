@@ -1,0 +1,11 @@
+// EXPECT_ERROR: still borrowed
+effect S { sync read(); sync write() }
+fn run() with S { S.write(); S.read() }
+fn main() {
+    var x = 1
+    let r = ref x
+    handle { run() } with {
+        S.read() => println(i64_to_str(r))
+        S.write() => { x = 2 }
+    }
+}

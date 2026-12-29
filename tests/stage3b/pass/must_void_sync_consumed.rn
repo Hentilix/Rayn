@@ -1,0 +1,9 @@
+must struct F {}
+impl F { fn close(take self, mut closed: i64) { closed += 1 } }
+fn open() -> F { F {} }
+effect S { sync get() }
+fn main() {
+    var closed = 0
+    handle { S.get() } with { S.get() => { let f = open(); f.close(mut closed) } }
+    assert(closed == 1, "closed in void sync")
+}

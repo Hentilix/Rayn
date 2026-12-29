@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unhandled effect
+fn g() { Clock.now() }
+fn main() {  }

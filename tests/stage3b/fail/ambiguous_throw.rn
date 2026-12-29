@@ -1,0 +1,4 @@
+// EXPECT_ERROR: ambiguous throw arm
+fn a() throws i64 { throw 1 }
+fn b() throws str { throw "x" }
+fn main() { handle { a()?; b()? } with { throw(e) => {} } }

@@ -1,0 +1,16 @@
+effect C { ctl one(); ctl two() }
+fn main() {
+    var x = 10
+    var y = 20
+    var z = 30
+    let r = handle { C.one(); C.two(); ref x } with {
+        C.one() => {
+            let t = resume()
+            z = 99
+            assert(t == 20, "resumed ref")
+            t
+        }
+        C.two() => ref y
+    }
+    assert(r == 20 && z == 99, "disjoint write ok")
+}

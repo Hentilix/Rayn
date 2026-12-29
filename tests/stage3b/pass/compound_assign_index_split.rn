@@ -1,0 +1,70 @@
+effect S { sync get() -> i64 }
+effect Y { ctl emit(v: i64) -> i64 }
+effect StrY { ctl emit_s(s: str) -> str }
+struct Box { f: i64 }
+
+fn main() {
+    var xs: Vec[i64] = Vec.new()
+    xs.push(10)
+    xs.push(20)
+    var k = 1
+    handle {
+        xs[k] += Y.emit(5)
+    } with {
+        Y.emit(v) => {
+            for i in 0..100 { xs.push(i) }
+            k = 0
+            resume(v)
+        }
+    }
+    assert(xs[0] == 10 && xs[1] == 25, "ctl compound assign with realloc and index mutate")
+
+    var row: Vec[i64] = Vec.new()
+    row.push(10)
+    row.push(20)
+    var grid: Vec[Vec[i64]] = Vec.new()
+    grid.push(row)
+    grid.push(row)
+    var gi = 1
+    var gj = 1
+    handle {
+        grid[gi][gj] += Y.emit(7)
+    } with {
+        Y.emit(v) => {
+            var extra: Vec[i64] = Vec.new()
+            for t in 0..40 { extra.push(t) }
+            for t in 0..40 { grid.push(extra) }
+            for t in 0..40 { grid[1].push(t) }
+            gi = 0
+            gj = 0
+            resume(v)
+        }
+    }
+    assert(grid[0][0] == 10 && grid[1][1] == 27, "2d vec compound assign across ctl")
+
+    var boxes: Vec[Box] = Vec.new()
+    boxes.push(Box { f: 10 })
+    boxes.push(Box { f: 20 })
+    let bi = 1
+    handle {
+        boxes[bi].f += if S.get() > 0 { 5 } else { 3 }
+    } with {
+        S.get() => 1
+    }
+    assert(boxes[1].f == 25, "sync handler struct field compound assign across if")
+
+    var ss: Vec[str] = Vec.new()
+    ss.push("a")
+    ss.push("hi")
+    var si = 1
+    handle {
+        ss[si] += StrY.emit_s("!")
+    } with {
+        StrY.emit_s(s) => {
+            for i in 0..40 { ss.push("x") }
+            si = 0
+            resume(s)
+        }
+    }
+    assert(ss[0] == "a" && ss[1] == "hi!", "str vec compound assign across ctl")
+}

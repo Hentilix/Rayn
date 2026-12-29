@@ -1,0 +1,3 @@
+// EXPECT_ERROR: requires ?
+fn f() throws i64 { throw 1 }
+fn main() { handle { f() } with { throw(e: i64) => {} } }

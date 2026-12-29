@@ -1,0 +1,8 @@
+// EXPECT_ERROR: still borrowed
+effect S { sync s() }
+fn run() with S { S.s() }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    handle { let r = ref v[0]; run(); assert(r == 1, "loan") } with { S.s() => v.push(2) }
+}

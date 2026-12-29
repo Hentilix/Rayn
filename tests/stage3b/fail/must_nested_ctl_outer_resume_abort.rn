@@ -1,0 +1,34 @@
+// EXPECT_ERROR: live must across resume
+must struct Token { id: i64 }
+impl Token {
+    fn close(take self) { println("CLOSE " + i64_to_str(self.id)) }
+}
+effect Fail { abort fail(code: i64) }
+effect Outer { ctl out() -> i64 }
+effect Inner { ctl inn() -> i64 }
+fn main() {
+    let ans = handle {
+        handle {
+            let x = Outer.out()
+            if x > 0 { Fail.fail(99) }
+            x
+        } with {
+            Outer.out() => {
+                handle {
+                    let y = Inner.inn()
+                    resume(y)
+                } with {
+                    Inner.inn() => {
+                        let t = Token { id: 777 }
+                        let r = resume(1)
+                        t.close()
+                        r
+                    }
+                }
+            }
+        }
+    } with {
+        Fail.fail(c) => c
+    }
+    println(i64_to_str(ans))
+}

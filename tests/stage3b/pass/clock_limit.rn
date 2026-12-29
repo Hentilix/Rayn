@@ -1,0 +1,7 @@
+fn main() {
+    with sim(1) {
+        Clock.sleep(9223372036854775807)
+        Clock.sleep(0)
+        assert(Clock.now() == 9223372036854775807, "limit")
+    }
+}

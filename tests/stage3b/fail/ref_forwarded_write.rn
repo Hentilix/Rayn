@@ -1,0 +1,8 @@
+// EXPECT_ERROR: still borrowed
+effect S { sync inc() }
+fn main() {
+    var x = 1
+    handle {
+        handle { let r = ref x; S.inc(); assert(r == 1, "dangling") } with { S.inc() => S.inc() }
+    } with { S.inc() => { x += 1 } }
+}

@@ -1,0 +1,30 @@
+effect Yield { ctl emit(x: i64) -> i64 }
+fn pair() -> i64 with Yield { Yield.emit(1) + Yield.emit(2) }
+fn recurse(n: i64) -> i64 with Yield {
+    if n == 0 { return pair() }
+    recurse(n - 1) + 1
+}
+fn main() {
+    var trace = 0
+    let r = handle {
+        var sum = recurse(6)
+        for i in 3..5 { sum += Yield.emit(i) }
+        var n = 0
+        while n < 1 { sum += Yield.emit(5); n += 1 }
+        match Yield.emit(6) { 6 => sum, _ => 0 }
+    } with {
+        Yield.emit(v) => {
+            trace = trace * 10 + v
+            let x = resume(v)
+            trace = trace * 10 + v
+            x + 1
+        }
+        return(x) => x * 2
+    }
+    assert(r == 48 && trace == 123456654321, "deep resume")
+    let d = handle { recurse(3) } with {
+        Yield.emit(v) => if v == 2 { 100 } else { resume(v) + 5 }
+    }
+    assert(d == 105, "drop")
+    println(i64_to_str(trace))
+}

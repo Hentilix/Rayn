@@ -1,0 +1,17 @@
+must struct F {}
+impl F { fn close(take self) {} }
+effect S { sync get() -> i64 }
+effect A { abort fail() }
+effect C { ctl go() }
+fn main() {
+    let f = F {}
+    with sim(0) { Clock.sleep(1); Random.next_i64() }
+    handle { S.get() } with { S.get() => 1 }
+    handle { A.fail() } with { A.fail() => {} }
+    f.close()
+    handle { let g = F {}; g.close(); C.go() } with { C.go() => resume() }
+    handle { let h = F {}; h.close(); A.fail() } with { A.fail() => {} }
+    let x = 5
+    let r = handle { ref x } with {}
+    assert(r == 5, "ref")
+}

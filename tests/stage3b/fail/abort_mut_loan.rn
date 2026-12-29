@@ -1,0 +1,8 @@
+// EXPECT_ERROR: still borrowed
+effect A { abort fail() }
+fn bad(mut x: i64) with A { x = 2; A.fail() }
+fn main() {
+    var x = 1
+    let r = ref x
+    handle { bad(mut x) } with { A.fail() => println(i64_to_str(r)) }
+}

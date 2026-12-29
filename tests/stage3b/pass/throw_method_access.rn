@@ -1,0 +1,5 @@
+fn main() {
+    let throw = "abc"
+    assert(throw.len() == 3, "method len")
+    assert(throw.slice(0, 2) == "ab", "method slice")
+}

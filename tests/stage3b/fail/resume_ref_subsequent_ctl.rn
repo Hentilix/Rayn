@@ -1,0 +1,15 @@
+// EXPECT_ERROR: still borrowed
+effect C { ctl one(); ctl two() }
+fn main() {
+    var x = 10
+    var y = 20
+    let _ = handle { C.one(); C.two(); ref x } with {
+        C.two() => ref y
+        C.one() => {
+            let t = resume()
+            y = 25
+            println(i64_to_str(t))
+            t
+        }
+    }
+}

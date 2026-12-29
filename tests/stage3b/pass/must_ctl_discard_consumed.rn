@@ -1,0 +1,11 @@
+must struct F {}
+impl F {
+    fn close(take self, mut closed: i64) { closed += 1 }
+}
+effect C { ctl go() }
+fn main() {
+    var closed = 0
+    let f = F {}
+    handle { f.close(mut closed); C.go(); panic("unreachable") } with { C.go() => {} }
+    assert(closed == 1, "closed exactly once")
+}

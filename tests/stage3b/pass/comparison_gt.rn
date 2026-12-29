@@ -1,0 +1,7 @@
+fn main() {
+    with sim(0) {
+        if Clock.now() > 0 { panic("gt") }
+        Clock.sleep(1)
+        assert(Clock.now() > 0, "positive")
+    }
+}

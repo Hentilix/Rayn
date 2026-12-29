@@ -1,0 +1,22 @@
+effect A { ctl get() -> i64 }
+effect B { ctl get() -> i64 }
+effect S { sync get() -> i64 }
+effect Fail { abort fail() }
+fn main() {
+    let n = handle {
+        handle {
+            handle {
+                handle {
+                    let x = A.get()
+                    let y = B.get()
+                    x + y + S.get()
+                } with { S.get() => 10 }
+            } with { B.get() => resume(2) + 20 }
+        } with { A.get() => resume(S.get()) + 100 }
+    } with { S.get() => 1 }
+    assert(n == 133, "nested suspension")
+    let m = handle {
+        handle { let x = A.get(); if x == 1 { Fail.fail() }; x } with { A.get() => resume(1) }
+    } with { Fail.fail() => 9 }
+    assert(m == 9, "abort through resume")
+}

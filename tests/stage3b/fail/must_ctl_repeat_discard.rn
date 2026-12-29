@@ -1,0 +1,9 @@
+// EXPECT_ERROR: must consumed inconsistently
+must struct F {}
+impl F { fn close(take self) { println("closed") } }
+effect C { ctl go() }
+fn main() {
+    let flag = true
+    let f = F {}
+    handle { C.go(); f.close(); C.go() } with { C.go() => if flag { resume() } else {} }
+}

@@ -1,0 +1,2 @@
+// EXPECT_ERROR: main cannot declare effects
+fn main() throws i64 { throw 1 }
