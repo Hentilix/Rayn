@@ -1,0 +1,78 @@
+// EXPECT: json ok
+use std.json.{Json, JsonObject, JsonErr, parse, stringify, as_str, as_i64, as_bool}
+
+fn error(s: str) -> str {
+    handle { parse(s)?; "accepted" } with {
+        throw(e: JsonErr) => match e {
+            .UnexpectedEof => "eof", .UnexpectedChar(i) => "char",
+            .InvalidLiteral(i) => "literal", .InvalidNumber(i) => "number",
+            .InvalidEscape(i) => "escape", .UnterminatedString(i) => "string",
+            .TrailingInput(i) => "trailing", .NestingTooDeep(i) => "depth",
+            .MissingKey => "key", .TypeMismatch => "type"
+        }
+    }
+}
+
+fn valid() throws JsonErr {
+    let src = " \t{\"b\":true,\"a\":[null,false,-9223372036854775808,9223372036854775807,{\"x\":-0}],\"b\":42}\r\n"
+    let v = parse(src)?
+    let text = stringify(v)
+    assert(text == "{\"b\":42,\"a\":[null,false,-9223372036854775808,9223372036854775807,{\"x\":0}]}", "object order")
+    assert(stringify(parse(text)?) == text, "round trip")
+    match v {
+        .Object(obj) => {
+            assert(obj.len() == 2 && obj.has("b") && obj.key_at(0)? == "b", "keys")
+            let r = obj.get("b")?
+            assert(as_i64(r)? == 42 && stringify(r) == "42", "ref lookup")
+            assert(stringify(obj.value_at(1)?) == stringify(obj.get("a")?), "indexed")
+        }
+        _ => panic("expected object")
+    }
+    var o = JsonObject.new()
+    assert(o.is_empty() && !o.has("x"), "empty")
+    o.set("x", .Null)
+    o.set("x", .Bool(true))
+    assert(o.len() == 1 && as_bool(o.get("x")?)?, "builder")
+    let miss = handle { o.get("missing")?; false } with {
+        throw(e: JsonErr) => match e { .MissingKey => true, _ => false }
+    }
+    let wrong = handle { as_str(v)?; false } with {
+        throw(e: JsonErr) => match e { .TypeMismatch => true, _ => false }
+    }
+    let before = handle { o.key_at(-1)?; false } with {
+        throw(e: JsonErr) => match e { .MissingKey => true, _ => false }
+    }
+    let after = handle { o.value_at(1)?; false } with {
+        throw(e: JsonErr) => match e { .MissingKey => true, _ => false }
+    }
+    assert(miss && wrong && before && after, "typed lookup")
+    let escaped = parse("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u001f\\u4E2D\\uD83D\\uDE00\"")?
+    assert(as_str(escaped)? == "\"\\/\x08\x0c\n\r\t\0\x1f中\xf0\x9f\x98\x80", "unicode")
+    let encoded = stringify(escaped)
+    assert(stringify(parse(encoded)?) == encoded && as_str(parse(encoded)?)? == as_str(escaped)?, "escapes")
+    assert(stringify(parse("[{},[],\"\",true]")?) == "[{},[],\"\",true]", "empty containers")
+    var deep = "0"
+    for i in 0..128 { deep = "[" + deep + "]" }
+    assert(stringify(parse(deep)?) == deep, "depth 128")
+    assert(error("[" + deep + "]") == "depth", "depth 129")
+    deep = "null"
+    for i in 0..128 { deep = "{\"x\":" + deep + "}" }
+    assert(stringify(parse(deep)?) == deep, "object depth 128")
+}
+fn main() {
+    handle { valid()? } with { throw(e) => panic("unexpected JsonErr") }
+    assert(error("") == "eof" && error(" \n\t") == "eof", "eof")
+    assert(error("tru") == "literal" && error("nulx") == "literal", "literal")
+    assert(error("01") == "number" && error("-01") == "number" && error("+1") == "number", "leading")
+    assert(error("1.5") == "number" && error("1e2") == "number" && error("-") == "number", "integer")
+    assert(error("9223372036854775808") == "number" && error("-9223372036854775809") == "number", "overflow")
+    assert(error("\"a\n\"") == "char" && error("\x0b0") == "char", "control")
+    assert(error("\"\\z\"") == "escape" && error("\"\\u12xz\"") == "escape", "invalid escape")
+    assert(error("\"\\uD800\"") == "escape" && error("\"\\uDC00\"") == "escape", "surrogate")
+    assert(error("\"\\uD800\\u1234\"") == "escape" && error("\"\\u1") == "escape", "bad pair")
+    assert(error("\"abc") == "string" && error("[1") == "eof" && error("{\"k\":1") == "eof", "unterminated")
+    assert(error("[0,]") == "char" && error("{\"k\":1,}") == "char", "trailing comma")
+    assert(error("{1:2}") == "char" && error("{\"a\" 1}") == "char" && error("[1 2]") == "char", "syntax")
+    assert(error("true false") == "trailing" && error("0x") == "trailing", "trailing garbage")
+    println("json ok")
+}

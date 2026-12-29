@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unhandled effect Random
+use std.map.{I64Map}
+fn main() { let m = I64Map.new_random() }

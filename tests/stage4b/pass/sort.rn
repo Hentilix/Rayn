@@ -1,0 +1,52 @@
+// EXPECT: sort ok
+use std.sort.{sort_i64, is_sorted_i64, binary_search_i64, sort_str, is_sorted_str}
+use std.str.{cmp}
+
+fn stress(mode: i64) with Random {
+    var v = Vec[i64].new()
+    var sum = 0
+    var squares = 0
+    for i in 0..10000 {
+        let x = match mode {
+            0 => 9, 1 => i, 2 => 9999 - i, 3 => i % 33,
+            4 => if i < 5000 { i } else { 9999 - i },
+            _ => Random.next_i64()
+        }
+        sum += x
+        squares += x * x
+        v.push(x)
+    }
+    sort_i64(mut v)
+    assert(is_sorted_i64(v) && v.len() == 10000, "order")
+    for i in 0..v.len() {
+        if i > 0 { assert(v[i - 1] <= v[i], "inversion") }
+        if mode == 1 || mode == 2 { assert(v[i] == i, "sequence") }
+        if mode == 4 { assert(v[i] == i / 2, "organ pipe") }
+        sum -= v[i]
+        squares -= v[i] * v[i]
+    }
+    assert(sum == 0 && squares == 0, "permutation")
+}
+fn main() {
+    var v = Vec[i64].new()
+    sort_i64(mut v)
+    assert(is_sorted_i64(v) && binary_search_i64(v, 0) == -1, "empty")
+    v.push(9223372036854775807)
+    sort_i64(mut v)
+    assert(is_sorted_i64(v) && binary_search_i64(v, 9223372036854775807) == 0, "one")
+    v.push(-9223372036854775808)
+    assert(!is_sorted_i64(v), "unsorted")
+    sort_i64(mut v)
+    assert(v[0] == -9223372036854775808 && v[1] == 9223372036854775807, "extremes")
+    assert(binary_search_i64(v, v[1]) == 1 && binary_search_i64(v, 42) == -1, "search")
+    with sim(42) { for i in 0..6 { stress(i) } }
+    var words = Vec[str].new()
+    sort_str(mut words)
+    for i in 0..10000 { words.push(i64_to_str(9999 - i)) }
+    words.push("")
+    assert(!is_sorted_str(words), "unsorted words")
+    sort_str(mut words)
+    assert(is_sorted_str(words) && words[0] == "" && words[10000] == "9999", "words")
+    for i in 1..words.len() { assert(cmp(words[i - 1], words[i]) < 0, "unique words") }
+    println("sort ok")
+}

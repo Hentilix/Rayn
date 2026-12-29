@@ -1,0 +1,6 @@
+// EXPECT: local ok
+pub fn padded() -> str { " 42 " }
+fn main() {
+    assert(padded() == " 42 ", "local")
+    println("local ok")
+}

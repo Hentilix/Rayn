@@ -3,13 +3,18 @@ use ast.{Program, Module, NodeKind, precedence}
 use lexer.{Token, lex, alpha, digit, oneof}
 
 struct Parser {
-    tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str,
+    tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str, std_dir: str,
     ident_mask: i64, throw_mask: i64, deferred_ambig: i64
 }
 
+// Keep the original entry point for clients that only load local modules.
 pub fn load_module(mut p: Program, dir: str, path: str, from: i64) -> i64 {
+    load_module_with_std(mut p, dir, "", path, from)
+}
+
+pub fn load_module_with_std(mut p: Program, dir: str, std_dir: str, path: str, from: i64) -> i64 {
     for i in 0..p.modules.len() {
-        if p.modules[i].path == path {
+        if p.modules[i].path == path || same_inode(p.modules[i].path, path) {
             if p.modules[i].loading { panic(p.error(from, "cyclic use of " + path)) }
             return i
         }
@@ -17,7 +22,7 @@ pub fn load_module(mut p: Program, dir: str, path: str, from: i64) -> i64 {
     let id = p.modules.len()
     p.modules.push(Module { path: path, loading: true, items: -1 })
     var parser = Parser {
-        tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir,
+        tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir, std_dir: std_dir,
         ident_mask: 0, throw_mask: 0, deferred_ambig: 0
     }
     lex(path, mut parser.tokens)
@@ -560,7 +565,15 @@ impl Parser {
         f
     }
     fn import_module(mut self, mut p: Program) -> i64 {
-        var path = self.dir
+        var root = self.dir
+        if self.at("std") {
+            let first = self.name(mut p, .Use)
+            if !self.eat(".") || self.at("{") { self.fail("expected std module name") }
+            if self.at("*") { self.fail("wildcard import forbidden") }
+            if self.std_dir == "" { panic(p.error(first, "cannot locate std library")) }
+            root = self.std_dir
+        }
+        var path = if root == "/" { "" } else { root }
         var x = -1
         while true {
             if self.at("*") { self.fail("wildcard import forbidden") }
@@ -580,7 +593,7 @@ impl Parser {
                 break
             }
         }
-        p.nodes[x].module = load_module(mut p, self.dir, path + ".rn", x)
+        p.nodes[x].module = load_module_with_std(mut p, root, self.std_dir, path + ".rn", x)
         x
     }
     fn declaration(mut self, mut p: Program) -> i64 {

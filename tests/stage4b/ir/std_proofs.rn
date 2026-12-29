@@ -1,0 +1,6 @@
+// EXPECT: 65
+use std.str.{byte_at_checked}
+fn main() {
+    let c = handle { byte_at_checked("A", 0)? } with { throw(e) => b'\0' }
+    println(i64_to_str(i64.from(c)))
+}

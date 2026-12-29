@@ -1,6 +1,6 @@
 use diag.{diagnostic}
 use ast.{Program}
-use parser.{load_module}
+use parser.{load_module_with_std}
 use checker.{check_program}
 use prover.{prove_program}
 use effects.{lower_effects}
@@ -23,6 +23,28 @@ fn split(path: str) -> i64 {
 fn parent(path: str) -> str {
     let i = split(path)
     if i == 0 { "./" } else { path.slice(0, i) }
+}
+
+fn strip_slash(path: str) -> str {
+    var n = path.len()
+    while n > 1 && path.byte_at(n - 1) == b'/' { n -= 1 }
+    path.slice(0, n)
+}
+
+fn std_root() -> str {
+    if has_env("RAYN_STD_PATH") {
+        let v = get_env("RAYN_STD_PATH")
+        if v != "" && file_exists(v + "/.") { return strip_slash(v) }
+        return ""
+    }
+    let exe = read_link("/proc/self/exe")
+    if exe == "" || exe == "\0" { return "" }
+    let dir = parent(exe)
+    let installed = dir + "std"
+    if file_exists(installed + "/.") { return installed }
+    let repo = parent(strip_slash(dir)) + "std"
+    if file_exists(repo + "/.") { return repo }
+    ""
 }
 
 fn runtime(mut p: Program) -> str {
@@ -198,7 +220,7 @@ fn main() -> i64 {
     let i = split(path)
     let dir = if i == 0 { "." } else { path.slice(0, i - 1) }
     var p = Program.new()
-    load_module(mut p, dir, path, -1)
+    load_module_with_std(mut p, dir, std_root(), path, -1)
     check_program(mut p)
     prove_program(mut p)
     if cmd == "check" { return 0 }

@@ -1,0 +1,82 @@
+// EXPECT: json_readonly ok 666333 333 666 6000
+use std.json.{Json, JsonObject, JsonErr, as_bool, as_i64, as_str}
+
+fn probe_object(obj: ref JsonObject) -> i64 throws JsonErr {
+    assert(!obj.is_empty() && obj.len() == 2000, "size")
+    var int_sum = 0
+    var bool_true = 0
+    var str_hits = 0
+    for i in 0..obj.len() {
+        let k = obj.key_at(i)?
+        assert(obj.has(k), "has key")
+        let v = obj.value_at(i)?
+        let g = obj.get(k)?
+        let kind = i % 3
+        if kind == 0 {
+            let a = as_i64(v)?
+            let b = as_i64(g)?
+            assert(a == i && b == i, "int")
+            int_sum += a
+        } else if kind == 1 {
+            let a = as_bool(v)?
+            let b = as_bool(g)?
+            assert(a == (i % 2 == 0) && b == a, "bool")
+            if a { bool_true += 1 }
+        } else {
+            let a = as_str(v)?
+            let b = as_str(g)?
+            assert(a == k && b == k, "str")
+            str_hits += 1
+        }
+    }
+    int_sum * 1000000 + bool_true * 1000 + str_hits
+}
+
+fn probe_errors(obj: ref JsonObject, v: ref Json) -> i64 {
+    var misses = 0
+    for i in 0..1000 {
+        let mk = handle { obj.key_at(2000)?; 0 } with {
+            throw(e: JsonErr) => match e { .MissingKey => 1, _ => 0 }
+        }
+        let mv = handle { obj.value_at(2000)?; 0 } with {
+            throw(e: JsonErr) => match e { .MissingKey => 1, _ => 0 }
+        }
+        let mg = handle { obj.get("missing")?; 0 } with {
+            throw(e: JsonErr) => match e { .MissingKey => 1, _ => 0 }
+        }
+        let b = handle { as_bool(v)?; 0 } with {
+            throw(e: JsonErr) => match e { .TypeMismatch => 1, _ => 0 }
+        }
+        let n = handle { as_i64(v)?; 0 } with {
+            throw(e: JsonErr) => match e { .TypeMismatch => 1, _ => 0 }
+        }
+        let s = handle { as_str(v)?; 0 } with {
+            throw(e: JsonErr) => match e { .TypeMismatch => 1, _ => 0 }
+        }
+        misses += mk + mv + mg + b + n + s
+    }
+    misses
+}
+
+fn main() {
+    var obj = JsonObject.new()
+    for i in 0..2000 {
+        let k = i64_to_str(i)
+        let kind = i % 3
+        if kind == 0 { obj.set(k, .Int(i)) }
+        else if kind == 1 { obj.set(k, .Bool(i % 2 == 0)) }
+        else { obj.set(k, .Str(k)) }
+    }
+    let packed = handle { probe_object(obj)? } with {
+        throw(e) => panic("unexpected JsonErr")
+    }
+    let int_sum = packed / 1000000
+    let bool_true = (packed / 1000) % 1000
+    let str_hits = packed % 1000
+    let wrapped: Json = .Object(obj)
+    let misses = match wrapped {
+        .Object(inner) => probe_errors(inner, wrapped)
+        _ => panic("expected object")
+    }
+    println("json_readonly ok " + i64_to_str(int_sum) + " " + i64_to_str(bool_true) + " " + i64_to_str(str_hits) + " " + i64_to_str(misses))
+}

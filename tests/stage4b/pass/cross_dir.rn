@@ -1,0 +1,19 @@
+// EXPECT: cross ok
+use local_helper.{padded}
+use std.str
+use std.sort.{sort_i64}
+use std.map.{StrMap}
+use std.json.{parse, as_i64}
+
+fn main() {
+    let key = str.trim(padded())
+    var map = StrMap.new()
+    map.set(key, 41)
+    var v = Vec[i64].new()
+    let n = handle { as_i64(parse(key)?)? } with { throw(e) => panic("json") }
+    v.push(n)
+    v.push(map.get_or("42", 0))
+    sort_i64(mut v)
+    assert(v[0] == 41 && v[1] == 42, "cross module")
+    println("cross ok")
+}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: expected std module name
+use std.{trim}
+fn main() -> i64 { 0 }

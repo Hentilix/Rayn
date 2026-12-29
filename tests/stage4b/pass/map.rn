@@ -1,0 +1,69 @@
+// EXPECT: map ok 2949826092126892291
+use std.map.{StrMap, I64Map, MapErr}
+
+fn seeds() -> i64 {
+    with sim(42) {
+        let a = StrMap.new_random()
+        let b = I64Map.new_random()
+        assert(a.seed() == -4767286540954276203 && b.seed() != a.seed(), "sim seeds")
+        return b.seed()
+    }
+}
+
+fn exercise(seed: i64) throws MapErr {
+    var s = StrMap.with_seed(seed)
+    var m = I64Map.with_seed(seed)
+    assert(s.seed() == seed && m.seed() == seed && s.is_empty() && m.is_empty(), "empty")
+    assert(!s.contains("") && !m.contains(0) && !s.remove("") && !m.remove(0), "absent")
+    assert(s.get_or("", 7) == 7 && m.get_or(1, 9) == 9, "default")
+    let miss = handle { s.get("")?; false } with { throw(e: MapErr) => match e { .NotFound => true } }
+    let absent = handle { m.get(0)?; false } with { throw(e: MapErr) => match e { .NotFound => true } }
+    assert(miss && absent, "missing key")
+    let no_str = handle { s.get_ref("")?; false } with { throw(e: MapErr) => true }
+    let no_int = handle { m.get_ref(0)?; false } with { throw(e: MapErr) => true }
+    assert(no_str && no_int, "missing reference")
+    assert(m.set(-1, 1) && m.set(-9223372036854775808, 2) && m.set(9223372036854775807, 3), "extremes")
+    assert(s.set("", -1) && s.set("a\0b", -2), "binary keys")
+    for i in 0..5000 {
+        let k = i64_to_str(i)
+        assert(s.set(k, i) && m.set(i, i), "insert")
+        assert(!s.set(k, -i) && !m.set(i, -i), "overwrite")
+    }
+    assert(s.len() == 5002 && m.len() == 5003 && s.capacity() == 8192 && m.capacity() == 8192, "growth")
+    for round in 0..3 {
+        for i in 0..5000 {
+            if i % 3 != round {
+                assert(s.remove(i64_to_str(i)) && m.remove(i), "delete")
+            }
+        }
+        for i in 0..5000 {
+            let k = i64_to_str(i)
+            if i % 3 == round {
+                assert(s.get(k)? == -i && m.get(i)? == -i, "cluster survivor")
+            } else {
+                assert(!s.contains(k) && !m.contains(i), "removed")
+                assert(s.set(k, -i) && m.set(i, -i), "reinsert")
+            }
+        }
+    }
+    assert(s.get_ref("")? == -1 && s.get_or("a\0b", 0) == -2, "string refs")
+    assert(m.get_ref(-1)? == 1 && m.get(-9223372036854775808)? == 2 && m.get_or(9223372036854775807, 0) == 3, "int refs")
+    let sk = s.keys()
+    let mk = m.keys()
+    assert(sk.len() == s.len() && mk.len() == m.len(), "keys")
+    for k in sk { assert(s.contains(k), "str keys") }
+    for k in mk { assert(m.contains(k), "int keys") }
+    s.clear()
+    m.clear()
+    assert(s.is_empty() && m.is_empty() && !s.contains("") && !m.contains(-1), "clear")
+    assert(s.set("", 1) && m.set(0, 1), "reuse")
+}
+fn main() {
+    let s = StrMap.new()
+    let m = I64Map.new()
+    assert(s.seed() == 0x243f6a8885a308d3 && m.seed() == s.seed(), "default seed")
+    let second = seeds()
+    assert(second == seeds(), "determinism")
+    handle { exercise(0)?; exercise(-1)? } with { throw(e) => panic("unexpected NotFound") }
+    println("map ok " + i64_to_str(second))
+}

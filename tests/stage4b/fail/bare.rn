@@ -1,0 +1,3 @@
+// EXPECT_ERROR: expected std module name
+use std
+fn main() -> i64 { 0 }

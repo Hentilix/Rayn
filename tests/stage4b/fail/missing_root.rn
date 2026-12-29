@@ -1,0 +1,3 @@
+// EXPECT_ERROR: cannot locate std library
+use std.str.{trim}
+fn main() -> i64 { 0 }

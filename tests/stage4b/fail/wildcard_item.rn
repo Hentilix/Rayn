@@ -1,0 +1,3 @@
+// EXPECT_ERROR: wildcard import forbidden
+use std.str.{*}
+fn main() -> i64 { 0 }

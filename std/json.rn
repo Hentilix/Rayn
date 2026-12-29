@@ -1,0 +1,313 @@
+use std.str.{is_ascii_space, parse_i64}
+use std.map.{StrMap}
+
+pub enum JsonErr {
+    UnexpectedEof, UnexpectedChar(i64), InvalidLiteral(i64), InvalidNumber(i64),
+    InvalidEscape(i64), UnterminatedString(i64), TrailingInput(i64),
+    NestingTooDeep(i64), MissingKey, TypeMismatch
+}
+
+pub struct JsonObject { keys: Vec[str], values: Vec[Json], index: StrMap }
+pub enum Json { Null, Bool(bool), Int(i64), Str(str), Array(Vec[Json]), Object(JsonObject) }
+
+impl JsonObject {
+    pub fn new() -> JsonObject {
+        JsonObject { keys: Vec.new(), values: Vec.new(), index: StrMap.new() }
+    }
+
+    pub fn len(self.{keys}) -> i64 { self.keys.len() }
+    pub fn is_empty(self.{keys}) -> bool { self.keys.len() == 0 }
+    pub fn has(self.{index}, key: str) -> bool { self.index.contains(key) }
+
+    pub fn get(self.{values, index}, key: str) -> ref Json throws JsonErr {
+        let i = self.index.get_or(key, -1)
+        if i < 0 { throw .MissingKey }
+        self.values[i]
+    }
+
+    fn value_len(self.{values}) -> i64 { self.values.len() }
+
+    pub fn key_at(self.{keys}, i: i64) -> str throws JsonErr {
+        check i >= 0 && i < self.len() else throw .MissingKey
+        self.keys[i]
+    }
+
+    pub fn value_at(self.{values}, i: i64) -> ref Json throws JsonErr {
+        check i >= 0 && i < self.value_len() else throw .MissingKey
+        self.values[i]
+    }
+
+    pub fn set(mut self, key: str, value: Json) {
+        let i = self.index.get_or(key, -1)
+        if i < 0 {
+            self.index.set(key, self.keys.len())
+            self.keys.push(key)
+            self.values.push(value)
+        } else { self.values[i] = value }
+    }
+}
+
+fn json_tag(v: ref Json) -> i64 {
+    match v { .Bool(b) => 1, .Int(n) => 2, .Str(s) => 3, _ => 0 }
+}
+
+fn unwrap_bool(v: ref Json) -> bool { match v { .Bool(b) => b, _ => false } }
+fn unwrap_i64(v: ref Json) -> i64 { match v { .Int(n) => n, _ => 0 } }
+fn unwrap_str(v: ref Json) -> str { match v { .Str(s) => s, _ => "" } }
+
+pub fn as_bool(v: ref Json) -> bool throws JsonErr {
+    if json_tag(v) != 1 { throw .TypeMismatch }
+    unwrap_bool(v)
+}
+
+pub fn as_i64(v: ref Json) -> i64 throws JsonErr {
+    if json_tag(v) != 2 { throw .TypeMismatch }
+    unwrap_i64(v)
+}
+
+pub fn as_str(v: ref Json) -> str throws JsonErr {
+    if json_tag(v) != 3 { throw .TypeMismatch }
+    unwrap_str(v)
+}
+
+fn utf8(mut out: Vec[u8], n: i64) {
+    if n < 0x80 { out.push(u8.truncate(n)); return }
+    if n < 0x800 { out.push(u8.truncate(0xc0 | (n >> 6))) }
+    else {
+        if n < 0x10000 { out.push(u8.truncate(0xe0 | (n >> 12))) }
+        else {
+            out.push(u8.truncate(0xf0 | (n >> 18)))
+            out.push(u8.truncate(0x80 | ((n >> 12) & 63)))
+        }
+        out.push(u8.truncate(0x80 | ((n >> 6) & 63)))
+    }
+    out.push(u8.truncate(0x80 | (n & 63)))
+}
+
+fn digit(c: u8) -> bool { c >= b'0' && c <= b'9' }
+
+struct Cursor { s: str, pos: i64 }
+
+impl Cursor {
+    fn space(mut self) {
+        while self.pos < self.s.len() {
+            let c = self.s.byte_at(self.pos)
+            // JSON excludes vertical tab and form feed from whitespace.
+            if !is_ascii_space(c) || c == b'\x0b' || c == b'\x0c' { break }
+            self.pos += 1
+        }
+    }
+
+    fn eat(mut self, c: u8) -> bool {
+        if self.pos == self.s.len() || self.s.byte_at(self.pos) != c { return false }
+        self.pos += 1
+        true
+    }
+
+    fn need(mut self, c: u8) throws JsonErr {
+        if self.pos == self.s.len() { throw .UnexpectedEof }
+        if !self.eat(c) { throw .UnexpectedChar(self.pos) }
+    }
+
+    fn literal(mut self, word: str) throws JsonErr {
+        if self.s.len() - self.pos < word.len() ||
+            self.s.slice(self.pos, self.pos + word.len()) != word { throw .InvalidLiteral(self.pos) }
+        self.pos += word.len()
+    }
+
+    fn number(mut self) -> i64 throws JsonErr {
+        let start = self.pos
+        self.eat(b'-')
+        if self.pos == self.s.len() || !digit(self.s.byte_at(self.pos)) { throw .InvalidNumber(start) }
+        let zero = self.s.byte_at(self.pos) == b'0'
+        self.pos += 1
+        while self.pos < self.s.len() {
+            let c = self.s.byte_at(self.pos)
+            if c == b'.' || c == b'e' || c == b'E' { throw .InvalidNumber(start) }
+            if !digit(c) { break }
+            if zero { throw .InvalidNumber(start) }
+            self.pos += 1
+        }
+        handle { parse_i64(self.s.slice(start, self.pos))? } with {
+            throw(e) => throw .InvalidNumber(start)
+        }
+    }
+
+    fn hex4(mut self) -> i64 throws JsonErr {
+        let start = self.pos
+        check self.s.len() - start >= 4 else throw .InvalidEscape(start)
+        var n = 0
+        for i in start..start + 4 {
+            let c = i64.from(self.s.byte_at(i))
+            let lower = c | 32
+            n *= 16
+            if c >= 48 && c <= 57 { n += c - 48 }
+            else if lower >= 97 && lower <= 102 { n += lower - 87 }
+            else { throw .InvalidEscape(i) }
+        }
+        self.pos += 4
+        n
+    }
+
+    fn escape(mut self, mut out: Vec[u8]) throws JsonErr {
+        let at = self.pos
+        if at == self.s.len() { throw .InvalidEscape(at) }
+        let c = self.s.byte_at(at)
+        self.pos += 1
+        match c {
+            b'"' => out.push(c), b'\\' => out.push(c), b'/' => out.push(c),
+            b'b' => out.push(b'\x08'), b'f' => out.push(b'\x0c'),
+            b'n' => out.push(b'\n'), b'r' => out.push(b'\r'), b't' => out.push(b'\t'),
+            b'u' => {
+                var n = self.hex4()?
+                if n >= 0xd800 && n <= 0xdbff {
+                    if !self.eat(b'\\') || !self.eat(b'u') { throw .InvalidEscape(at) }
+                    let low = self.hex4()?
+                    if low < 0xdc00 || low > 0xdfff { throw .InvalidEscape(at) }
+                    n = 0x10000 + (n - 0xd800) * 1024 + low - 0xdc00
+                } else if n >= 0xdc00 && n <= 0xdfff { throw .InvalidEscape(at) }
+                utf8(mut out, n)
+            }
+            _ => throw .InvalidEscape(at)
+        }
+    }
+
+    fn string(mut self) -> str throws JsonErr {
+        let start = self.pos
+        self.need(b'"')?
+        var out = Vec[u8].new()
+        while self.pos < self.s.len() {
+            let c = self.s.byte_at(self.pos)
+            if c < b' ' { throw .UnexpectedChar(self.pos) }
+            self.pos += 1
+            if c == b'"' { return str_from_bytes(out) }
+            if c == b'\\' { self.escape(mut out)? }
+            else { out.push(c) }
+        }
+        throw .UnterminatedString(start)
+    }
+
+    fn array(mut self, depth: i64) -> Json throws JsonErr {
+        var items = Vec[Json].new()
+        self.space()
+        if !self.eat(b']') {
+            while true {
+                items.push(self.value(depth)?)
+                self.space()
+                if self.eat(b']') { break }
+                self.need(b',')?
+            }
+        }
+        .Array(items)
+    }
+
+    fn object(mut self, depth: i64) -> Json throws JsonErr {
+        var obj = JsonObject.new()
+        self.space()
+        if !self.eat(b'}') {
+            while true {
+                self.space()
+                let key = self.string()?
+                self.space()
+                self.need(b':')?
+                obj.set(key, self.value(depth)?)
+                self.space()
+                if self.eat(b'}') { break }
+                self.need(b',')?
+            }
+        }
+        .Object(obj)
+    }
+
+    fn value(mut self, depth: i64) -> Json throws JsonErr {
+        self.space()
+        check self.pos < self.s.len() else throw .UnexpectedEof
+        let c = self.s.byte_at(self.pos)
+        if c == b'[' || c == b'{' {
+            if depth >= 128 { throw .NestingTooDeep(self.pos) }
+            self.pos += 1
+            if c == b'[' { become self.array(depth + 1)? }
+            else { become self.object(depth + 1)? }
+        } else { become self.scalar(c)? }
+    }
+
+    fn scalar(mut self, c: u8) -> Json throws JsonErr {
+        match c {
+            b'n' => { self.literal("null")?; .Null }
+            b't' => { self.literal("true")?; .Bool(true) }
+            b'f' => { self.literal("false")?; .Bool(false) }
+            b'"' => .Str(self.string()?)
+            b'+' => throw .InvalidNumber(self.pos)
+            _ => {
+                if c != b'-' && !digit(c) { throw .UnexpectedChar(self.pos) }
+                .Int(self.number()?)
+            }
+        }
+    }
+}
+
+pub fn parse(s: str) -> Json throws JsonErr {
+    var cursor = Cursor { s: s, pos: 0 }
+    let v = cursor.value(0)?
+    cursor.space()
+    if cursor.pos != s.len() { throw .TrailingInput(cursor.pos) }
+    v
+}
+
+fn quote(mut out: Vec[u8], s: str) {
+    let hex = "0123456789abcdef"
+    out.push(b'"')
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        match c {
+            b'"' => vec_push_str(mut out, "\\\"")
+            b'\\' => vec_push_str(mut out, "\\\\")
+            b'\x08' => vec_push_str(mut out, "\\b")
+            b'\x0c' => vec_push_str(mut out, "\\f")
+            b'\n' => vec_push_str(mut out, "\\n")
+            b'\r' => vec_push_str(mut out, "\\r")
+            b'\t' => vec_push_str(mut out, "\\t")
+            _ => {
+                if c < b' ' {
+                    vec_push_str(mut out, "\\u00")
+                    out.push(hex.byte_at(i64.from(c) >> 4))
+                    out.push(hex.byte_at(i64.from(c) & 15))
+                } else { out.push(c) }
+            }
+        }
+    }
+    out.push(b'"')
+}
+
+fn write(mut out: Vec[u8], v: ref Json) {
+    match v {
+        .Null => vec_push_str(mut out, "null")
+        .Bool(b) => vec_push_str(mut out, if b { "true" } else { "false" })
+        .Int(n) => vec_push_str(mut out, i64_to_str(n))
+        .Str(s) => quote(mut out, s)
+        .Array(items) => {
+            out.push(b'[')
+            for i in 0..items.len() {
+                if i > 0 { out.push(b',') }
+                write(mut out, items[i])
+            }
+            out.push(b']')
+        }
+        .Object(obj) => {
+            out.push(b'{')
+            for i in 0..obj.keys.len() {
+                if i > 0 { out.push(b',') }
+                quote(mut out, obj.keys[i])
+                out.push(b':')
+                write(mut out, obj.values[i])
+            }
+            out.push(b'}')
+        }
+    }
+}
+
+pub fn stringify(v: ref Json) -> str {
+    var out = Vec[u8].new()
+    write(mut out, v)
+    str_from_bytes(out)
+}

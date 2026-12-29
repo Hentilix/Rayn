@@ -1,0 +1,3 @@
+// EXPECT_ERROR: No such file or directory
+use std.nope.{x}
+fn main() -> i64 { 0 }

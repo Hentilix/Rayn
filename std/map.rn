@@ -1,0 +1,249 @@
+pub enum MapErr { NotFound }
+
+// SplitMix64. Mask off sign extension after each arithmetic shift.
+fn mix(x: i64) -> i64 {
+    var z = x + -7046029254386353131
+    z = (z ^ ((z >> 30) & 17179869183)) * -4658895280553007687
+    z = (z ^ ((z >> 27) & 137438953471)) * -7723592293110705685
+    z ^ ((z >> 31) & 8589934591)
+}
+
+fn hash_str(key: str, seed: i64) -> i64 {
+    var h = seed ^ key.len()
+    for i in 0..key.len() { h = mix(h ^ i64.from(key.byte_at(i))) }
+    mix(h)
+}
+
+fn hash_i64(key: i64, seed: i64) -> i64 { mix(key ^ seed) }
+
+pub struct StrMap {
+    keys: Vec[str], vals: Vec[i64], states: Vec[u8],
+    count: i64, cap: i64, seed: i64
+}
+
+impl StrMap {
+    pub fn new() -> StrMap { StrMap.with_seed(0x243f6a8885a308d3) }
+
+    pub fn with_seed(seed: i64) -> StrMap {
+        StrMap {
+            keys: Vec.new(), vals: Vec.new(), states: Vec.new(),
+            count: 0, cap: 0, seed: seed
+        }
+    }
+
+    pub fn new_random() -> StrMap with Random { StrMap.with_seed(Random.next_i64()) }
+
+    pub fn len(self.{count}) -> i64 { self.count }
+    pub fn is_empty(self.{count}) -> bool { self.count == 0 }
+    pub fn capacity(self.{cap}) -> i64 { self.cap }
+    pub fn seed(self.{seed}) -> i64 { self.seed }
+
+    // Return the matching slot or the first empty slot.
+    fn slot(self.{keys, states, cap, seed}, key: str) -> i64 {
+        let mask = self.cap - 1
+        var i = hash_str(key, self.seed) & mask
+        while self.states[i] != b'\0' && self.keys[i] != key { i = (i + 1) & mask }
+        i
+    }
+
+    fn lookup(self.{keys, states, cap, seed}, key: str) -> i64 {
+        if self.cap == 0 { return -1 }
+        let i = self.slot(key)
+        if self.states[i] == b'\0' { -1 } else { i }
+    }
+
+    pub fn contains(self.{keys, states, cap, seed}, key: str) -> bool {
+        self.lookup(key) >= 0
+    }
+
+    pub fn get(self.{keys, vals, states, cap, seed}, key: str) -> i64 throws MapErr {
+        let i = self.lookup(key)
+        if i < 0 { throw .NotFound }
+        self.vals[i]
+    }
+
+    pub fn get_ref(self.{keys, vals, states, cap, seed}, key: str) -> ref i64 throws MapErr {
+        let i = self.lookup(key)
+        if i < 0 { throw .NotFound }
+        self.vals[i]
+    }
+
+    pub fn get_or(self.{keys, vals, states, cap, seed}, key: str, default: i64) -> i64 {
+        let i = self.lookup(key)
+        if i < 0 { default } else { self.vals[i] }
+    }
+
+    pub fn keys(self.{keys, states, cap}) -> Vec[str] {
+        var out = Vec[str].new()
+        for i in 0..self.cap {
+            if self.states[i] != b'\0' { out.push(self.keys[i]) }
+        }
+        out
+    }
+
+    fn grow(mut self) {
+        var next = StrMap.with_seed(self.seed)
+        next.cap = if self.cap == 0 { 16 } else { self.cap * 2 }
+        for i in 0..next.cap {
+            next.keys.push("")
+            next.vals.push(0)
+            next.states.push(b'\0')
+        }
+        for i in 0..self.cap {
+            if self.states[i] != b'\0' { next.set(self.keys[i], self.vals[i]) }
+        }
+        self = next
+    }
+
+    pub fn set(mut self, key: str, value: i64) -> bool {
+        if self.count * 10 >= self.cap * 7 { self.grow() }
+        let i = self.slot(key)
+        self.vals[i] = value
+        if self.states[i] != b'\0' { return false }
+        self.keys[i] = key
+        self.states[i] = b'\x01'
+        self.count += 1
+        true
+    }
+
+    pub fn remove(mut self, key: str) -> bool {
+        var hole = self.lookup(key)
+        if hole < 0 { return false }
+        let mask = self.cap - 1
+        var cur = (hole + 1) & mask
+        while self.states[cur] != b'\0' {
+            let home = hash_str(self.keys[cur], self.seed) & mask
+            // Move only entries whose probe path crosses the hole, including wraparound.
+            if ((cur - home) & mask) >= ((cur - hole) & mask) {
+                self.keys[hole] = self.keys[cur]
+                self.vals[hole] = self.vals[cur]
+                hole = cur
+            }
+            cur = (cur + 1) & mask
+        }
+        self.states[hole] = b'\0'
+        self.count -= 1
+        true
+    }
+
+    pub fn clear(mut self) {
+        for i in 0..self.cap { self.states[i] = b'\0' }
+        self.count = 0
+    }
+}
+
+pub struct I64Map {
+    keys: Vec[i64], vals: Vec[i64], states: Vec[u8],
+    count: i64, cap: i64, seed: i64
+}
+
+impl I64Map {
+    pub fn new() -> I64Map { I64Map.with_seed(0x243f6a8885a308d3) }
+
+    pub fn with_seed(seed: i64) -> I64Map {
+        I64Map {
+            keys: Vec.new(), vals: Vec.new(), states: Vec.new(),
+            count: 0, cap: 0, seed: seed
+        }
+    }
+
+    pub fn new_random() -> I64Map with Random { I64Map.with_seed(Random.next_i64()) }
+
+    pub fn len(self.{count}) -> i64 { self.count }
+    pub fn is_empty(self.{count}) -> bool { self.count == 0 }
+    pub fn capacity(self.{cap}) -> i64 { self.cap }
+    pub fn seed(self.{seed}) -> i64 { self.seed }
+
+    // Return the matching slot or the first empty slot.
+    fn slot(self.{keys, states, cap, seed}, key: i64) -> i64 {
+        let mask = self.cap - 1
+        var i = hash_i64(key, self.seed) & mask
+        while self.states[i] != b'\0' && self.keys[i] != key { i = (i + 1) & mask }
+        i
+    }
+
+    fn lookup(self.{keys, states, cap, seed}, key: i64) -> i64 {
+        if self.cap == 0 { return -1 }
+        let i = self.slot(key)
+        if self.states[i] == b'\0' { -1 } else { i }
+    }
+
+    pub fn contains(self.{keys, states, cap, seed}, key: i64) -> bool {
+        self.lookup(key) >= 0
+    }
+
+    pub fn get(self.{keys, vals, states, cap, seed}, key: i64) -> i64 throws MapErr {
+        let i = self.lookup(key)
+        if i < 0 { throw .NotFound }
+        self.vals[i]
+    }
+
+    pub fn get_ref(self.{keys, vals, states, cap, seed}, key: i64) -> ref i64 throws MapErr {
+        let i = self.lookup(key)
+        if i < 0 { throw .NotFound }
+        self.vals[i]
+    }
+
+    pub fn get_or(self.{keys, vals, states, cap, seed}, key: i64, default: i64) -> i64 {
+        let i = self.lookup(key)
+        if i < 0 { default } else { self.vals[i] }
+    }
+
+    pub fn keys(self.{keys, states, cap}) -> Vec[i64] {
+        var out = Vec[i64].new()
+        for i in 0..self.cap {
+            if self.states[i] != b'\0' { out.push(self.keys[i]) }
+        }
+        out
+    }
+
+    fn grow(mut self) {
+        var next = I64Map.with_seed(self.seed)
+        next.cap = if self.cap == 0 { 16 } else { self.cap * 2 }
+        for i in 0..next.cap {
+            next.keys.push(0)
+            next.vals.push(0)
+            next.states.push(b'\0')
+        }
+        for i in 0..self.cap {
+            if self.states[i] != b'\0' { next.set(self.keys[i], self.vals[i]) }
+        }
+        self = next
+    }
+
+    pub fn set(mut self, key: i64, value: i64) -> bool {
+        if self.count * 10 >= self.cap * 7 { self.grow() }
+        let i = self.slot(key)
+        self.vals[i] = value
+        if self.states[i] != b'\0' { return false }
+        self.keys[i] = key
+        self.states[i] = b'\x01'
+        self.count += 1
+        true
+    }
+
+    pub fn remove(mut self, key: i64) -> bool {
+        var hole = self.lookup(key)
+        if hole < 0 { return false }
+        let mask = self.cap - 1
+        var cur = (hole + 1) & mask
+        while self.states[cur] != b'\0' {
+            let home = hash_i64(self.keys[cur], self.seed) & mask
+            // Move only entries whose probe path crosses the hole, including wraparound.
+            if ((cur - home) & mask) >= ((cur - hole) & mask) {
+                self.keys[hole] = self.keys[cur]
+                self.vals[hole] = self.vals[cur]
+                hole = cur
+            }
+            cur = (cur + 1) & mask
+        }
+        self.states[hole] = b'\0'
+        self.count -= 1
+        true
+    }
+
+    pub fn clear(mut self) {
+        for i in 0..self.cap { self.states[i] = b'\0' }
+        self.count = 0
+    }
+}

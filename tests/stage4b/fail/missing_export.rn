@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unknown export 'nope'
+use std.str.{nope}
+fn main() -> i64 { 0 }

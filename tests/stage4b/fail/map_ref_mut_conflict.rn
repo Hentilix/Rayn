@@ -1,0 +1,10 @@
+// EXPECT_ERROR: target is still borrowed by r
+use std.map.{StrMap, MapErr}
+fn conflict() throws MapErr {
+    var m = StrMap.new()
+    m.set("key", 1)
+    let r = m.get_ref("key")?
+    m.set("key", 2)
+    println(i64_to_str(r))
+}
+fn main() { handle { conflict()? } with { throw(e) => panic("missing") } }

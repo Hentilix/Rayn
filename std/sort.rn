@@ -1,0 +1,228 @@
+use std.str.{cmp}
+
+fn depth_limit(n: i64) -> i64 {
+    var depth = 0
+    var size = n
+    while size > 1 {
+        size = size >> 1
+        depth += 2
+    }
+    depth
+}
+
+fn median_i64(a: i64, b: i64, c: i64) -> i64 {
+    if a < b {
+        if b < c { return b }
+        if a < c { c } else { a }
+    } else {
+        if a < c { return a }
+        if b < c { c } else { b }
+    }
+}
+
+fn insert_i64(mut v: Vec[i64], lo: i64, hi: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    for i in lo + 1..hi {
+        let x = v[i]
+        var j = i
+        while j > lo && x < v[j - 1] {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+fn sift_i64(mut v: Vec[i64], lo: i64, hi: i64, start: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    var root = start
+    while root - lo < (hi - lo) / 2 {
+        var child = root + (root - lo) + 1
+        if child + 1 < hi && v[child] < v[child + 1] { child += 1 }
+        if !(v[root] < v[child]) { break }
+        let x = v[root]
+        v[root] = v[child]
+        v[child] = x
+        root = child
+    }
+}
+
+fn heap_i64(mut v: Vec[i64], lo: i64, hi: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    var i = lo + (hi - lo) / 2
+    while i > lo {
+        i -= 1
+        check hi <= v.len() else panic("heap range")
+        sift_i64(mut v, lo, hi, i)
+    }
+    var end = hi
+    while end > lo + 1 {
+        end -= 1
+        check lo <= end && end < v.len() else panic("heap end")
+        let x = v[lo]
+        v[lo] = v[end]
+        v[end] = x
+        sift_i64(mut v, lo, end, lo)
+    }
+}
+
+fn intro_i64(mut v: Vec[i64], lo: i64, hi: i64, depth: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    if hi - lo <= 16 { insert_i64(mut v, lo, hi); return }
+    if depth <= 0 { heap_i64(mut v, lo, hi); return }
+    let pivot = median_i64(v[lo], v[lo + (hi - lo) / 2], v[hi - 1])
+    // [lo, left) < pivot, [left, i) == pivot, [right, hi) > pivot.
+    var left = lo
+    var right = hi
+    var i = lo
+    while i < right {
+        let x = v[i]
+        if x < pivot {
+            v[i] = v[left]
+            v[left] = x
+            left += 1
+            i += 1
+        } else if x > pivot {
+            right -= 1
+            v[i] = v[right]
+            v[right] = x
+        } else { i += 1 }
+    }
+    check lo <= left && left <= right && right <= hi else panic("partition range")
+    if left - lo < hi - right {
+        intro_i64(mut v, lo, left, depth - 1)
+        check hi <= v.len() else panic("partition length")
+        become intro_i64(mut v, right, hi, depth - 1)
+    } else {
+        intro_i64(mut v, right, hi, depth - 1)
+        check left <= v.len() else panic("partition length")
+        become intro_i64(mut v, lo, left, depth - 1)
+    }
+}
+
+pub fn sort_i64(mut v: Vec[i64]) {
+    let n = v.len()
+    intro_i64(mut v, 0, n, depth_limit(n))
+}
+
+pub fn is_sorted_i64(v: ref Vec[i64]) -> bool {
+    for i in 1..v.len() {
+        if v[i] < v[i - 1] { return false }
+    }
+    true
+}
+
+fn median_str(a: str, b: str, c: str) -> str {
+    if cmp(a, b) < 0 {
+        if cmp(b, c) < 0 { return b }
+        if cmp(a, c) < 0 { c } else { a }
+    } else {
+        if cmp(a, c) < 0 { return a }
+        if cmp(b, c) < 0 { c } else { b }
+    }
+}
+
+fn insert_str(mut v: Vec[str], lo: i64, hi: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    for i in lo + 1..hi {
+        let x = v[i]
+        var j = i
+        while j > lo && cmp(x, v[j - 1]) < 0 {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+fn sift_str(mut v: Vec[str], lo: i64, hi: i64, start: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    var root = start
+    while root - lo < (hi - lo) / 2 {
+        var child = root + (root - lo) + 1
+        if child + 1 < hi && cmp(v[child], v[child + 1]) < 0 { child += 1 }
+        if !(cmp(v[root], v[child]) < 0) { break }
+        let x = v[root]
+        v[root] = v[child]
+        v[child] = x
+        root = child
+    }
+}
+
+fn heap_str(mut v: Vec[str], lo: i64, hi: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    var i = lo + (hi - lo) / 2
+    while i > lo {
+        i -= 1
+        check hi <= v.len() else panic("heap range")
+        sift_str(mut v, lo, hi, i)
+    }
+    var end = hi
+    while end > lo + 1 {
+        end -= 1
+        check lo <= end && end < v.len() else panic("heap end")
+        let x = v[lo]
+        v[lo] = v[end]
+        v[end] = x
+        sift_str(mut v, lo, end, lo)
+    }
+}
+
+fn intro_str(mut v: Vec[str], lo: i64, hi: i64, depth: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    if hi - lo <= 16 { insert_str(mut v, lo, hi); return }
+    if depth <= 0 { heap_str(mut v, lo, hi); return }
+    let pivot = median_str(v[lo], v[lo + (hi - lo) / 2], v[hi - 1])
+    // [lo, left) < pivot, [left, i) == pivot, [right, hi) > pivot.
+    var left = lo
+    var right = hi
+    var i = lo
+    while i < right {
+        let x = v[i]
+        let order = cmp(x, pivot)
+        if order < 0 {
+            v[i] = v[left]
+            v[left] = x
+            left += 1
+            i += 1
+        } else if order > 0 {
+            right -= 1
+            v[i] = v[right]
+            v[right] = x
+        } else { i += 1 }
+    }
+    check lo <= left && left <= right && right <= hi else panic("partition range")
+    if left - lo < hi - right {
+        intro_str(mut v, lo, left, depth - 1)
+        check hi <= v.len() else panic("partition length")
+        become intro_str(mut v, right, hi, depth - 1)
+    } else {
+        intro_str(mut v, right, hi, depth - 1)
+        check left <= v.len() else panic("partition length")
+        become intro_str(mut v, lo, left, depth - 1)
+    }
+}
+
+pub fn sort_str(mut v: Vec[str]) {
+    let n = v.len()
+    intro_str(mut v, 0, n, depth_limit(n))
+}
+
+pub fn is_sorted_str(v: ref Vec[str]) -> bool {
+    for i in 1..v.len() {
+        if cmp(v[i], v[i - 1]) < 0 { return false }
+    }
+    true
+}
+
+pub fn binary_search_i64(v: ref Vec[i64], target: i64) -> i64 {
+    var lo = 0
+    var hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if v[mid] < target { lo = mid + 1 }
+        else if v[mid] > target { hi = mid }
+        else { return mid }
+    }
+    -1
+}

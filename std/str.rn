@@ -1,0 +1,123 @@
+pub enum StrErr { InvalidRange, EmptyInput, InvalidDigit, Overflow }
+
+pub fn is_ascii_space(c: u8) -> bool {
+    c == b' ' || (c >= b'\t' && c <= b'\r')
+}
+
+pub fn slice(s: str, start: i64, end: i64) -> str throws StrErr {
+    check start >= 0 && start <= end && end <= s.len() else throw .InvalidRange
+    s.slice(start, end)
+}
+
+pub fn byte_at_checked(s: str, i: i64) -> u8 throws StrErr {
+    check i >= 0 && i < s.len() else throw .InvalidRange
+    s.byte_at(i)
+}
+
+pub fn starts_with(s: str, prefix: str) -> bool {
+    prefix.len() <= s.len() && s.slice(0, prefix.len()) == prefix
+}
+
+pub fn ends_with(s: str, suffix: str) -> bool {
+    suffix.len() <= s.len() && s.slice(s.len() - suffix.len(), s.len()) == suffix
+}
+
+pub fn find_byte(s: str, target: u8, from: i64) -> i64 {
+    if from < 0 { return -1 }
+    for i in from..s.len() {
+        if s.byte_at(i) == target { return i }
+    }
+    -1
+}
+
+pub fn find_from(s: str, needle: str, from: i64) -> i64 {
+    if from < 0 || from > s.len() { return -1 }
+    if needle.len() == 0 { return from }
+    for i in from..=s.len() - needle.len() {
+        if s.slice(i, i + needle.len()) == needle { return i }
+    }
+    -1
+}
+
+pub fn find(s: str, needle: str) -> i64 { find_from(s, needle, 0) }
+pub fn contains(s: str, needle: str) -> bool { find(s, needle) >= 0 }
+
+pub fn trim_start(s: str) -> str {
+    var i = 0
+    while i < s.len() && is_ascii_space(s.byte_at(i)) { i += 1 }
+    s.slice(i, s.len())
+}
+
+pub fn trim_end(s: str) -> str {
+    var i = s.len()
+    while i > 0 && is_ascii_space(s.byte_at(i - 1)) { i -= 1 }
+    s.slice(0, i)
+}
+
+pub fn trim(s: str) -> str { trim_end(trim_start(s)) }
+
+pub fn split(s: str, sep: str) -> Vec[str] {
+    var out = Vec[str].new()
+    if sep.len() == 0 {
+        for i in 0..s.len() { out.push(s.slice(i, i + 1)) }
+        return out
+    }
+    var start = 0
+    while true {
+        let i = find_from(s, sep, start)
+        if i < 0 { break }
+        out.push(s.slice(start, i))
+        start = i + sep.len()
+    }
+    out.push(s.slice(start, s.len()))
+    out
+}
+
+pub fn split_byte(s: str, sep: u8) -> Vec[str] {
+    var out = Vec[str].new()
+    var start = 0
+    for i in 0..s.len() {
+        if s.byte_at(i) == sep {
+            out.push(s.slice(start, i))
+            start = i + 1
+        }
+    }
+    out.push(s.slice(start, s.len()))
+    out
+}
+
+pub fn join(parts: ref Vec[str], sep: str) -> str {
+    var out = Vec[u8].new()
+    for i in 0..parts.len() {
+        if i > 0 { vec_push_str(mut out, sep) }
+        vec_push_str(mut out, parts[i])
+    }
+    str_from_bytes(out)
+}
+
+pub fn cmp(a: str, b: str) -> i64 {
+    for i in 0..a.len() {
+        if i >= b.len() { return 1 }
+        if a.byte_at(i) < b.byte_at(i) { return -1 }
+        if a.byte_at(i) > b.byte_at(i) { return 1 }
+    }
+    if a.len() < b.len() { -1 } else { 0 }
+}
+
+pub fn parse_i64(s: str) -> i64 throws StrErr {
+    check s.len() > 0 else throw .EmptyInput
+    let neg = s.byte_at(0) == b'-'
+    var start = 0
+    if neg || s.byte_at(0) == b'+' { start = 1 }
+    check start < s.len() else throw .EmptyInput
+    // Keep the accumulator negative so INT64_MIN needs no positive counterpart.
+    let limit = if neg { -9223372036854775808 } else { -9223372036854775807 }
+    var n = 0
+    for i in start..s.len() {
+        let d = i64.from(s.byte_at(i)) - 48
+        check d >= 0 && d <= 9 else throw .InvalidDigit
+        check n >= -922337203685477580 && n * 10 >= limit + d else throw .Overflow
+        n = n * 10 - d
+    }
+    if neg { n } else { -n }
+}
