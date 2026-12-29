@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unsupported Simd element type
+fn f(x: Simd[str, 2]) {}
+fn main() {}

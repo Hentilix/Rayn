@@ -1,0 +1,3 @@
+// EXPECT_ERROR: become must be in tail position
+fn f(n: i64) -> i64 { n }
+fn main() -> i64 { 1 + { become f(1) } }

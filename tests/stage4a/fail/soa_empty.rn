@@ -1,0 +1,3 @@
+// EXPECT_ERROR: soa struct requires at least one field
+soa struct T {}
+fn main() {}

@@ -1,0 +1,3 @@
+// EXPECT_ERROR: become cannot borrow local storage
+fn g(mut a: i64) {}
+fn main() { var a = 1; become g(mut a) }

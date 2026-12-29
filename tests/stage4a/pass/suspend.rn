@@ -1,0 +1,18 @@
+// EXPECT: 25
+effect Yield { ctl read() -> i64 }
+soa struct Point { x: i64, y: i64 }
+fn main() {
+    var ps = Vec[soa Point].new()
+    ps.push(Point { x: 10, y: 1 })
+    ps.push(Point { x: 20, y: 2 })
+    var i = 1
+    handle { ps.x[i] += Yield.read() } with {
+        Yield.read() => {
+            for n in 0..100 { ps.push(Point { x: n, y: n }) }
+            i = 0
+            resume(5)
+        }
+    }
+    assert(ps.x[0] == 10 && ps.y[1] == 2, "suspended column")
+    println(i64_to_str(ps.x[1]))
+}

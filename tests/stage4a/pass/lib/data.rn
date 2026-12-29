@@ -1,0 +1,3 @@
+pub soa struct Data { pub x: i64, hidden: i64 }
+pub fn make() -> Data { Data { x: 7, hidden: 2 } }
+pub fn add(n: i64) -> i64 { n + 1 }

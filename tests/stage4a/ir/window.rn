@@ -1,0 +1,19 @@
+// EXPECT: 77
+soa struct Point { x: i64, y: i64 }
+fn step(mut ps: Vec[soa Point]) {
+    var i = 0
+    while i + 4 <= ps.len() {
+        let s = Simd[i64, 4].load(ps.x, i)
+        let d = Simd[i64, 4].splat(s.get(2))
+        (s + d).store(mut ps.x, i)
+        i += 4
+    }
+}
+fn main() {
+    var ps: Vec[soa Point] = Vec.new()
+    for i in 0..10 { ps.push(Point { x: i, y: 0 }) }
+    step(mut ps)
+    var total = 0
+    for p in ps { total += p.x }
+    println(i64_to_str(total))
+}

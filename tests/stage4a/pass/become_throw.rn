@@ -1,0 +1,20 @@
+// EXPECT: 52
+struct Stepper { base: i64 }
+impl Stepper {
+    fn step(self, x: i64) -> i64 { self.base + x }
+}
+fn throw(n: i64) -> i64 {
+    if n == 0 { return 40 }
+    become throw(n - 1)
+}
+fn forward(n: i64) -> i64 { become throw(n) }
+fn method_call(x: i64) -> i64 {
+    let throw = Stepper { base: 7 }
+    become throw.step(x)
+}
+fn main() {
+    let a = forward(1000000)
+    let b = method_call(5)
+    assert(a == 40 && b == 12, "become throw")
+    println(i64_to_str(a + b))
+}

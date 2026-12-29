@@ -53,6 +53,14 @@ void rn_vec_grow(RnVec *v, int64_t size) {
     v->cap = cap;
 }
 
+void *rn_soa_col(void *old, int64_t len, int64_t cap, int64_t size) {
+    if (size > INT64_MAX / cap) FAIL("Vec size overflow");
+    size_t n = (size_t)cap * (size_t)size;
+    void *p = NULL;
+    if (posix_memalign(&p, 32, n ? n : 1)) FAIL("allocation failed");
+    if (len && old) memcpy(p, old, (size_t)len * (size_t)size);
+    return p;
+}
 void rn_vec_push_str(RnVec *v, const uint8_t *s, int64_t len) {
     if (len > INT64_MAX - v->len) FAIL("Vec size overflow");
     while (v->cap < v->len + len) rn_vec_grow(v, 1);

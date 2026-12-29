@@ -7,7 +7,7 @@ pub enum NodeKind {
     Use, Impl, Fn, Field, Variant, Param, Type, Name, Literal, Dot,
     Call, Index, Init, Arg, Binary, Unary, Block, Let, Assign, If, Match,
     Arm, While, For, Return, Break, Continue, Builtin, Ref, Borrow, Proj,
-    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract
+    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd
 }
 
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.
@@ -15,7 +15,7 @@ pub struct Node {
     pub k: NodeKind, pub file: i64, pub line: i64, pub col: i64, pub s: str,
     pub a: i64, pub b: i64, pub c: i64, pub list: i64, pub next: i64,
     pub writable: bool, pub visible: bool, pub semi: bool, pub inclusive: bool, pub payload: bool,
-    pub is_must: bool, pub take: bool, pub by_ptr: bool, pub coerce: i64, pub prov: i64,
+    pub is_soa: bool, pub is_must: bool, pub take: bool, pub by_ptr: bool, pub coerce: i64, pub prov: i64,
     pub module: i64, pub ty: i64, pub sym: i64, pub owner: i64, pub base: i64, pub scope: i64,
     pub index: i64, pub state: i64, pub size: i64, pub align: i64,
     pub eff_kind: i64, pub effs: i64, pub throws: i64, pub arms: i64,
@@ -26,6 +26,7 @@ pub struct Node {
 
 pub struct Program {
     pub modules: Vec[Module], pub nodes: Vec[Node], pub vectors: Vec[i64], pub refs: Vec[i64],
+    pub soa_vecs: Vec[i64], pub simds: Vec[i64],
     pub builtins: Vec[i64], pub functions: Vec[i64], pub types: Vec[i64],
     pub effects: Vec[i64], pub eff_clock: i64, pub eff_random: i64, pub raw_ptr: i64,
     pub integer: i64, pub byte: i64, pub boolean: i64, pub string: i64,
@@ -35,7 +36,7 @@ pub struct Program {
 impl Program {
     pub fn new() -> Program {
         Program { modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
-            builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
+            soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
             effects: Vec.new(), eff_clock: -1, eff_random: -1, raw_ptr: -1,
             integer: -1, byte: -1, boolean: -1, string: -1, unit: -1, never: -1, entry: -1 }
     }
@@ -44,7 +45,7 @@ impl Program {
         self.nodes.push(Node { k: k, file: file, line: line, col: col, s: s,
             a: -1, b: -1, c: -1, list: -1, next: -1,
             writable: false, visible: false, semi: false, inclusive: false, payload: false,
-            is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
+            is_soa: false, is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
             module: -1, ty: -1, sym: -1, owner: -1, base: -1, scope: -1,
             index: 0, state: 0, size: 0, align: 1,
             eff_kind: 0, effs: -1, throws: -1, arms: -1, req: -1, ens: -1, proof: 0, ir: "", addr: "", copy_fn: "" })
@@ -58,7 +59,10 @@ impl Program {
 
     pub fn place(mut self, x: i64) -> bool {
         let n = self.nodes[x]
-        n.k == .Deref || n.k == .Name || n.k == .Index || (n.k == .Dot && self.nodes[n.sym].k == .Field)
+        if n.k == .Index { return self.nodes[self.unwrap_ref(self.nodes[n.a].ty)].k != .SoaVec }
+        n.k == .Deref || n.k == .Name ||
+            (n.k == .Dot && self.nodes[n.sym].k == .Field && self.nodes[n.ty].k != .SoaCol &&
+                (self.nodes[self.nodes[n.a].ty].k == .Ref || self.place(n.a)))
     }
 
     pub fn unwrap_ref(mut self, t: i64) -> i64 {

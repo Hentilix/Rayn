@@ -1,0 +1,7 @@
+// EXPECT_ERROR: index out of bounds
+soa struct T { x: i64 }
+fn main() {
+    var v = Vec[soa T].new();
+    for i in 0..5 { v.push(T { x: i }) }
+    Simd[i64, 4].splat(1).store(mut v.x, v.len() - 2)
+}

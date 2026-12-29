@@ -1,0 +1,12 @@
+// EXPECT: 19
+fn main() {
+    var s = Simd[i64, 4].new(1, 2, 3, 4)
+    let t = Simd[i64, 4].splat(2)
+    s += t
+    s -= t
+    s *= t
+    let b = Simd[u8, 16].splat(b'X')
+    let twice = b + b
+    s.set(2, s.get(2) - 1)
+    println(i64_to_str(s.sum()))
+}

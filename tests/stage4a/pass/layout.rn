@@ -1,0 +1,29 @@
+// EXPECT: 52
+struct Box { prefix: u8, lanes: Simd[i64, 4], suffix: bool }
+enum Payload { Data(u8, Simd[i64, 4], i64), Empty }
+soa struct Row { flag: bool, lanes: Simd[i64, 4], label: str }
+effect Count { sync n() -> i64 }
+fn work(mut rows: Vec[soa Row]) -> i64 with Count {
+    var s = rows.lanes[0]
+    s.set(2, Count.n())
+    rows.lanes[0] = s
+    var total = 0
+    for row in rows { total += row.lanes.sum() }
+    total
+}
+fn main() {
+    let s = Simd[i64, 4].new(1, 2, 3, 4)
+    let box = Box { prefix: b'a', lanes: s, suffix: true }
+    let e = Payload.Data(box.prefix, box.lanes, 20)
+    var rows = Vec[soa Row].new()
+    match e {
+        .Data(tag, v, n) => {
+            assert(tag == b'a' && n == 20 && v.sum() == 10, "payload")
+            rows.push(Row { flag: box.suffix, lanes: v, label: "ok" })
+        }
+        .Empty => panic("empty")
+    }
+    let total = handle { work(mut rows) } with { Count.n() => 45 }
+    assert(rows[0].lanes.get(2) == 45 && rows.label[0] == "ok", "effect row")
+    println(i64_to_str(total))
+}

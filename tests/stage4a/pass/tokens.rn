@@ -1,0 +1,17 @@
+// EXPECT: 42
+must struct Token { id: i64 }
+fn send(take token: Token, n: i64) -> i64 {
+    if n == 0 { become finish(take token) } else { become send(take token, n - 1) }
+}
+impl Token { fn consume(take self) -> i64 { self.id } }
+fn finish(take token: Token) -> i64 { become token.consume() }
+fn identity(x: ref i64) -> ref i64 { x }
+fn relay(x: ref i64) -> ref i64 { become identity(x) }
+fn positive(x: i64) -> i64 requires x > 0 ensures result > 0 { x }
+fn checked(x: i64) -> i64 requires x > 0 ensures result > 0 { become positive(x) }
+fn main() {
+    let token = Token { id: 42 }
+    let n = send(take token, 1000000)
+    assert(checked(42) == relay(ref n), "reference and contract")
+    println(i64_to_str(n))
+}

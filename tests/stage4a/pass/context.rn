@@ -1,0 +1,16 @@
+// EXPECT: 8
+use lib.data
+struct Simd { i: i64 }
+fn soa() -> i64 { 1 }
+fn become(x: i64) -> i64 { x }
+impl Simd {
+    fn get(self) -> i64 { become data.add(self.i) }
+}
+fn forward(v: Simd) -> i64 { become v.get() }
+fn main() {
+    let become = soa()
+    var v: Vec[soa data.Data] = Vec.new()
+    v.push(data.make())
+    assert(become == 1, "context")
+    println(i64_to_str(forward(Simd { i: v.x[0] })))
+}

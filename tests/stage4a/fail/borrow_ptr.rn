@@ -1,0 +1,4 @@
+// EXPECT_ERROR: become cannot borrow local storage
+fn g(y: i64) -> ref i64 { ref y }
+fn f(x: ref i64) -> ref i64 { let a = 1; become g(a) }
+fn main() {}

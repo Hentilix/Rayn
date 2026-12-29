@@ -1,0 +1,6 @@
+// EXPECT_ERROR: index out of bounds
+fn main() {
+    var v = Vec[i64].new()
+    for i in 0..5 { v.push(i) }
+    let s = Simd[i64, 4].load(v, 9223372036854775807)
+}

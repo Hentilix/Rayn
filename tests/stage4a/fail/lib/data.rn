@@ -1,0 +1,1 @@
+pub soa struct Data { pub x: i64, hidden: i64 }

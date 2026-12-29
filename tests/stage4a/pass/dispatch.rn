@@ -1,0 +1,24 @@
+// EXPECT: 1000000
+struct Big { a: i64, b: i64, c: i64, d: i64 }
+fn even(n: i64, mut counter: i64) -> bool {
+    if n == 0 { return true }
+    counter += 1
+    become odd(n - 1, mut counter, 1, 2, 3, 4, 5, 6)
+}
+fn odd(n: i64, mut counter: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> bool {
+    if n == 0 { return false }
+    counter += f - e
+    become even(n - 1, mut counter)
+}
+fn big(n: i64, v: Big, w: Big) -> Big {
+    if n == 0 { return v }
+    become big(n - 1, w, v)
+}
+fn main() {
+    var counter = 0
+    assert(even(1000000, mut counter), "parity")
+    let a = Big { a: 1, b: 2, c: 3, d: 4 }
+    let b = Big { a: 5, b: 6, c: 7, d: 8 }
+    assert(big(1000001, a, b).d == 8, "aggregate")
+    println(i64_to_str(counter))
+}

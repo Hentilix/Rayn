@@ -1,0 +1,10 @@
+// EXPECT: ab3
+soa struct T { x: i64 }
+fn items() -> Vec[soa T] {
+    print("a")
+    var v = Vec[soa T].new()
+    v.push(T { x: 3 })
+    v
+}
+fn index() -> i64 { print("b"); 0 }
+fn main() { println(i64_to_str(items()[index()].x)) }

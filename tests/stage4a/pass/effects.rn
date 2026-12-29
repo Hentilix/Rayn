@@ -1,0 +1,19 @@
+// EXPECT: 42
+effect Source { sync answer() -> i64 }
+enum Err { Bad }
+fn read(n: i64) -> i64 throws Err {
+    if n < 0 { throw .Bad }
+    if n == 0 { return 42 }
+    become read(n - 1)?
+}
+fn ask(n: i64) -> i64 with Source {
+    if n == 0 { return Source.answer() }
+    become ask(n - 1)
+}
+fn main() {
+    let a = handle { read(1000000)? } with { throw(e) => 0 }
+    let b = handle { read(-1)? } with { throw(e) => 1 }
+    let c = handle { ask(1000000) } with { Source.answer() => 41 }
+    assert(a == 42 && b == 1 && c == 41, "effect forwarding")
+    println(i64_to_str(b + c))
+}

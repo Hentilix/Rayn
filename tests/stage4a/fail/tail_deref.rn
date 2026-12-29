@@ -1,0 +1,4 @@
+// EXPECT_ERROR: become return type mismatch
+fn g(x: ref i64) -> ref i64 { x }
+fn f(x: ref i64) -> i64 { become g(x) }
+fn main() {}

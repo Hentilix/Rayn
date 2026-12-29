@@ -1,0 +1,3 @@
+// EXPECT_ERROR: soa struct cannot contain heap-owning field
+soa struct T { x: Vec[i64] }
+fn main() {}

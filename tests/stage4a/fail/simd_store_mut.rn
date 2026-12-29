@@ -1,0 +1,2 @@
+// EXPECT_ERROR: expected mut argument
+fn main() { let s = Simd[i64, 4].splat(0); var a = Vec[i64].new(); s.store(a, 1) }

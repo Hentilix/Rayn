@@ -1,0 +1,22 @@
+// EXPECT: 13
+soa struct S { n: i64, a: u8 }
+struct Owner { vec: Vec[soa S], tag: i64 }
+fn relay(n: i64, xs: Vec[soa S]) -> Vec[soa S] {
+    match n {
+        0 => xs
+        _ => become relay(n - 1, xs)
+    }
+}
+fn update(mut xs: Vec[soa S]) {
+    xs[0] = S { n: 12, a: b'q' }
+}
+fn main() {
+    var owner = Owner { vec: Vec.new(), tag: 5 }
+    owner.vec.push(S { n: 0, a: b'a' })
+    var other = owner
+    update(mut other.vec)
+    var v = relay(300, other.vec)
+    v.n[0] += 1
+    assert(v[0].n == 13 && other.vec.n[0] == 12 && owner.vec.n[0] == 0, "nested")
+    println(i64_to_str(v.n[0]))
+}

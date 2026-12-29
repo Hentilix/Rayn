@@ -2,7 +2,22 @@ use ast.{Program, Node, NodeKind}
 
 struct Emitter {
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
-    serial: i64, terminated: bool, stop: str, step: str, result: str
+    serial: i64, terminated: bool, stop: str, step: str, result: str, sret: str
+}
+
+fn is_sret(mut p: Program, t: i64) -> bool {
+    let k = p.nodes[t].k
+    t == p.string || k == .Vector || k == .SoaVec || k == .Struct || k == .Enum
+}
+
+fn alignment(mut p: Program, t: i64) -> str {
+    if p.nodes[t].k == .Simd { return ", align " + i64_to_str(p.nodes[p.nodes[t].a].align) }
+    if p.nodes[t].align > 8 { return ", align 8" }
+    ""
+}
+
+fn reduction(mut p: Program, t: i64) -> str {
+    "@llvm.vector.reduce.add.v" + i64_to_str(p.nodes[t].index) + p.nodes[p.nodes[t].a].ir
 }
 
 fn opcode(op: str, byte: bool) -> str {
@@ -67,14 +82,14 @@ impl Emitter {
     }
     fn load(mut self, mut p: Program, t: i64, ptr: str) -> str {
         if ptr == "" { return "poison" }
-        let v = self.ins("load " + p.memtype(t) + ", ptr " + ptr)
+        let v = self.ins("load " + p.memtype(t) + ", ptr " + ptr + alignment(mut p, t))
         if t == p.boolean { return self.ins("trunc i8 " + v + " to i1") }
         v
     }
     fn store(mut self, mut p: Program, t: i64, v: str, ptr: str) {
         if ptr == "" { return }
         let val = if t == p.boolean { self.ins("zext i1 " + v + " to i8") } else { v }
-        self.emit("store " + p.memtype(t) + " " + val + ", ptr " + ptr)
+        self.emit("store " + p.memtype(t) + " " + val + ", ptr " + ptr + alignment(mut p, t))
     }
     fn spill(mut self, mut p: Program, t: i64, v: str) -> str {
         let ptr = self.slot(mut p, t)
@@ -103,6 +118,37 @@ impl Emitter {
             i += 1
             f = p.nodes[f].next
         }
+    }
+    fn gen_soa_grow(mut self, mut p: Program, t: i64) {
+        let ty = p.nodes[t]
+        let grow = "@grow" + i64_to_str(t)
+        vec_push_str(mut self.allocas, "define internal void " + grow + "(ptr %v) {\n")
+        let len = self.load(mut p, p.integer, "%v")
+        let twice = self.ins("shl i64 " + len + ", 1")
+        let cap = self.ins("select i1 " + self.ins("icmp eq i64 " + len + ", 0") + ", i64 8, i64 " + twice)
+        self.store(mut p, p.integer, cap, self.field(ty.ir, "%v", 1))
+        var f = p.nodes[ty.a].list
+        while f >= 0 {
+            let col = self.field(ty.ir, "%v", 2 + p.nodes[f].index)
+            let old = self.ins("load ptr, ptr " + col)
+            let size = i64_to_str(p.nodes[p.nodes[f].ty].size)
+            let data = self.ins("call ptr @rn_soa_col(ptr " + old + ", i64 " + len + ", i64 " + cap + ", i64 " + size + ")")
+            self.emit("store ptr " + data + ", ptr " + col)
+            f = p.nodes[f].next
+        }
+        self.emit("ret void")
+        self.finish()
+        vec_push_str(mut self.allocas, "define internal void " + ty.copy_fn + "(ptr %v) {\n")
+        let empty = self.label()
+        let copy = self.label()
+        self.branch(self.ins("icmp eq i64 " + self.load(mut p, p.integer, "%v") + ", 0"), empty, copy)
+        self.begin(empty)
+        self.store(mut p, t, "zeroinitializer", "%v")
+        self.emit("ret void")
+        self.begin(copy)
+        self.emit("call void " + grow + "(ptr %v)")
+        self.emit("ret void")
+        self.finish()
     }
     fn gen_copy(mut self, mut p: Program, t: i64) {
         let ty = p.nodes[t]
@@ -194,10 +240,57 @@ impl Emitter {
         self.ins(gep + elem + ", ptr " + self.extract(ty.ir, v, 0) + ", i64 " + i)
     }
 
+    fn header(mut self, mut p: Program, x: i64) -> str {
+        if p.nodes[p.nodes[x].ty].k == .Ref { return self.generate(mut p, x) }
+        self.address(mut p, x)
+    }
+    fn column(mut self, mut p: Program, t: i64, ptr: str, f: i64, i: str, proven: bool) -> str {
+        let slot = self.field(p.nodes[t].ir, ptr, 2 + p.nodes[f].index)
+        let data = self.ins("load ptr, ptr " + slot)
+        let gep = if proven { "getelementptr inbounds " } else { "getelementptr " }
+        self.ins(gep + p.memtype(p.nodes[f].ty) + ", ptr " + data + ", i64 " + i)
+    }
+    fn row(mut self, mut p: Program, t: i64, ptr: str, i: str, value: str, proven: bool) -> str {
+        if !proven {
+            self.guard(self.ins("icmp ult i64 " + i + ", " + self.load(mut p, p.integer, ptr)), "index out of bounds")
+        }
+        let elem = p.nodes[t].a
+        let row = if value == "" { self.slot(mut p, elem) } else { self.spill(mut p, elem, value) }
+        var f = p.nodes[elem].list
+        while f >= 0 {
+            let col = self.column(mut p, t, ptr, f, i, proven)
+            let field = self.field(p.nodes[elem].ir, row, p.nodes[f].index)
+            let u = p.nodes[f].ty
+            if value == "" { self.store(mut p, u, self.load(mut p, u, col), field) }
+            else { self.store(mut p, u, self.load(mut p, u, field), col) }
+            f = p.nodes[f].next
+        }
+        row
+    }
+    fn soa_index(mut self, mut p: Program, x: i64, value: str) -> str {
+        let n = p.nodes[x]
+        let base = p.nodes[n.a]
+        let ty = p.nodes[p.unwrap_ref(base.ty)]
+        let owner = if ty.k == .SoaCol { base.a } else { n.a }
+        var ptr = ""
+        if p.nodes[owner].base < 0 { ptr = self.header(mut p, owner) }
+        let i = if n.ir == "" { self.generate(mut p, n.b) } else { n.ir }
+        if ptr == "" { ptr = self.header(mut p, owner) }
+        if self.terminated { return "poison" }
+        let proven = (n.proof & 1) != 0
+        if ty.k == .SoaCol {
+            if !proven { self.guard(self.ins("icmp ult i64 " + i + ", " + self.load(mut p, p.integer, ptr)), "index out of bounds") }
+            return self.column(mut p, ty.a, ptr, base.sym, i, proven)
+        }
+        self.row(mut p, p.unwrap_ref(base.ty), ptr, i, value, proven)
+    }
+
     // Cache index values, never addresses across a potentially mutating expression.
     fn indices(mut self, mut p: Program, x: i64) {
         let n = p.nodes[x]
-        if n.base < 0 || n.k == .Deref || n.k == .Name { return }
+        if n.k == .Deref || n.k == .Name { return }
+        // A row assignment caches its index, but a temporary header must run first.
+        if n.base < 0 && (n.k != .Index || p.place(x) || p.nodes[n.a].base < 0) { return }
         self.indices(mut p, n.a)
         if !self.terminated && n.k == .Index && n.ir == "" { p.nodes[x].ir = self.generate(mut p, n.b) }
     }
@@ -214,6 +307,7 @@ impl Emitter {
         if n.k == .Index {
             self.indices(mut p, x)
             let ty = p.unwrap_ref(p.nodes[n.a].ty)
+            if p.nodes[ty].k == .SoaVec || p.nodes[ty].k == .SoaCol { return self.soa_index(mut p, x, "") }
             var v = self.generate(mut p, n.a)
             if ty != p.nodes[n.a].ty { v = self.load(mut p, ty, v) }
             let i = if n.base >= 0 { p.nodes[x].ir } else { self.generate(mut p, n.b) }
@@ -310,6 +404,30 @@ impl Emitter {
         }
         self.load(mut p, t, ptr)
     }
+    fn soa_method(mut self, mut p: Program, n: Node, s: str, t: i64, ptr: str, a: str, b: str) -> str {
+        let len = self.load(mut p, p.integer, ptr)
+        if s == "len" { return len }
+        let proven = (n.proof & 1) != 0
+        if s == "clear" { self.store(mut p, p.integer, "0", ptr) }
+        else if s == "push" {
+            let grow = self.label()
+            let append = self.label()
+            let cap = self.load(mut p, p.integer, self.field(p.nodes[t].ir, ptr, 1))
+            self.branch(self.ins("icmp eq i64 " + len + ", " + cap), grow, append)
+            self.begin(grow)
+            self.emit("call void @grow" + i64_to_str(t) + "(ptr " + ptr + ")")
+            self.jump(append)
+            self.begin(append)
+            self.row(mut p, t, ptr, len, a, true)
+            self.store(mut p, p.integer, self.ins("add i64 " + len + ", 1"), ptr)
+        } else {
+            let i = if s == "pop" { self.ins("sub i64 " + len + ", 1") } else { a }
+            let row = self.row(mut p, t, ptr, i, b, proven)
+            if s == "pop" { self.store(mut p, p.integer, i, ptr) }
+            if s != "set" { return self.load(mut p, p.nodes[t].a, row) }
+        }
+        "poison"
+    }
     fn vec_method(mut self, mut p: Program, n: Node, s: str) -> str {
         if s == "new" { return "zeroinitializer" }
         let receiver = p.nodes[n.b]
@@ -329,6 +447,7 @@ impl Emitter {
         }
         if self.terminated { return "poison" }
         if t == receiver.ty && receiver.base >= 0 { ptr = self.address(mut p, n.b) }
+        if p.nodes[t].k == .SoaVec { return self.soa_method(mut p, n, s, t, ptr, a, b) }
         let v = self.load(mut p, t, ptr)
         if s == "len" { return self.extract("%rn.vec", v, 1) }
         if s == "get" { return self.load(mut p, elem, self.element(mut p, t, v, a, (n.proof & 1) != 0)) }
@@ -362,11 +481,85 @@ impl Emitter {
         "poison"
     }
 
+    fn splat(mut self, mut p: Program, t: i64, v: str) -> str {
+        let ty = p.nodes[t]
+        let first = self.ins("insertelement " + ty.ir + " poison, " + p.nodes[ty.a].ir + " " + v + ", i32 0")
+        return self.ins("shufflevector " + ty.ir + " " + first + ", " + ty.ir + " poison, <" + i64_to_str(ty.index) + " x i32> zeroinitializer")
+    }
+    fn window(mut self, mut p: Program, n: Node, t: i64) -> str {
+        let arg = p.nodes[n.list]
+        let src = p.nodes[arg.a]
+        let col = p.nodes[src.ty].k == .SoaCol
+        let base = if col { src.a } else { arg.a }
+        self.indices(mut p, base)
+        var ptr = ""
+        if p.nodes[base].base < 0 { ptr = self.header(mut p, base) }
+        let i = self.generate(mut p, p.nodes[arg.next].a)
+        if self.terminated { return "poison" }
+        if ptr == "" { ptr = self.header(mut p, base) }
+        let proven = (n.proof & 1) != 0
+        if !proven {
+            let size = i64_to_str(p.nodes[t].index)
+            let lenptr = if col { ptr } else { self.field("%rn.vec", ptr, 1) }
+            let len = self.load(mut p, p.integer, lenptr)
+            let enough = self.ins("icmp uge i64 " + len + ", " + size)
+            let last = self.ins("sub i64 " + len + ", " + size)
+            let within = self.ins("icmp ule i64 " + i + ", " + last)
+            self.guard(self.ins("and i1 " + enough + ", " + within), "index out of bounds")
+        }
+        if col { return self.column(mut p, p.nodes[src.ty].a, ptr, src.sym, i, proven) }
+        let gep = if proven { "getelementptr inbounds " } else { "getelementptr " }
+        self.ins(gep + p.nodes[p.nodes[t].a].ir + ", ptr " + self.ins("load ptr, ptr " + ptr) + ", i64 " + i)
+    }
+    fn simd_method(mut self, mut p: Program, n: Node, t: i64, s: str) -> str {
+        let ty = p.nodes[t]
+        let elem = p.nodes[ty.a].ir
+        var v = "poison"
+        if s == "new" {
+            var i = n.list
+            var lane = 0
+            while i >= 0 {
+                let a = self.generate(mut p, p.nodes[i].a)
+                v = self.ins("insertelement " + ty.ir + " " + v + ", " + elem + " " + a + ", i32 " + i64_to_str(lane))
+                lane += 1
+                i = p.nodes[i].next
+            }
+            return v
+        }
+        if s == "splat" { return self.splat(mut p, t, self.generate(mut p, p.nodes[n.list].a)) }
+        if s == "load" { return self.load(mut p, t, self.window(mut p, n, t)) }
+        if s == "set" { self.indices(mut p, n.b) } else { v = self.generate(mut p, n.b) }
+        if self.terminated { return "poison" }
+        if s == "sum" { return self.ins("call " + elem + " " + reduction(mut p, t) + "(" + ty.ir + " " + v + ")") }
+        if s == "store" {
+            self.store(mut p, t, v, self.window(mut p, n, t))
+            return "poison"
+        }
+        let arg = p.nodes[n.list]
+        let lane = self.generate(mut p, arg.a)
+        var value = ""
+        if s == "set" { value = self.generate(mut p, p.nodes[arg.next].a) }
+        if (n.proof & 1) == 0 {
+            self.guard(self.ins("icmp ult i64 " + lane + ", " + i64_to_str(ty.index)), "index out of bounds")
+        }
+        if s == "get" { return self.ins("extractelement " + ty.ir + " " + v + ", i64 " + lane) }
+        let ptr = self.address(mut p, n.b)
+        v = self.load(mut p, t, ptr)
+        let updated = self.ins("insertelement " + ty.ir + " " + v + ", " + elem + " " + value + ", i64 " + lane)
+        self.store(mut p, t, updated, ptr)
+        "poison"
+    }
+
     fn intrinsic(mut self, mut p: Program, n: Node) -> str {
         let f = p.nodes[n.sym]
         let s = f.s
         let t = n.ty
-        if f.owner >= 0 && p.nodes[f.owner].k == .Vector { return self.vec_method(mut p, n, s) }
+        if f.owner >= 0 {
+            let k = p.nodes[f.owner].k
+            if k == .Simd { return self.simd_method(mut p, n, f.owner, s) }
+            if k == .Vector || k == .SoaVec { return self.vec_method(mut p, n, s) }
+            if k == .SoaCol { return self.load(mut p, p.integer, self.header(mut p, p.nodes[n.b].a)) }
+        }
         var v = ""
         if n.b >= 0 { v = self.generate(mut p, n.b) }
         if self.terminated { return "poison" }
@@ -435,7 +628,7 @@ impl Emitter {
     }
 
     // Snapshot value arguments in order. Resolve mut addresses only after the last argument.
-    fn invoke(mut self, mut p: Program, n: Node) -> str {
+    fn invoke(mut self, mut p: Program, n: Node, tail: bool) -> str {
         let f = p.nodes[n.sym]
         if f.k == .Variant { return self.make_enum(mut p, n) }
         if f.k == .Builtin { return self.intrinsic(mut p, n) }
@@ -460,6 +653,11 @@ impl Emitter {
             j = param.next
         }
         var args = Vec[u8].new()
+        var dest = ""
+        if is_sret(mut p, f.ty) {
+            dest = if tail { self.sret } else { self.slot(mut p, f.ty) }
+            vec_push_str(mut args, "ptr " + dest)
+        }
         i = n.list
         j = f.list
         while j >= 0 {
@@ -470,14 +668,21 @@ impl Emitter {
             let v = if ptr && p.nodes[e].base >= 0 && p.nodes[p.nodes[e].ty].k != .Ref {
                 self.address(mut p, e)
             } else if param.a < 0 { receiver } else { p.nodes[i].ir }
-            if j != f.list { vec_push_str(mut args, ", ") }
+            if args.len() > 0 { vec_push_str(mut args, ", ") }
             vec_push_str(mut args, ty + " " + v)
             if param.a >= 0 { i = p.nodes[i].next }
             j = param.next
         }
-        let call = "call " + p.nodes[f.ty].ir + " " + f.ir + "(" + str_from_bytes(args) + ")"
-        if n.ty == p.unit { self.emit(call); return "poison" }
-        self.ins(call)
+        let ty = if dest == "" { p.nodes[f.ty].ir } else { "void" }
+        let prefix = if tail { "musttail " } else { "" }
+        let call = prefix + "call tailcc " + ty + " " + f.ir + "(" + str_from_bytes(args) + ")"
+        var v = "poison"
+        if ty == "void" { self.emit(call) } else { v = self.ins(call) }
+        if tail {
+            if ty == "void" { self.emit("ret void") } else { self.emit("ret " + ty + " " + v) }
+            self.terminated = true
+        } else if dest != "" { v = self.load(mut p, f.ty, dest) }
+        v
     }
 
     fn arm(mut self, mut p: Program, x: i64, t: i64, dest: str, end: str) -> bool {
@@ -555,7 +760,11 @@ impl Emitter {
             v = self.generate(mut p, n.a)
             if self.terminated { return }
             index = self.spill(mut p, p.integer, if n.b >= 0 { v } else { "0" })
-            limit = if n.b >= 0 { self.generate(mut p, n.b) } else { self.extract("%rn.vec", v, 1) }
+            if n.b >= 0 { limit = self.generate(mut p, n.b) }
+            else if p.nodes[p.nodes[n.a].ty].k == .SoaVec {
+                v = self.spill(mut p, p.nodes[n.a].ty, v)
+                limit = self.load(mut p, p.integer, v)
+            } else { limit = self.extract("%rn.vec", v, 1) }
             if self.terminated { return }
             p.nodes[x].addr = self.slot(mut p, n.ty)
         }
@@ -574,7 +783,9 @@ impl Emitter {
         self.begin(run)
         if n.k == .For {
             var value = i
-            if n.b < 0 { value = self.load(mut p, n.ty, self.element(mut p, p.nodes[n.a].ty, v, i, (n.proof & 1) != 0)) }
+            if n.b < 0 && p.nodes[p.nodes[n.a].ty].k == .SoaVec {
+                value = self.load(mut p, n.ty, self.row(mut p, p.nodes[n.a].ty, v, i, "", true))
+            } else if n.b < 0 { value = self.load(mut p, n.ty, self.element(mut p, p.nodes[n.a].ty, v, i, (n.proof & 1) != 0)) }
             self.store(mut p, n.ty, value, p.nodes[x].addr)
         }
         self.step = if n.k == .For { advance } else { cond }
@@ -644,7 +855,8 @@ impl Emitter {
             }
             .Name => return self.load(mut p, t, self.address(mut p, x))
             .Index => return self.load(mut p, t, self.address(mut p, x))
-            .Call => return self.invoke(mut p, n)
+            .Call => return self.invoke(mut p, n, false)
+            .Become => return self.invoke(mut p, p.nodes[n.a], true)
             .Init => {
                 let ptr = self.slot(mut p, t)
                 var i = n.list
@@ -661,6 +873,10 @@ impl Emitter {
             .Unary => {
                 let v = self.generate(mut p, n.a)
                 if self.terminated { return "poison" }
+                if p.nodes[t].k == .Simd {
+                    if n.s == "-" { return self.ins("sub " + p.nodes[t].ir + " zeroinitializer, " + v) }
+                    return self.ins("xor " + p.nodes[t].ir + " " + v + ", " + self.splat(mut p, t, "-1"))
+                }
                 if n.s == "-" { return self.ins("sub " + p.nodes[t].ir + " 0, " + v) }
                 return self.ins("xor " + p.nodes[t].ir + " " + v + ", -1")
             }
@@ -681,6 +897,7 @@ impl Emitter {
                 var v = self.generate(mut p, n.b)
                 if self.terminated { return "poison" }
                 if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof) }
+                if p.nodes[n.a].k == .Index && !p.place(n.a) { return self.soa_index(mut p, n.a, v) }
                 let ptr = self.address(mut p, n.a)
                 self.store(mut p, u, self.owned(mut p, u, v), ptr)
             }
@@ -706,7 +923,7 @@ impl Emitter {
                 else {
                     let v = self.generate(mut p, n.a)
                     if !self.terminated {
-                        self.emit("ret " + self.result + " " + self.owned(mut p, p.nodes[n.a].ty, v))
+                        self.return_value(mut p, p.nodes[n.a].ty, v)
                     }
                 }
                 self.terminated = true
@@ -716,16 +933,26 @@ impl Emitter {
         "poison"
     }
 
+    fn return_value(mut self, mut p: Program, t: i64, value: str) {
+        let v = self.owned(mut p, t, value)
+        if self.sret == "" { self.emit("ret " + self.result + " " + v) }
+        else {
+            self.store(mut p, t, v, self.sret)
+            self.emit("ret void")
+        }
+    }
     fn gen_fn(mut self, mut p: Program, f: Node) {
-        self.result = p.nodes[f.ty].ir
-        vec_push_str(mut self.allocas, "define " + self.result + " " + f.ir + "(")
+        self.sret = if is_sret(mut p, f.ty) { "%sret" } else { "" }
+        self.result = if self.sret == "" { p.nodes[f.ty].ir } else { "void" }
+        vec_push_str(mut self.allocas, "define tailcc " + self.result + " " + f.ir + "(")
+        if self.sret != "" { vec_push_str(mut self.allocas, "ptr %sret") }
         var i = f.list
         while i >= 0 {
             let param = p.nodes[i]
             let r = self.fresh("%r")
             p.nodes[i].ir = r
             let ty = if param.writable || param.by_ptr { "ptr" } else { p.nodes[param.ty].ir }
-            if i != f.list { vec_push_str(mut self.allocas, ", ") }
+            if i != f.list || self.sret != "" { vec_push_str(mut self.allocas, ", ") }
             vec_push_str(mut self.allocas, ty + " " + r)
             i = param.next
         }
@@ -738,7 +965,7 @@ impl Emitter {
         }
         let v = self.generate(mut p, f.b)
         if f.ty == p.unit { self.emit("ret void") }
-        else if !self.terminated { self.emit("ret " + self.result + " " + self.owned(mut p, f.ty, v)) }
+        else if !self.terminated { self.return_value(mut p, f.ty, v) }
         self.finish()
     }
 
@@ -791,14 +1018,25 @@ impl Emitter {
             }
             vec_push_str(mut self.out, " }\n")
         }
+        for t in p.simds {
+            let ty = p.nodes[t]
+            vec_push_str(mut self.out, "declare " + p.nodes[ty.a].ir + " " + reduction(mut p, t) + "(" + ty.ir + ")\n")
+        }
+        if p.soa_vecs.len() > 0 { vec_push_str(mut self.out, "declare ptr @rn_soa_col(ptr, i64, i64, i64)\n") }
+        for t in p.soa_vecs {
+            vec_push_str(mut self.out, p.nodes[t].ir + " = type { i64, i64")
+            for i in 0..p.nodes[t].index { vec_push_str(mut self.out, ", ptr") }
+            vec_push_str(mut self.out, " }\n")
+            self.gen_soa_grow(mut p, t)
+        }
         for t in p.vectors { self.gen_copy(mut p, t) }
         for t in p.types { self.gen_copy(mut p, t) }
         for f in p.functions { self.gen_fn(mut p, p.nodes[f]) }
         let entry = p.nodes[p.entry]
         vec_push_str(mut self.out, "define i32 @main(i32 %argc, ptr %argv) {\n  call void @rn_rt_init(i32 %argc, ptr %argv)\n")
-        if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + entry.ir + "()\n  ret i32 0\n") }
+        if entry.ty == p.unit { vec_push_str(mut self.out, "  call tailcc void " + entry.ir + "()\n  ret i32 0\n") }
         else {
-            vec_push_str(mut self.out, "  %code = call i64 " + entry.ir + "()\n  %rc = trunc i64 %code to i32\n  ret i32 %rc\n")
+            vec_push_str(mut self.out, "  %code = call tailcc i64 " + entry.ir + "()\n  %rc = trunc i64 %code to i32\n  ret i32 %rc\n")
         }
         vec_push_str(mut self.out, "}\n")
         str_from_bytes(self.out)
@@ -807,6 +1045,6 @@ impl Emitter {
 
 pub fn irgen(mut p: Program) -> str {
     var emitter = Emitter { out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
-        serial: 0, terminated: false, stop: "", step: "", result: "" }
+        serial: 0, terminated: false, stop: "", step: "", result: "", sret: "" }
     emitter.module(mut p)
 }

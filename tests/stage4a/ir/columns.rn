@@ -1,0 +1,11 @@
+// EXPECT: 6
+soa struct Particle { x: i64, vx: i64 }
+fn step(mut ps: Vec[soa Particle]) {
+    for i in 0..ps.len() { ps.x[i] += ps.vx[i] }
+}
+fn main() {
+    var ps: Vec[soa Particle] = Vec.new()
+    ps.push(Particle { x: 2, vx: 4 })
+    step(mut ps)
+    for p in ps { println(i64_to_str(p.x)) }
+}

@@ -1,0 +1,11 @@
+// EXPECT: 10
+struct soa { n: i64 }
+fn become(x: i64) -> i64 { x + 1 }
+fn call() -> i64 { become(9) }
+fn main() {
+    var become = Vec[soa].new()
+    become.push(soa { n: call() })
+    become[0].n += 1
+    become[0].n -= 1
+    println(i64_to_str(become[0].n))
+}

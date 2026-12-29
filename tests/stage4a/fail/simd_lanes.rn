@@ -1,0 +1,2 @@
+// EXPECT_ERROR: expected lane count
+fn main() { let s = Simd[i64, 4].splat(0); let s = Simd[i64, n].new() }

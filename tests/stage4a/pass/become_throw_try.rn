@@ -1,0 +1,14 @@
+// EXPECT: 43
+enum Err { Bad }
+fn throw(n: i64) -> i64 throws Err {
+    if n < 0 { throw .Bad }
+    if n == 0 { return 42 }
+    become throw(n - 1)?
+}
+fn forward(n: i64) -> i64 throws Err { become throw(n)? }
+fn main() {
+    let ok = handle { forward(1000000)? } with { throw(e) => 0 }
+    let err = handle { forward(-1)? } with { throw(e) => 1 }
+    assert(ok == 42 && err == 1, "become throw try")
+    println(i64_to_str(ok + err))
+}

@@ -1,0 +1,4 @@
+// EXPECT_ERROR: soa struct cannot nest soa type
+soa struct U { y: i64 }
+soa struct T { x: Vec[soa U] }
+fn main() {}

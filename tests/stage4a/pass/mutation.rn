@@ -1,0 +1,17 @@
+// EXPECT: 12
+soa struct Row { x: i64, y: i64 }
+fn offset(mut count: i64) -> i64 { count += 1; 0 }
+fn grow(mut rows: Vec[soa Row]) -> i64 {
+    for i in 0..80 { rows.push(Row { x: 0, y: i }) }
+    10
+}
+fn main() {
+    var rows: Vec[soa Row] = Vec.new()
+    rows.push(Row { x: 2, y: 8 })
+    var count = 0
+    rows.x[offset(mut count)] += grow(mut rows)
+    assert(count == 1 && rows.y[0] == 8, "single index evaluation")
+    rows[offset(mut count)] = Row { x: rows.x[0], y: grow(mut rows) }
+    assert(count == 2 && rows.y[0] == 10, "row scatter after growth")
+    println(i64_to_str(rows.x[0]))
+}

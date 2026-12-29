@@ -1,0 +1,5 @@
+// EXPECT_ERROR: become cannot cross ctl effect
+fn f(n: i64) -> i64 { n }
+effect E { ctl ask() -> i64 }
+fn g() -> i64 with E { become f(1) }
+fn main() {}

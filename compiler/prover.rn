@@ -131,7 +131,7 @@ struct Prover {
     back: i64, out: i64
 }
 
-fn length_type(mut p: Program, t: i64) -> bool { t == p.string || p.nodes[t].k == .Vector }
+fn length_type(mut p: Program, t: i64) -> bool { t == p.string || p.nodes[t].k == .Vector || p.nodes[t].k == .SoaVec }
 
 impl Prover {
     // Stage 0 Vec assignment deep-copies and does not reclaim old storage.
@@ -270,7 +270,31 @@ impl Prover {
         unknown()
     }
     fn bounds(mut self, i: LinearExpr, len: LinearExpr) -> bool {
-        self.fresh(i) && self.fresh(len) && self.states[self.d].get(0, i.v) <= i.c && self.states[self.d].get(i.v, len.v) < len.c - i.c
+        self.bounds_window(i, len, 1)
+    }
+    fn bounds_window(mut self, i: LinearExpr, len: LinearExpr, width: i64) -> bool {
+        self.fresh(i) && self.fresh(len) && self.states[self.d].get(0, i.v) <= i.c &&
+            self.states[self.d].get(i.v, len.v) <= len.c - i.c - width
+    }
+    // A vector with a multi-byte stride can never exceed INT64_MAX/2
+    // elements. Widening can drop i's absolute bound while retaining i <= len.
+    fn room_to_add(mut self, mut p: Program, x: i64) -> bool {
+        for i in 1..self.slots.len() {
+            let slot = self.slots[i]
+            if !slot.length || self.states[self.d].get(x, i) > 0 { continue }
+            let sym = if slot.field < 0 { slot.sym } else { slot.field }
+            let source = if p.nodes[sym].k == .Arg { p.nodes[sym].a } else { sym }
+            let ty = p.nodes[p.unwrap_ref(p.nodes[source].ty)]
+            if ty.k == .Vector && p.nodes[ty.a].size > 1 { return true }
+            if ty.k == .SoaVec {
+                var f = p.nodes[ty.a].list
+                while f >= 0 {
+                    if p.nodes[p.nodes[f].ty].size > 1 { return true }
+                    f = p.nodes[f].next
+                }
+            }
+        }
+        false
     }
     fn operation(mut self, mut p: Program, x: i64, op: str, left: LinearExpr, right: LinearExpr) -> LinearExpr {
         if p.nodes[p.nodes[x].a].ty != p.integer { return unknown() }
@@ -291,7 +315,8 @@ impl Prover {
         }
         if b.v != 0 { return unknown() }
         let c = if op == "+" { a.c + b.c } else { a.c - b.c }
-        if c < -dbm_max() || c > dbm_max() || !self.states[self.d].safe(a.v, c) { return unknown() }
+        if c < -dbm_max() || c > dbm_max() { return unknown() }
+        if !self.states[self.d].safe(a.v, c) && !(c > 0 && self.room_to_add(mut p, a.v)) { return unknown() }
         self.mark(mut p, x, 8)
         a.c = c
         a
@@ -461,16 +486,24 @@ impl Prover {
             }
         }
         var first = unknown()
+        var second = unknown()
         var i = n.list
         while i >= 0 {
             let a = p.nodes[i]
             let e = if a.writable || (formal >= 0 && p.nodes[formal].by_ptr) { self.path(mut p, a.a) } else { self.eval(mut p, a.a, false) }
-            if i == n.list { first = e }
+            if i == n.list { first = e } else { second = e }
             if contracts { self.bind_arg(mut p, mut args, formal, a.a, e, i) }
             if formal >= 0 { formal = p.nodes[formal].next }
             i = a.next
         }
         if self.states[self.d].bottom { return unknown() }
+        if f.k == .Builtin && f.owner >= 0 && p.nodes[f.owner].k == .Simd {
+            let lanes = p.nodes[f.owner].index
+            if (f.s == "get" || f.s == "set") && self.bounds(first, number(lanes)) { self.mark(mut p, x, 1) }
+            if (f.s == "load" || f.s == "store") && self.bounds_window(second, first, lanes) { self.mark(mut p, x, 1) }
+            // store only changes elements. The destination length remains live.
+            return unknown()
+        }
         if contracts {
             self.bindings = args
             self.clauses(mut p, f.req, x, "precondition not proved")
@@ -681,13 +714,19 @@ impl Prover {
             }
             .Name => value = self.place(mut p, x)
             .Dot => {
-                if p.nodes[n.sym].k == .Field {
+                if p.nodes[n.ty].k == .SoaCol { value = self.path(mut p, n.a) }
+                else if p.nodes[n.sym].k == .Field {
                     self.path(mut p, n.a)
                     value = self.place(mut p, x)
                 }
             }
             .Borrow => value = self.path(mut p, n.a)
             .Call => value = self.invoke(mut p, x)
+            .Become => {
+                let e = self.invoke(mut p, n.a)
+                self.returned(mut p, x, e)
+                self.states[self.d].bottom = true
+            }
             .Try => value = self.eval(mut p, n.a, false)
             .Init => {
                 var i = n.list

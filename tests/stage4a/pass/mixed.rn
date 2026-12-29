@@ -1,0 +1,28 @@
+// EXPECT: 44
+soa struct Cell { n: i64, b: u8 }
+effect Step { ctl pause() -> i64 }
+fn go(n: i64, a: Simd[i64, 4]) -> Simd[i64, 4] {
+    if n == 0 { return a }
+    become back(n - 1, a, a, a, a)
+}
+fn back(n: i64, a: Simd[i64, 4], b: Simd[i64, 4], c: Simd[i64, 4], d: Simd[i64, 4]) -> Simd[i64, 4] {
+    become go(n, d)
+}
+fn process(mut v: Vec[soa Cell]) -> i64 with Step {
+    var a = Simd[i64, 4].load(v.n, 1)
+    a.set(1, Step.pause())
+    a.store(mut v.n, 1)
+    let b = Simd[i64, 4].load(v.n, 1)
+    v[0] = v[4]
+    v.n[0] += v.n[1]
+    b.sum() + v.n[0]
+}
+fn main() {
+    var v: Vec[soa Cell] = Vec.new()
+    for i in 0..5 { v.push(Cell { n: i, b: b'q' }) }
+    let total = handle { process(mut v) } with { Step.pause() => resume(31) }
+    assert(v.n[2] == 31 && v.b[0] == b'q', "column in ctl frame")
+    let s = go(1000000, Simd[i64, 4].new(1, 2, 3, 4))
+    assert(s.get(3) == 4 && s.sum() == 10, "vector return")
+    println(i64_to_str(total))
+}

@@ -1,0 +1,5 @@
+// EXPECT_ERROR: expected place for ref
+soa struct T { x: i64 }
+fn f(a: i64) {}
+fn g(mut a: T) {}
+fn main() { var v = Vec[soa T].new(); let r = ref v[0] }

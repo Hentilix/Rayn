@@ -1,0 +1,48 @@
+// EXPECT: 186
+effect Yield {
+    ctl pause() -> i64
+    ctl idx() -> i64
+}
+struct Inner { z: i64 }
+soa struct Point { x: i64, y: i64, inner: Inner }
+fn read(a: ref i64, b: i64) -> i64 { a + b }
+fn make_point(x: i64) -> Point { Point { x: x, y: 1, inner: Inner { z: x + 3 } } }
+fn clobber(n: i64) -> i64 {
+    if n == 0 { return 1 }
+    let a = n * 17
+    let b = n * 31
+    clobber(n - 1) + (a ^ b) - (a ^ b)
+}
+fn run(ps: Vec[soa Point], p: ref Point) -> i64 with Yield {
+    let a = read(ps[0].x, Yield.pause())
+    let b = read(ps[0].inner.z, Yield.pause())
+    let c = ps[Yield.idx()].x
+    let d = read(make_point(11).x, Yield.pause())
+    let e = read(p.x, Yield.pause())
+    a + b + c + d + e
+}
+fn main() {
+    var ps = Vec[soa Point].new()
+    ps.push(Point { x: 40, y: 1, inner: Inner { z: 30 } })
+    ps.push(Point { x: 50, y: 2, inner: Inner { z: 60 } })
+    let fixed = Point { x: 7, y: 8, inner: Inner { z: 9 } }
+    let out = handle {
+        let f = read(ps[0].x, Yield.pause())
+        assert(f == 52, "inline row field across reallocation")
+        ps.x[0] = 40
+        run(ps, ref fixed)
+    } with {
+        Yield.pause() => {
+            for i in 0..64 { ps.push(Point { x: i, y: i, inner: Inner { z: i } }) }
+            ps.x[0] = 999
+            let _ = clobber(32)
+            resume(12)
+        }
+        Yield.idx() => {
+            let _ = clobber(32)
+            resume(1)
+        }
+    }
+    assert(out == 186, "row field across ctl")
+    println(i64_to_str(out))
+}

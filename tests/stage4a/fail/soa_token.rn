@@ -1,0 +1,4 @@
+// EXPECT_ERROR: soa struct cannot contain must field
+must struct U { y: i64 }
+soa struct T { x: U }
+fn main() {}

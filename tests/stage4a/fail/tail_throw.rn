@@ -1,0 +1,4 @@
+// EXPECT_ERROR: become requires direct function call
+enum Err { Bad }
+fn f() -> i64 throws Err { become throw(.Bad) }
+fn main() {}

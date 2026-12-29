@@ -1,0 +1,5 @@
+// EXPECT_ERROR: become cannot borrow local storage
+soa struct T { x: i64 }
+fn borrow(x: ref T) -> i64 { x.x }
+fn f(mut v: Vec[soa T]) -> i64 { become borrow(v[0]) }
+fn main() {}

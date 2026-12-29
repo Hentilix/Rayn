@@ -86,7 +86,17 @@ impl Parser {
             x = y
         }
         if p.nodes[x].s == "Vec" && self.eat("[") {
+            if self.at("soa") && identifier(self.tokens[self.pos + 1].s) {
+                self.pos += 1
+                p.nodes[x].is_soa = true
+            }
             p.nodes[x].b = self.typename(mut p)
+            self.need("]")
+        } else if p.nodes[x].s == "Simd" && self.eat("[") {
+            p.nodes[x].b = self.typename(mut p)
+            self.need(",")
+            if self.peek() == "" || !digit(self.peek().byte_at(0)) { self.fail("expected lane count") }
+            p.nodes[x].c = self.node(mut p, .Literal)
             self.need("]")
         }
         x
@@ -237,6 +247,7 @@ impl Parser {
             p.nodes[r].a = self.expr(mut p, 10, head)
             return r
         }
+        if self.at("{") { return self.block(mut p) }
         if self.at("if") { return self.condition(mut p) }
         if self.at("match") { return self.selection(mut p) }
         if self.eat(".") { return self.name(mut p, .Dot) }
@@ -251,7 +262,7 @@ impl Parser {
             p.nodes[x].ir = t.bytes
             return x
         }
-        if self.at("Vec") && self.tokens[self.pos + 1].s == "[" { return self.typename(mut p) }
+        if (self.at("Vec") || self.at("Simd")) && self.tokens[self.pos + 1].s == "[" { return self.typename(mut p) }
         self.name(mut p, .Name)
     }
     fn expr(mut self, mut p: Program, min: i64, head: bool) -> i64 {
@@ -400,6 +411,14 @@ impl Parser {
     }
     fn statement(mut self, mut p: Program) -> i64 {
         let s = self.peek()
+        if s == "become" {
+            let next = self.tokens[self.pos + 1].s
+            if identifier(next) || (next != "" && (digit(next.byte_at(0)) || oneof(next, "if match true false ' \""))) {
+                let x = self.node(mut p, .Become)
+                p.nodes[x].a = self.expr(mut p, 1, false)
+                return x
+            }
+        }
         if s == "check" && self.check_ahead() {
             let x = self.node(mut p, .Check)
             p.nodes[x].a = self.expr(mut p, 1, false)
@@ -566,6 +585,10 @@ impl Parser {
     }
     fn declaration(mut self, mut p: Program) -> i64 {
         let visible = self.eat("pub")
+        if (self.at("must") && self.tokens[self.pos + 1].s == "soa") ||
+            (self.at("soa") && self.tokens[self.pos + 1].s == "must") { self.fail("soa struct cannot be must") }
+        let columnar = self.at("soa") && self.tokens[self.pos + 1].s == "struct"
+        if columnar { self.pos += 1 }
         let required = self.at("must") && self.tokens[self.pos + 1].s == "struct"
         if required { self.pos += 1 }
         var x = -1
@@ -604,6 +627,7 @@ impl Parser {
             self.pos += 1
             x = self.name(mut p, if record { .Struct } else { .Enum })
             p.nodes[x].is_must = required
+            p.nodes[x].is_soa = columnar
             p.types.push(x)
             self.need("{")
             self.lines()

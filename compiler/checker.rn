@@ -1,7 +1,7 @@
 use diag.{diagnostic}
 use ast.{Program, NodeKind, precedence}
 
-struct Checker { contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
+struct Checker { tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
 
 fn scalar(mut p: Program, k: NodeKind, s: str, ir: str, size: i64) -> i64 {
     let t = p.add(k, 0, 1, 1, s)
@@ -30,6 +30,53 @@ fn vector(mut p: Program, elem: i64) -> i64 {
     p.nodes[t].a = elem
     p.nodes[t].copy_fn = "@copy" + i64_to_str(t)
     p.vectors.push(t)
+    t
+}
+
+fn soa_vector(mut p: Program, x: i64, elem: i64) -> i64 {
+    if p.nodes[elem].k != .Struct || !p.nodes[elem].is_soa { panic(p.error(x, "Vec[soa T] requires soa struct")) }
+    for t in p.soa_vecs {
+        if p.nodes[t].a == elem { return t }
+    }
+    // Header size depends only on arity, even for forward declarations.
+    var count = 0
+    var field = p.nodes[elem].list
+    while field >= 0 { count += 1; field = p.nodes[field].next }
+    let t = scalar(mut p, .SoaVec, "Vec[soa " + p.nodes[elem].s + "]", "", 16 + count * 8)
+    p.nodes[t].a = elem
+    p.nodes[t].index = count
+    p.nodes[t].ir = "%rn.soa" + i64_to_str(t)
+    p.nodes[t].copy_fn = "@copy" + i64_to_str(t)
+    p.soa_vecs.push(t)
+    t
+}
+
+fn soa_col(mut p: Program, t: i64, field: i64) -> i64 {
+    if p.nodes[field].base >= 0 { return p.nodes[field].base }
+    let col = p.add(.SoaCol, 0, 1, 1, p.nodes[field].s)
+    p.nodes[col].a = t
+    p.nodes[col].sym = field
+    p.nodes[col].ty = p.nodes[field].ty
+    p.nodes[field].base = col
+    col
+}
+
+fn simd_type(mut p: Program, x: i64, elem: i64, lanes: i64) -> i64 {
+    if elem != p.integer && elem != p.byte { panic(p.error(x, "unsupported Simd element type")) }
+    if (elem == p.integer && lanes != 2 && lanes != 4) || (elem == p.byte && lanes != 16 && lanes != 32) {
+        panic(p.error(x, "unsupported Simd lane count"))
+    }
+    for t in p.simds {
+        if p.nodes[t].a == elem && p.nodes[t].index == lanes { return t }
+    }
+    let count = i64_to_str(lanes)
+    let size = p.nodes[elem].size * lanes
+    let ir = "<" + count + " x " + p.nodes[elem].ir + ">"
+    let t = scalar(mut p, .Simd, "Simd[" + p.nodes[elem].s + ", " + count + "]", ir, size)
+    p.nodes[t].a = elem
+    p.nodes[t].index = lanes
+    p.nodes[t].align = size
+    p.simds.push(t)
     t
 }
 
@@ -97,7 +144,10 @@ fn resolve(mut p: Program, ref: i64) -> i64 {
         let elem = resolve(mut p, n.b)
         if p.nodes[elem].k == .Ref { panic(p.error(ref, "cannot store ref in Vec")) }
         if p.nodes[elem].is_must { panic(p.error(ref, "cannot store must in Vec")) }
-        t = vector(mut p, elem)
+        t = if n.is_soa { soa_vector(mut p, ref, elem) } else { vector(mut p, elem) }
+    } else if n.s == "Simd" && n.b >= 0 {
+        literal(mut p, n.c)
+        t = simd_type(mut p, ref, resolve(mut p, n.b), p.nodes[n.c].index)
     } else {
         t = match n.s {
             "i64" => p.integer, "u8" => p.byte, "str" => p.string, "bool" => p.boolean,
@@ -105,7 +155,7 @@ fn resolve(mut p: Program, ref: i64) -> i64 {
         }
     }
     if !aggregate(mut p, t) && t != p.integer && t != p.byte && t != p.boolean &&
-        t != p.string && (t < 0 || (p.nodes[t].k != .Vector && p.nodes[t].k != .Ref)) {
+        t != p.string && (t < 0 || (p.nodes[t].k != .Vector && p.nodes[t].k != .SoaVec && p.nodes[t].k != .Simd && p.nodes[t].k != .Ref)) {
         panic(p.error(ref, "unknown type '" + n.s + "'"))
     }
     p.nodes[ref].ty = t
@@ -119,6 +169,7 @@ fn layout(mut p: Program, t: i64) {
     let n = p.nodes[t]
     if n.state == 1 { panic(p.error(t, "recursive value type '" + n.s + "'")) }
     p.nodes[t].state = 1
+    if n.is_soa && n.list < 0 { panic(p.error(t, "soa struct requires at least one field")) }
     let record = n.k == .Struct
     var align = if record { 1 } else { 8 }
     var size = 0
@@ -138,9 +189,14 @@ fn layout(mut p: Program, t: i64) {
         }
         while part >= 0 {
             let u = resolve(mut p, part)
+            if n.is_soa && (p.nodes[u].is_soa || p.nodes[u].k == .SoaVec) {
+                panic(p.error(part, "soa struct cannot nest soa type"))
+            }
             layout(mut p, u)
             let ty = p.nodes[u]
             if ty.k == .Ref { panic(p.error(part, "cannot store ref in struct or enum")) }
+            if n.is_soa && ty.is_must { panic(p.error(part, "soa struct cannot contain must field")) }
+            if n.is_soa && ty.copy_fn != "" { panic(p.error(part, "soa struct cannot contain heap-owning field")) }
             if ty.is_must {
                 if record && !n.is_must { panic(p.error(part, "must field requires must struct")) }
                 p.nodes[t].is_must = true
@@ -487,7 +543,33 @@ fn primitive(mut p: Program, owner: i64, s: str) -> i64 {
     for f in p.builtins {
         if p.nodes[f].owner == owner && p.nodes[f].s == s { return f }
     }
-    if owner < 0 || p.nodes[owner].k != .Vector { return -1 }
+    if owner < 0 { return -1 }
+    let ty = p.nodes[owner]
+    if ty.k == .SoaCol && s == "len" { return builtin(mut p, owner, s, p.integer, -1, -1, false) }
+    if ty.k == .Simd {
+        let elem = ty.a
+        if s == "new" {
+            let f = builtin(mut p, owner, s, owner, -1, -1, false)
+            var prev = f
+            for i in 0..ty.index {
+                let arg = p.add(.Param, 0, 1, 1, "")
+                p.nodes[arg].ty = elem
+                if i == 0 { p.nodes[f].list = arg } else { p.nodes[prev].next = arg }
+                prev = arg
+            }
+            return f
+        }
+        return match s {
+            "splat" => builtin(mut p, owner, s, owner, elem, -1, false)
+            "get" => builtin(mut p, owner, s, elem, p.integer, -1, false)
+            "set" => builtin(mut p, owner, s, p.unit, p.integer, elem, false)
+            "sum" => builtin(mut p, owner, s, elem, -1, -1, false)
+            "load" => builtin(mut p, owner, s, owner, elem, p.integer, false)
+            "store" => builtin(mut p, owner, s, p.unit, elem, p.integer, true)
+            _ => -1
+        }
+    }
+    if ty.k != .Vector && ty.k != .SoaVec { return -1 }
     let e = p.nodes[owner].a
     match s {
         "new" => builtin(mut p, owner, s, owner, -1, -1, false)
@@ -595,6 +677,7 @@ fn literal(mut p: Program, x: i64) -> i64 {
         n = n * radix + d
     }
     p.nodes[x].ir = i64_to_str(n)
+    p.nodes[x].index = n
     p.integer
 }
 
@@ -624,7 +707,10 @@ impl Checker {
     }
     fn value(mut self, mut p: Program, x: i64, want: i64) -> i64 {
         let hint = if want == p.unit || want == p.never { -1 } else { want }
+        let tail = self.tail
+        self.tail = false
         let t = self.check(mut p, x, hint)
+        self.tail = tail
         if t == p.unit { panic(p.error(x, "expected value")) }
         t
     }
@@ -633,7 +719,7 @@ impl Checker {
         if n.k == .Type { return resolve(mut p, x) }
         if n.k == .Name && self.local(mut p, n.s) < 0 {
             if n.s == "Vec" {
-                if want < 0 || p.nodes[want].k != .Vector { panic(p.error(x, "expected Vec type")) }
+                if want < 0 || (p.nodes[want].k != .Vector && p.nodes[want].k != .SoaVec) { panic(p.error(x, "expected Vec type")) }
                 return want
             }
             if n.s == "i64" { return p.integer }
@@ -647,6 +733,13 @@ impl Checker {
         -1
     }
 
+    // Only a direct field expression may expose a column to its consumer.
+    fn view(mut self, mut p: Program, x: i64) -> i64 {
+        if p.nodes[x].k != .Dot { return self.value(mut p, x, -1) }
+        let t = self.infer(mut p, x, -1)
+        p.nodes[x].ty = t
+        t
+    }
     fn subject(mut self, mut p: Program, x: i64) -> i64 {
         if p.nodes[x].k != .Name { return self.value(mut p, x, -1) }
         let sym = self.local(mut p, p.nodes[x].s)
@@ -866,7 +959,7 @@ impl Checker {
         result
     }
 
-    fn call(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+    fn call(mut self, mut p: Program, x: i64, want: i64, tail_site: i64) -> i64 {
         let n = p.nodes[x]
         let callee = p.nodes[n.a]
         let s = callee.s
@@ -914,14 +1007,14 @@ impl Checker {
                 else if t >= 0 {
                     if p.nodes[t].k == .Enum || p.nodes[t].k == .Effect { f = lookup(mut p, p.nodes[t].list, s) }
                     if f < 0 && aggregate(mut p, t) { f = visible(mut p, n.a, method(mut p, t, s)) }
-                    if f < 0 && static { f = primitive(mut p, t, s) }
+                    if f < 0 && (static || s == "splat" || s == "load") { f = primitive(mut p, t, s) }
                 } else {
                     receiver = left
-                    t = self.subject(mut p, left)
+                    t = if s == "len" && p.nodes[left].k == .Dot { self.view(mut p, left) } else { self.subject(mut p, left) }
                     t = p.unwrap_ref(t)
                     if t == p.never && p.nodes[left].k == .Call { t = p.nodes[p.nodes[left].sym].ty }
                     if aggregate(mut p, t) { f = visible(mut p, n.a, method(mut p, t, s)) }
-                    else if !static { f = primitive(mut p, t, s) }
+                    else if !static && s != "splat" && s != "load" { f = primitive(mut p, t, s) }
                 }
             }
         }
@@ -929,6 +1022,13 @@ impl Checker {
             panic(p.error(n.a, "unknown function '" + s + "'"))
         }
         let fn_node = p.nodes[f]
+        if tail_site >= 0 {
+            if fn_node.k != .Fn { panic(p.error(tail_site, "become requires direct function call")) }
+            if ((fn_node.eff_kind | p.nodes[self.current].eff_kind) & 4) != 0 {
+                panic(p.error(tail_site, "become cannot cross ctl effect"))
+            }
+            if fn_node.ty != p.nodes[self.current].ty { panic(p.error(tail_site, "become return type mismatch")) }
+        }
         if self.contract && (fn_node.k != .Builtin || (s != "len" && s != "from" && s != "truncate")) {
             panic(p.error(x, "impure expression in contract"))
         }
@@ -967,7 +1067,7 @@ impl Checker {
         }
         if receiver >= 0 && p.nodes[p.nodes[receiver].ty].k == .Ref &&
             ((p.nodes[f].k == .Fn && !p.nodes[p.nodes[f].list].by_ptr) ||
-            (p.nodes[f].k == .Builtin && p.nodes[p.nodes[f].owner].k != .Vector)) {
+            (p.nodes[f].k == .Builtin && p.nodes[p.nodes[f].owner].k != .Vector && p.nodes[p.nodes[f].owner].k != .SoaVec)) {
             deref(mut p, receiver, p.nodes[receiver].ty)
         }
         var stops = receiver >= 0 && p.nodes[receiver].ty == p.never
@@ -979,7 +1079,15 @@ impl Checker {
                 panic(p.error(i, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
             }
             let formal = p.nodes[param]
-            let actual = self.value(mut p, arg.a, formal.ty)
+            let window = i == n.list && fn_node.k == .Builtin && fn_node.owner >= 0 &&
+                p.nodes[fn_node.owner].k == .Simd && (s == "load" || s == "store")
+            var actual = -1
+            if window {
+                actual = self.view(mut p, arg.a)
+                let source = p.nodes[p.unwrap_ref(actual)]
+                if actual != p.never && !((source.k == .Vector && source.a == formal.ty) ||
+                    (source.k == .SoaCol && source.ty == formal.ty)) { panic(p.error(i, "Simd element type mismatch")) }
+            } else { actual = self.value(mut p, arg.a, formal.ty) }
             if arg.take && !formal.take { panic(p.error(i, "unexpected take argument")) }
             if formal.take && !arg.take && p.nodes[formal.ty].is_must && p.place(arg.a) {
                 panic(p.error(i, "expected take argument"))
@@ -991,7 +1099,7 @@ impl Checker {
             }
             if formal.take { self.record_write(mut p, arg.a) }
             if arg.writable {
-                writable(mut p, arg.a)
+                writable(mut p, if window && p.nodes[actual].k == .SoaCol { p.nodes[arg.a].a } else { arg.a })
                 self.record_write(mut p, arg.a)
                 let base = p.nodes[arg.a].base
                 if borrow == base { panic(p.error(i, "mut alias with receiver")) }
@@ -1029,6 +1137,10 @@ impl Checker {
         if t == p.never { return t }
         let tag_only = p.nodes[t].k == .Enum && (!p.nodes[t].payload ||
             unit_variant(mut p, p.nodes[n.a].sym) || unit_variant(mut p, p.nodes[n.b].sym))
+        if p.nodes[t].k == .Simd && (n.s == "+" || n.s == "-" || n.s == "*" || n.s == "&" || n.s == "|" || n.s == "^") {
+            if a == p.never || b == p.never { return p.never }
+            return t
+        }
         if numeric(mut p, t) || (t == p.string && n.s == "+") ||
             ((n.s == "==" || n.s == "!=") && (t == p.string || t == p.boolean || tag_only)) {
             if a == p.never || b == p.never { return p.never }
@@ -1228,6 +1340,12 @@ impl Checker {
                 } else {
                     t = p.unwrap_ref(self.subject(mut p, a))
                     projection(mut p, a, x, false)
+                    if p.nodes[t].k == .SoaVec {
+                        sym = visible(mut p, x, lookup(mut p, p.nodes[p.nodes[t].a].list, n.s))
+                        p.nodes[x].sym = sym
+                        p.nodes[x].base = p.nodes[a].base
+                        return soa_col(mut p, t, sym)
+                    }
                     if p.nodes[t].k != .Struct { panic(p.error(x, "expected struct")) }
                     sym = visible(mut p, x, lookup(mut p, p.nodes[t].list, n.s))
                     p.nodes[x].base = p.nodes[a].base
@@ -1235,7 +1353,7 @@ impl Checker {
                 p.nodes[x].sym = sym
                 p.nodes[sym].ty
             }
-            .Call => self.call(mut p, x, want)
+            .Call => self.call(mut p, x, want, -1)
             .Init => {
                 let t = self.prefix(mut p, a, -1)
                 if t < 0 || p.nodes[t].k != .Struct { panic(p.error(a, "expected struct type")) }
@@ -1255,10 +1373,12 @@ impl Checker {
                 t
             }
             .Index => {
-                let t = p.unwrap_ref(self.value(mut p, a, -1))
-                if p.nodes[t].k != .Vector { panic(p.error(x, "expected Vec")) }
+                let t = p.unwrap_ref(self.view(mut p, a))
+                let k = p.nodes[t].k
+                if k != .Vector && k != .SoaVec && k != .SoaCol { panic(p.error(x, "expected Vec")) }
                 self.value(mut p, b, p.integer)
-                p.nodes[x].base = p.nodes[a].base
+                if k != .SoaVec { p.nodes[x].base = p.nodes[a].base }
+                if k == .SoaCol { return p.nodes[t].ty }
                 p.nodes[t].a
             }
             .Binary => self.binary(mut p, x)
@@ -1270,7 +1390,7 @@ impl Checker {
                     return p.integer
                 }
                 let t = deref(mut p, a, self.value(mut p, a, -1))
-                if t != p.never && !numeric(mut p, t) { panic(p.error(x, "expected integer")) }
+                if t != p.never && !numeric(mut p, t) && p.nodes[t].k != .Simd { panic(p.error(x, "expected integer")) }
                 t
             }
             .Let => {
@@ -1281,10 +1401,12 @@ impl Checker {
             }
             .Assign => {
                 let t = self.value(mut p, a, -1)
-                writable(mut p, a)
-                self.record_write(mut p, a)
+                let target = if p.nodes[a].k == .Index && !p.place(a) { p.nodes[a].a } else { a }
+                writable(mut p, target)
+                self.record_write(mut p, target)
                 let rhs = self.value(mut p, b, t)
-                if n.s != "=" && !numeric(mut p, t) && !(t == p.string && n.s == "+=") {
+                if n.s != "=" && !numeric(mut p, t) && !(t == p.string && n.s == "+=") &&
+                    !(p.nodes[t].k == .Simd && (n.s == "+=" || n.s == "-=" || n.s == "*=")) {
                     panic(p.error(x, "invalid compound assignment"))
                 }
                 var i = a
@@ -1293,6 +1415,18 @@ impl Checker {
                     i = p.nodes[i].a
                 }
                 if rhs == p.never { p.never } else { p.unit }
+            }
+            .Become => {
+                if self.handler >= 0 || self.arm >= 0 || self.boundary { panic(p.error(x, "become cannot cross handler")) }
+                if !self.tail { panic(p.error(x, "become must be in tail position")) }
+                self.resolve_throw(mut p, a)
+                let call = if p.nodes[a].k == .Try { p.nodes[a].a } else { a }
+                self.resolve_throw(mut p, call)
+                if p.nodes[call].k != .Call { panic(p.error(x, "become requires direct function call")) }
+                if call != a { p.nodes[call].throws = a }
+                p.nodes[call].ty = self.call(mut p, call, p.nodes[self.current].ty, x)
+                p.nodes[x].a = call
+                p.never
             }
             .Return => {
                 if self.boundary { panic(p.error(x, "return escapes handler")) }
@@ -1323,7 +1457,10 @@ impl Checker {
                 var i = n.list
                 while i >= 0 {
                     let tail = p.nodes[i].next < 0 && !p.nodes[i].semi && result != p.never
+                    let outer = self.tail
+                    self.tail = outer && p.nodes[i].next < 0
                     let t = self.check(mut p, i, if tail { want } else { p.unit })
+                    self.tail = outer
                     if result != p.never {
                         result = if t == p.never || (tail && want != p.unit) { t } else { p.unit }
                     }
@@ -1349,7 +1486,7 @@ impl Checker {
             self.bind(mut p, x, p.integer)
         } else {
             let t = deref(mut p, n.a, self.value(mut p, n.a, -1))
-            if p.nodes[t].k != .Vector { panic(p.error(x, "expected Vec or range")) }
+            if p.nodes[t].k != .Vector && p.nodes[t].k != .SoaVec { panic(p.error(x, "expected Vec or range")) }
             self.bind(mut p, x, p.nodes[t].a)
         }
         self.loops += 1
@@ -1359,7 +1496,12 @@ impl Checker {
         p.unit
     }
     fn check(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let tail = self.tail
+        let k = p.nodes[x].k
+        self.tail = tail && (k == .Block || k == .If || k == .Match || k == .Become)
         let t = self.infer(mut p, x, want)
+        self.tail = tail
+        if p.nodes[t].k == .SoaCol { panic(p.error(x, "cannot use soa column as value")) }
         if p.nodes[x].k != .Let && p.nodes[x].k != .For { p.nodes[x].ty = t }
         if want >= 0 && want != p.unit && want != p.never {
             if t == p.unit { panic(p.error(x, "missing return value or expression")) }
@@ -1851,7 +1993,7 @@ impl Flow {
         result
     }
 
-    fn call(mut self, mut p: Program, x: i64) -> Vec[Origin] {
+    fn call(mut self, mut p: Program, x: i64, tail: bool) -> Vec[Origin] {
         let n = p.nodes[x]
         let f = p.nodes[n.sym]
         let saved = self.pending.len()
@@ -1875,6 +2017,14 @@ impl Flow {
                 } else if p.nodes[p.nodes[e].ty].k == .Ref { extend(mut self.pending, src) }
             } else {
                 let formal = p.nodes[param]
+                if tail && (formal.writable || formal.by_ptr || p.nodes[formal.ty].k == .Ref || p.nodes[e].coerce == 1) {
+                    for o in src {
+                        if o.root < 0 || p.nodes[o.root].k != .Param ||
+                            !(p.nodes[o.root].writable || p.nodes[o.root].by_ptr || p.nodes[p.nodes[o.root].ty].k == .Ref) {
+                            panic(p.error(e, "become cannot borrow local storage"))
+                        }
+                    }
+                }
                 if formal.take && !p.nodes[formal.ty].is_must {
                     for o in src { self.write(mut p, x, o) }
                 }
@@ -2061,7 +2211,12 @@ impl Flow {
                 while self.pending.len() > saved { self.pending.pop() }
             }
             .Borrow => result = self.walk(mut p, n.a, .Read)
-            .Call => result = self.call(mut p, x)
+            .Call => result = self.call(mut p, x, false)
+            .Become => {
+                let value = self.call(mut p, n.a, true)
+                self.returned(mut p, x, value)
+                self.state.reachable = false
+            }
             .Handle => result = self.handle_flow(mut p, x)
             .Sim => result = self.handle_flow(mut p, x)
             .Try => result = self.walk(mut p, n.a, mode)
@@ -2112,7 +2267,8 @@ impl Flow {
                 }
             }
             .Assign => {
-                let dest = self.walk(mut p, n.a, .Path)
+                let row = p.nodes[n.a].k == .Index && !p.place(n.a)
+                let dest = self.walk(mut p, n.a, if row { .Dest } else { .Path })
                 self.walk(mut p, n.b, .Move)
                 if self.state.reachable {
                     for o in dest {
@@ -2196,7 +2352,10 @@ impl Flow {
                 for o in result { self.access(mut p, x, o, mode) }
             }
         }
-        if !p.place(x) && p.nodes[n.ty].k != .Ref && n.coerce != 2 {
+        // Gathering a row materializes a temporary. Only a scatter writes
+        // through to the original storage, even when the row coerces to ref.
+        if !p.place(x) && mode != .Dest && p.nodes[n.ty].k != .SoaCol &&
+            (p.nodes[n.ty].k != .Ref || n.coerce == 1) && n.coerce != 2 {
             result.clear()
         }
         if result.len() == 0 { result.push(Origin { root: -1, field: -1 }) }
@@ -2226,7 +2385,7 @@ pub fn check_program(mut p: Program) {
     declare(mut p)
     primitives(mut p)
     for f in p.functions {
-        var checker = Checker { contract: true, post: false, locals: -1, current: f, loops: 0, handler: -1, arm: -1, sync: false, boundary: false }
+        var checker = Checker { tail: true, contract: true, post: false, locals: -1, current: f, loops: 0, handler: -1, arm: -1, sync: false, boundary: false }
         var i = p.nodes[f].list
         while i >= 0 {
             checker.bind(mut p, i, p.nodes[i].ty)

@@ -1,0 +1,5 @@
+// EXPECT_ERROR: immutable or non-addressable target
+soa struct T { x: i64 }
+fn f(a: i64) {}
+fn g(mut a: T) {}
+fn main() { var v = Vec[soa T].new(); g(mut v[0]) }

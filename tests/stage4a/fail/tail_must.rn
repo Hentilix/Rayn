@@ -1,0 +1,4 @@
+// EXPECT_ERROR: unconsumed must token
+must struct T { n: i64 }
+fn g() {}
+fn main() { let token = T { n: 0 }; become g() }

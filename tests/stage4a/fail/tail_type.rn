@@ -1,0 +1,3 @@
+// EXPECT_ERROR: become return type mismatch
+fn f(n: i64) -> i64 { n }
+fn main() { become f(0) }

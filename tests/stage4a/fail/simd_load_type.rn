@@ -1,0 +1,2 @@
+// EXPECT_ERROR: Simd element type mismatch
+fn main() { let s = Simd[i64, 4].splat(0); let a = Vec[u8].new(); let x = Simd[i64, 4].load(a, 1) }

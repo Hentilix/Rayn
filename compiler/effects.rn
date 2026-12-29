@@ -30,13 +30,15 @@ fn field(mut p: Program, t: i64, ty: i64, s: str) -> i64 {
     p.nodes[f].index = p.nodes[t].index
     p.nodes[t].index += 1
     let a = p.nodes[ty].align
+    if a > p.nodes[t].align { p.nodes[t].align = a }
     p.nodes[t].size = (p.nodes[t].size + a - 1) / a * a + p.nodes[ty].size
     append(mut p, t, f)
     f
 }
 
 fn finish(mut p: Program, t: i64) {
-    p.nodes[t].size = (p.nodes[t].size + 7) / 8 * 8
+    let a = p.nodes[t].align
+    p.nodes[t].size = (p.nodes[t].size + a - 1) / a * a
 }
 
 fn function(mut p: Program, s: str, t: i64) -> i64 {
@@ -230,13 +232,18 @@ impl Lower {
     fn path(mut self, mut p: Program, x: i64) -> i64 {
         let n = p.nodes[x]
         if n.k == .Name { return self.find(n.sym) }
-        if !p.place(x) { return self.expr(mut p, x) }
+        if !p.place(x) && n.k != .Index && p.nodes[n.ty].k != .SoaCol { return self.expr(mut p, x) }
         let a = self.path(mut p, n.a)
         if a < 0 { return -1 }
-        if n.k == .Dot { return dot(mut p, a, n.sym) }
+        if n.k == .Dot {
+            let col = dot(mut p, a, n.sym)
+            p.nodes[col].ty = n.ty
+            return col
+        }
         let i = self.expr(mut p, n.b)
         if i < 0 { return -1 }
-        let item = node(mut p, .Index, p.nodes[p.unwrap_ref(p.nodes[a].ty)].a, a, i)
+        let item = node(mut p, .Index, n.ty, a, i)
+        // The frame holds the index across suspension. Do not cache an SSA value here.
         p.nodes[item].proof = n.proof
         item
     }
@@ -253,10 +260,16 @@ impl Lower {
             }
             return self.snapshot(mut p, load(mut p, self.expr(mut p, x), n.ty))
         }
-        if p.place(x) { return self.snapshot(mut p, self.path(mut p, x)) }
+        if p.nodes[n.ty].k == .SoaCol { return self.path(mut p, x) }
+        if p.place(x) || n.k == .Index { return self.snapshot(mut p, self.path(mut p, x)) }
         match n.k {
             .Literal => return x
-            .Dot => return x
+            .Dot => {
+                if p.nodes[n.sym].k != .Field { return x }
+                let a = self.expr(mut p, n.a)
+                if a < 0 { return -1 }
+                return self.snapshot(mut p, dot(mut p, a, n.sym))
+            }
             .Borrow => {
                 var v = self.path(mut p, n.a)
                 if v < 0 { return -1 }
@@ -394,7 +407,8 @@ impl Lower {
             .While => self.loop(mut p, x)
             .For => self.loop(mut p, x)
             .Try => return self.expr(mut p, n.a)
-            .Call => return self.invoke_call(mut p, x)
+            .Call => return self.invoke_call(mut p, x, false)
+            .Become => return self.invoke_call(mut p, n.a, true)
             .Throw => {
                 let v = self.expr(mut p, n.a)
                 if v >= 0 { self.perform(mut p, invoke(mut p, n.sym, v)) }
@@ -461,7 +475,7 @@ impl Lower {
         self.advance = advance
         self.b = done
     }
-    fn invoke_call(mut self, mut p: Program, x: i64) -> i64 {
+    fn invoke_call(mut self, mut p: Program, x: i64, tail: bool) -> i64 {
         let n = p.nodes[x]
         let f = p.nodes[n.sym]
         let c = call(mut p, n.sym)
@@ -484,7 +498,7 @@ impl Lower {
             let by_addr = a.writable || p.nodes[formal].by_ptr
             var v = if by_addr { self.path(mut p, a.a) } else { self.expr(mut p, a.a) }
             if v < 0 { return -1 }
-            if by_addr && !p.place(v) { v = self.snapshot(mut p, v) }
+            if by_addr && !p.place(v) && p.nodes[p.nodes[v].ty].k != .SoaCol { v = self.snapshot(mut p, v) }
             arg(mut p, c, v)
             p.nodes[p.nodes[c].scope].writable = a.writable
             formal = p.nodes[formal].next
@@ -493,6 +507,10 @@ impl Lower {
         if f.k == .EffectOp { return self.perform(mut p, c) }
         if f.k == .Fn && (f.eff_kind & 4) != 0 { return self.child_call(mut p, c) }
         if f.k == .Fn && f.eff_kind != 0 { arg(mut p, c, self.ev) }
+        if tail {
+            append(mut p, self.b, node(mut p, .Become, p.never, c, -1))
+            return -1
+        }
         let v = self.snapshot(mut p, c)
         if f.k == .Fn && (f.eff_kind & 1) != 0 { self.check_abort(mut p) }
         v

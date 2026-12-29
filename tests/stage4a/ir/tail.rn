@@ -1,0 +1,6 @@
+// EXPECT: 500000500000
+fn accum(n: i64, total: i64) -> i64 {
+    if n == 0 { return total }
+    become accum(n - 1, total + n)
+}
+fn main() { println(i64_to_str(accum(1000000, 0))) }

@@ -1,0 +1,2 @@
+// EXPECT_ERROR: become requires direct function call
+fn main() { become println("a") }

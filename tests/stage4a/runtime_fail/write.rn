@@ -1,0 +1,6 @@
+// EXPECT_ERROR: index out of bounds
+soa struct T { x: i64 }
+fn main() {
+    var v = Vec[soa T].new();
+    v[0] = T { x: 1 }
+}

@@ -1,0 +1,130 @@
+// EXPECT: ok
+fn test2() {
+    let a = Simd[i64, 2].new(1, 2)
+    let b = Simd[i64, 2].splat(2)
+    var s = a + b
+    s -= b
+    s *= b
+    s += b
+    let bits = (~(a & b) | (a ^ b)) & b
+    let neg = -a
+    let product = (s - b) * b
+    let overflow = Simd[i64, 2].splat(9223372036854775807) + Simd[i64, 2].splat(1)
+    assert(overflow.get(0) == -9223372036854775808, "overflow")
+    assert(a.sum() == 3, "sum")
+    var dst = Vec[i64].new()
+    for i in 0..4 { dst.push(0) }
+    product.store(mut dst, 1)
+    let loaded = Simd[i64, 2].load(ref dst, 1)
+    let direct = Simd[i64, 2].load(dst, 1)
+    for i in 0..2 {
+        let item = i + 1
+        assert(bits.get(i) == ((~(item & 2) | (item ^ 2)) & 2), "bits")
+        assert(neg.get(i) == -item, "negate")
+        assert(loaded.get(i) == item * 4 && direct.get(i) == loaded.get(i), "window")
+        s.set(i, item)
+    }
+    assert(s.sum() == a.sum() && dst[0] == 0 && dst[3] == 0, "write range")
+}
+fn test4() {
+    let a = Simd[i64, 4].new(1, 2, 3, 4)
+    let b = Simd[i64, 4].splat(2)
+    var s = a + b
+    s -= b
+    s *= b
+    s += b
+    let bits = (~(a & b) | (a ^ b)) & b
+    let neg = -a
+    let product = (s - b) * b
+    let overflow = Simd[i64, 4].splat(9223372036854775807) + Simd[i64, 4].splat(1)
+    assert(overflow.get(0) == -9223372036854775808, "overflow")
+    assert(a.sum() == 10, "sum")
+    var dst = Vec[i64].new()
+    for i in 0..6 { dst.push(0) }
+    product.store(mut dst, 1)
+    let loaded = Simd[i64, 4].load(ref dst, 1)
+    let direct = Simd[i64, 4].load(dst, 1)
+    for i in 0..4 {
+        let item = i + 1
+        assert(bits.get(i) == ((~(item & 2) | (item ^ 2)) & 2), "bits")
+        assert(neg.get(i) == -item, "negate")
+        assert(loaded.get(i) == item * 4 && direct.get(i) == loaded.get(i), "window")
+        s.set(i, item)
+    }
+    assert(s.sum() == a.sum() && dst[0] == 0 && dst[5] == 0, "write range")
+}
+fn test16() {
+    let a = Simd[u8, 16].new(
+        u8.truncate(1), u8.truncate(2), u8.truncate(3), u8.truncate(4),
+        u8.truncate(5), u8.truncate(6), u8.truncate(7), u8.truncate(8),
+        u8.truncate(9), u8.truncate(10), u8.truncate(11), u8.truncate(12),
+        u8.truncate(13), u8.truncate(14), u8.truncate(15), u8.truncate(16)
+    )
+    let b = Simd[u8, 16].splat(u8.truncate(2))
+    var s = a + b
+    s -= b
+    s *= b
+    s += b
+    let bits = (~(a & b) | (a ^ b)) & b
+    let neg = -a
+    let product = (s - b) * b
+    let overflow = Simd[u8, 16].splat(u8.truncate(255)) + Simd[u8, 16].splat(u8.truncate(1))
+    assert(overflow.get(0) == u8.truncate(0), "overflow")
+    assert(a.sum() == u8.truncate(136), "sum")
+    var dst = Vec[u8].new()
+    for i in 0..18 { dst.push(u8.truncate(0)) }
+    product.store(mut dst, 1)
+    let loaded = Simd[u8, 16].load(ref dst, 1)
+    let direct = Simd[u8, 16].load(dst, 1)
+    for i in 0..16 {
+        let item = u8.truncate(i + 1)
+        assert(bits.get(i) == ((~(item & u8.truncate(2)) | (item ^ u8.truncate(2))) & u8.truncate(2)), "bits")
+        assert(neg.get(i) == -item, "negate")
+        assert(loaded.get(i) == item * u8.truncate(4) && direct.get(i) == loaded.get(i), "window")
+        s.set(i, item)
+    }
+    assert(s.sum() == a.sum() && dst[0] == u8.truncate(0) && dst[17] == u8.truncate(0), "write range")
+}
+fn test32() {
+    let a = Simd[u8, 32].new(
+        u8.truncate(1), u8.truncate(2), u8.truncate(3), u8.truncate(4),
+        u8.truncate(5), u8.truncate(6), u8.truncate(7), u8.truncate(8),
+        u8.truncate(9), u8.truncate(10), u8.truncate(11), u8.truncate(12),
+        u8.truncate(13), u8.truncate(14), u8.truncate(15), u8.truncate(16),
+        u8.truncate(17), u8.truncate(18), u8.truncate(19), u8.truncate(20),
+        u8.truncate(21), u8.truncate(22), u8.truncate(23), u8.truncate(24),
+        u8.truncate(25), u8.truncate(26), u8.truncate(27), u8.truncate(28),
+        u8.truncate(29), u8.truncate(30), u8.truncate(31), u8.truncate(32)
+    )
+    let b = Simd[u8, 32].splat(u8.truncate(2))
+    var s = a + b
+    s -= b
+    s *= b
+    s += b
+    let bits = (~(a & b) | (a ^ b)) & b
+    let neg = -a
+    let product = (s - b) * b
+    let overflow = Simd[u8, 32].splat(u8.truncate(255)) + Simd[u8, 32].splat(u8.truncate(1))
+    assert(overflow.get(0) == u8.truncate(0), "overflow")
+    assert(a.sum() == u8.truncate(528), "sum")
+    var dst = Vec[u8].new()
+    for i in 0..34 { dst.push(u8.truncate(0)) }
+    product.store(mut dst, 1)
+    let loaded = Simd[u8, 32].load(ref dst, 1)
+    let direct = Simd[u8, 32].load(dst, 1)
+    for i in 0..32 {
+        let item = u8.truncate(i + 1)
+        assert(bits.get(i) == ((~(item & u8.truncate(2)) | (item ^ u8.truncate(2))) & u8.truncate(2)), "bits")
+        assert(neg.get(i) == -item, "negate")
+        assert(loaded.get(i) == item * u8.truncate(4) && direct.get(i) == loaded.get(i), "window")
+        s.set(i, item)
+    }
+    assert(s.sum() == a.sum() && dst[0] == u8.truncate(0) && dst[33] == u8.truncate(0), "write range")
+}
+fn main() {
+    test2()
+    test4()
+    test16()
+    test32()
+    println("ok")
+}

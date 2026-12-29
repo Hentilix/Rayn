@@ -1,0 +1,23 @@
+// EXPECT: 522
+soa struct Item { x: i64, tag: u8, flag: bool, name: str }
+fn inc(mut value: i64) { value += 1 }
+fn inspect(items: ref Vec[soa Item]) -> i64 { items.x[2] + items.x.len() }
+fn main() {
+    var items = Vec[soa Item].new()
+    for i in 0..130 {
+        items.push(Item { x: i, tag: u8.truncate(i), flag: i == 129, name: "item" })
+    }
+    var copy = items
+    copy.x[2] *= 2
+    inc(mut copy.x[2])
+    let r = ref copy.x[2]
+    assert(r == 5 && items.x[2] == 2, "column independence")
+    let last = copy.pop()
+    assert(last.flag && last.name == "item" && i64.from(last.tag) == 129, "mixed row")
+    copy.set(0, last)
+    copy[1] = copy.get(0)
+    assert(items.len() == 130 && copy[1].flag, "row write")
+    println(i64_to_str(inspect(ref items) + copy.x[0] + copy[1].x + items.len() + items.x[2]))
+    copy.clear()
+    assert(copy.len() == 0 && items.len() == 130, "clear")
+}
