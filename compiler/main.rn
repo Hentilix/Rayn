@@ -1,13 +1,15 @@
-use diag.{diagnostic}
+use diag.{emit_cli_error, format_ok_json}
 use ast.{Program}
-use parser.{load_module_with_std}
+use parser.{load_module_with_std, parse_single_module}
+use outline.{emit_outline}
 use checker.{check_program}
 use prover.{prove_program}
 use effects.{lower_effects}
 use llvm_backend.{irgen}
 use x64_backend.{objgen}
 
-fn usage() -> i64 {
+fn usage(json: bool, cmd: str) -> i64 {
+    if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
     eprintln("usage: rayn check <input.rn>")
     eprintln("       rayn build <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll>] [--emit-obj <out.o>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
@@ -54,7 +56,7 @@ fn runtime(mut p: Program) -> str {
     parent(exe) + "rayn_rt.o"
 }
 
-fn link_target(path: str) -> str {
+fn link_target(path: str, json: bool, cmd: str) -> str {
     var current = path
     for hop in 0..=40 {
         let target = read_link(current)
@@ -62,8 +64,8 @@ fn link_target(path: str) -> str {
         if target == "\0" || hop == 40 { break }
         current = if target.byte_at(0) == b'/' { target } else { parent(current) + target }
     }
-    eprintln("cannot resolve symbolic link: " + current)
-    exit(2)
+    let status = emit_cli_error(json, cmd, "E0002", current, "cannot resolve symbolic link: " + current, 2)
+    exit(status)
 }
 
 // Missing outputs can still alias through relative paths and linked parents.
@@ -81,7 +83,19 @@ fn safe_path(path: str) -> str {
     path
 }
 
-fn link(ir: str, rt: str, bin: str) -> i64 {
+// The runtime inherits both streams. Only redirect the linker in JSON mode.
+// Paths remain separate argv entries, never part of the shell script.
+fn invoke_linker(tool: str, args: Vec[str], json: bool) -> i64 {
+    if !json { return exec(tool, args) }
+    var quiet = Vec[str].new()
+    quiet.push("-c")
+    quiet.push("exec \"$0\" \"$@\" >/dev/null 2>&1")
+    quiet.push(tool)
+    for arg in args { quiet.push(arg) }
+    exec("/bin/sh", quiet)
+}
+
+fn link(ir: str, rt: str, bin: str, json: bool) -> i64 {
     var args = Vec[str].new()
     args.push("-O2")
     args.push("-fuse-ld=lld")
@@ -90,16 +104,15 @@ fn link(ir: str, rt: str, bin: str) -> i64 {
     args.push(safe_path(rt))
     args.push("-o")
     args.push(safe_path(bin))
-    exec("clang", args)
+    invoke_linker("clang", args, json)
 }
 
-fn link_tier0(obj: str, rt: str, bin: str) -> i64 {
+fn link_tier0(obj: str, rt: str, bin: str, json: bool) -> i64 {
     var crt = "/lib/x86_64-linux-gnu"
     if !file_exists(crt + "/Scrt1.o") { crt = "/usr/lib/x86_64-linux-gnu" }
     if !file_exists(crt + "/Scrt1.o") { crt = "/usr/lib64" }
     if !file_exists(crt + "/Scrt1.o") {
-        eprintln("cannot locate Scrt1.o")
-        return 1
+        return -1
     }
     var args = Vec[str].new()
     args.push("-m")
@@ -121,7 +134,7 @@ fn link_tier0(obj: str, rt: str, bin: str) -> i64 {
     args.push(crt + "/crtn.o")
     args.push("-o")
     args.push(safe_path(bin))
-    exec("ld.lld", args)
+    invoke_linker("ld.lld", args, json)
 }
 
 fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm: bool, first: i64) -> i64 {
@@ -129,15 +142,15 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
         panic(p.error(p.entry, "cannot write output: empty path"))
     }
     let rt = runtime(mut p)
-    let rt_path = link_target(rt)
+    let rt_path = link_target(rt, p.json, p.cmd)
     let temporary = !has_emit
-    let bin_path = if run { "" } else { link_target(output) }
-    var artifact_path = if temporary { "" } else { link_target(emit) }
-    if !temporary && same_file(artifact_path, bin_path) { return usage() }
+    let bin_path = if run { "" } else { link_target(output, p.json, p.cmd) }
+    var artifact_path = if temporary { "" } else { link_target(emit, p.json, p.cmd) }
+    if !temporary && same_file(artifact_path, bin_path) { return usage(p.json, p.cmd) }
     for m in p.modules {
         if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(artifact_path, m.path)) {
             if m.items >= 0 { panic(p.error(m.items, "output would overwrite input")) }
-            panic(diagnostic(m.path, 1, 1, "output would overwrite input"))
+            panic(p.error_at(m.path, 1, 1, "output would overwrite input"))
         }
     }
     if (!run && same_file(bin_path, rt_path)) || (!temporary && same_file(artifact_path, rt_path)) {
@@ -150,15 +163,21 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
     if temporary { artifact_path = dir + if llvm { "/program.ll" } else { "/program.o" } }
     let artifact = if temporary { artifact_path } else { emit }
     let bin = if run { dir + "/program" } else { output }
-    var status = 1
-    if !write_file(artifact_path, code) { eprintln("cannot write " + artifact) }
-    else if same_inode(artifact, bin) || same_inode(artifact, rt) || same_inode(bin, rt) {
-        eprintln("conflicting output or runtime paths")
+    var status = 0
+    if !write_file(artifact_path, code) {
+        status = emit_cli_error(p.json, p.cmd, "E0004", artifact, "cannot write " + artifact, 1)
+    } else if same_inode(artifact, bin) || same_inode(artifact, rt) || same_inode(bin, rt) {
         if created { remove_file(artifact_path) }
-        status = 2
-    } else if (if llvm { link(artifact, rt, bin) } else { link_tier0(artifact, rt, bin) }) == 0 {
-        status = 0
-        if run {
+        status = emit_cli_error(p.json, p.cmd, "E0004", bin, "conflicting output or runtime paths", 2)
+    } else {
+        let linked = if llvm { link(artifact, rt, bin, p.json) } else { link_tier0(artifact, rt, bin, p.json) }
+        if linked != 0 {
+            status = 1
+            if linked < 0 || p.json {
+                let msg = if linked < 0 { "cannot locate Scrt1.o" } else { "linker failed" }
+                status = emit_cli_error(p.json, p.cmd, "E0005", p.modules[0].path, msg, 1)
+            }
+        } else if run {
             var args = Vec[str].new()
             for i in first..args_len() { args.push(args_get(i)) }
             status = exec(bin, args)
@@ -168,6 +187,10 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
     if run { remove_file(bin) }
     if temporary && !remove_dir(dir) {
         let msg = "cannot remove temporary directory: " + dir
+        if p.json {
+            if run || status != 0 { return status }
+            return emit_cli_error(true, p.cmd, "E0004", dir, msg, 1)
+        }
         if !run { panic(msg) }
         eprintln("warning: " + msg)
     }
@@ -175,11 +198,26 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
 }
 
 fn main() -> i64 {
-    let argc = args_len()
-    if argc < 3 { return usage() }
-    let cmd = args_get(1)
+    // Remove format flags before parsing option/value pairs. Keep child argv intact.
+    var args = Vec[str].new()
+    var json = false
+    var formats = 0
+    var first = 0
+    for i in 1..args_len() {
+        let flag = args_get(i)
+        if flag == "--" { first = i + 1; break }
+        if flag == "--format=json" || flag == "--format=text" {
+            formats += 1
+            if flag == "--format=json" { json = true }
+        } else { args.push(flag) }
+    }
+    let argc = args.len()
+    if argc == 0 { return usage(json, "") }
+    let cmd = args[0]
     let run = cmd == "run"
-    if cmd != "build" && !run && (cmd != "check" || argc != 3) { return usage() }
+    if formats > 1 || (first != 0 && !run) { return usage(json, cmd) }
+    if first == 0 { first = args_len() }
+    if cmd != "build" && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
     var path = ""
     var has_path = false
     var bin = ""
@@ -187,43 +225,58 @@ fn main() -> i64 {
     var has_out = false
     var format = ""
     var tier = ""
-    var arg = 2
+    var arg = 1
     while arg < argc {
-        let flag = args_get(arg)
+        let flag = args[arg]
         arg += 1
-        if run && flag == "--" { break }
         if flag == "--tier0" || flag == "--release" {
-            if tier != "" || cmd == "check" { return usage() }
+            if tier != "" || cmd == "check" || cmd == "outline" { return usage(json, cmd) }
             tier = flag
         } else if flag == "" || flag.byte_at(0) != b'-' {
-            if has_path { return usage() }
+            if has_path { return usage(json, cmd) }
             path = flag
             has_path = true
         } else {
-            if cmd != "build" || !has_path || arg == argc { return usage() }
-            let value = args_get(arg)
-            if value != "" && value.byte_at(0) == b'-' { return usage() }
+            if cmd != "build" || !has_path || arg == argc { return usage(json, cmd) }
+            let value = args[arg]
+            if value != "" && value.byte_at(0) == b'-' { return usage(json, cmd) }
             if flag == "-o" && !has_out {
                 has_out = true
                 bin = value
             } else if (flag == "--emit-llvm" || flag == "--emit-obj") && format == "" {
                 format = flag
                 emit = value
-            } else { return usage() }
+            } else { return usage(json, cmd) }
             arg += 1
         }
     }
-    if !has_path || (cmd == "build" && !has_out) { return usage() }
+    if !has_path || (cmd == "build" && !has_out) { return usage(json, cmd) }
     if (tier == "--tier0" && format == "--emit-llvm") ||
-        (tier == "--release" && format == "--emit-obj") { return usage() }
+        (tier == "--release" && format == "--emit-obj") { return usage(json, cmd) }
     let llvm = tier == "--release" || format == "--emit-llvm"
     let i = split(path)
     let dir = if i == 0 { "." } else { path.slice(0, i - 1) }
     var p = Program.new()
+    p.json = json
+    p.cmd = cmd
+    p.stage = 2
+    if cmd == "outline" {
+        parse_single_module(mut p, path)
+        println(emit_outline(mut p, json))
+        return 0
+    }
     load_module_with_std(mut p, dir, std_root(), path, -1)
+    p.stage = 3
     check_program(mut p)
+    p.stage = 4
     prove_program(mut p)
-    if cmd == "check" { return 0 }
+    if cmd == "check" {
+        if json { println(format_ok_json(cmd, path, "")) }
+        return 0
+    }
+    p.stage = 5
     lower_effects(mut p)
-    build(mut p, bin, emit, run, format != "", llvm, arg)
+    let status = build(mut p, bin, emit, run, format != "", llvm, first)
+    if json && !run && status == 0 { println(format_ok_json(cmd, path, bin)) }
+    status
 }

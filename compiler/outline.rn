@@ -1,0 +1,264 @@
+use ast.{Program, Node, NodeKind, precedence}
+use diag.{json_quote, push_json_str}
+
+fn boolean(b: bool) -> str { if b { "true" } else { "false" } }
+fn visibility(n: Node) -> str { if n.visible { "pub " } else { "" } }
+fn mode(n: Node) -> str { if n.writable { "mut " } else if n.take { "take " } else { "" } }
+
+fn lines(n: Node, json: bool) -> str {
+    let start = i64_to_str(n.line)
+    let end = i64_to_str(n.end_line)
+    if json { return ",\"line\":" + start + ",\"end_line\":" + end }
+    if start == end { " // L" + start } else { " // L" + start + "-L" + end }
+}
+
+fn typename(mut p: Program, x: i64) -> str {
+    if x < 0 { return "void" }
+    let n = p.nodes[x]
+    if n.k == .Ref { return "ref " + typename(mut p, n.a) }
+    var s = n.s
+    if n.a >= 0 { s = p.nodes[n.a].s + "." + s }
+    if n.b >= 0 {
+        s += "["
+        if n.is_soa { s += "soa " }
+        s += typename(mut p, n.b)
+        if n.c >= 0 { s += ", " + p.nodes[n.c].s }
+        s += "]"
+    }
+    s
+}
+
+// Reconstruct Rayn escapes first. JSON quoting is a separate outer layer.
+fn literal(n: Node) -> str {
+    if n.s != "\"" && n.s != "'" { return n.s }
+    let hex = "0123456789abcdef"
+    var out = Vec[u8].new()
+    if n.s == "'" { out.push(b'b') }
+    let quote = n.s.byte_at(0)
+    out.push(quote)
+    for i in 0..n.ir.len() {
+        let c = n.ir.byte_at(i)
+        let v = i64.from(c)
+        if c == quote || c == b'\\' { out.push(b'\\'); out.push(c) }
+        else if c == b'\n' { vec_push_str(mut out, "\\n") }
+        else if c == b'\r' { vec_push_str(mut out, "\\r") }
+        else if c == b'\t' { vec_push_str(mut out, "\\t") }
+        else if c == b'\0' { vec_push_str(mut out, "\\0") }
+        else if v < 32 || v >= 127 {
+            vec_push_str(mut out, "\\x")
+            out.push(hex.byte_at(v / 16))
+            out.push(hex.byte_at(v % 16))
+        } else { out.push(c) }
+    }
+    out.push(quote)
+    str_from_bytes(out)
+}
+
+fn expression(mut p: Program, x: i64, min: i64) -> str {
+    let n = p.nodes[x]
+    match n.k {
+        .Name => n.s,
+        .Literal => literal(n),
+        .Dot => {
+            let base = if n.a < 0 { "" } else { expression(mut p, n.a, 11) }
+            base + "." + n.s
+        }
+        .Unary => {
+            let s = n.s + expression(mut p, n.a, 10)
+            if min > 10 { "(" + s + ")" } else { s }
+        }
+        .Binary => {
+            let level = precedence(n.s)
+            // Comparisons cannot be chained. Other binary operators associate left.
+            let left = if level == 3 { 4 } else { level }
+            let s = expression(mut p, n.a, left) + " " + n.s + " " + expression(mut p, n.b, level + 1)
+            if min > level { "(" + s + ")" } else { s }
+        }
+        .Call => {
+            var s = expression(mut p, n.a, 11) + "("
+            var i = n.list
+            while i >= 0 {
+                if i != n.list { s += ", " }
+                let arg = p.nodes[i]
+                s += mode(arg) + expression(mut p, arg.a, 1)
+                i = arg.next
+            }
+            s + ")"
+        }
+        .Index => expression(mut p, n.a, 11) + "[" + expression(mut p, n.b, 1) + "]",
+        _ => "..."
+    }
+}
+
+// Lists of names, types, projected fields and contract expressions.
+fn values(mut p: Program, head: i64, json: bool) -> str {
+    var out = Vec[u8].new()
+    if json { out.push(b'[') }
+    var i = head
+    while i >= 0 {
+        let n = p.nodes[i]
+        let s = match n.k {
+            .Contract => expression(mut p, n.a, 1),
+            .Type => typename(mut p, i),
+            .Ref => typename(mut p, i),
+            _ => mode(n) + n.s
+        }
+        if json {
+            if i != head { out.push(b',') }
+            push_json_str(mut out, s)
+        } else {
+            if n.k == .Contract { vec_push_str(mut out, " " + n.s + " ") }
+            else if i != head { vec_push_str(mut out, ", ") }
+            vec_push_str(mut out, s)
+        }
+        i = n.next
+    }
+    if json { out.push(b']') }
+    str_from_bytes(out)
+}
+
+fn params(mut p: Program, head: i64, op: bool, json: bool) -> str {
+    var s = ""
+    var i = head
+    while i >= 0 {
+        let n = p.nodes[i]
+        let ty = typename(mut p, n.a)
+        if json {
+            if i != head { s += "," }
+            s += "{\"name\":" + json_quote(n.s) + ",\"type\":" + json_quote(ty)
+            if !op { s += ",\"mut\":" + boolean(n.writable) + ",\"take\":" + boolean(n.take) }
+            s += "}"
+        } else {
+            if i != head { s += ", " }
+            s += mode(n) + n.s + ": " + ty
+        }
+        i = n.next
+    }
+    s
+}
+
+fn signature(mut p: Program, n: Node, json: bool) -> str {
+    var recv = ""
+    var head = n.list
+    if head >= 0 && p.nodes[head].a < 0 {
+        let r = p.nodes[head]
+        recv = mode(r) + "self"
+        if r.by_ptr { recv += ".{" + values(mut p, r.list, false) + "}" }
+        head = r.next
+    }
+    let op = n.k == .EffectOp
+    let kind = match n.eff_kind { 1 => "abort", 2 => "sync", 3 => "ctl", _ => "fn" }
+    let args = params(mut p, head, op, json)
+    let ret = typename(mut p, n.a)
+    let err = if n.throws < 0 { "" } else { typename(mut p, n.throws) }
+    let sources = values(mut p, n.prov, json)
+    let effects = values(mut p, n.effs, json)
+    let pre = values(mut p, n.req, json)
+    let post = values(mut p, n.ens, json)
+    if json {
+        let base = "\"name\":" + json_quote(n.s) + ",\"params\":[" + args + "],\"ret\":" + json_quote(ret)
+        if op { return "{\"kind\":" + json_quote(kind) + "," + base + "}" }
+        return "{\"pub\":" + boolean(n.visible) + "," + base + ",\"receiver\":" + json_quote(recv) +
+            ",\"provenance\":" + sources + ",\"throws\":" + json_quote(err) + ",\"effects\":" + effects +
+            ",\"requires\":" + pre + ",\"ensures\":" + post + lines(n, true) + "}"
+    }
+    if recv != "" && args != "" { recv += ", " }
+    var s = visibility(n) + kind + " " + n.s + "(" + recv + args + ")"
+    if n.a >= 0 { s += " -> " + ret }
+    if sources != "" { s += " of(" + sources + ")" }
+    if err != "" { s += " throws " + err }
+    if effects != "" { s += " with " + effects }
+    if op { return s }
+    s + pre + post + lines(n, false)
+}
+
+fn member(mut p: Program, n: Node, json: bool) -> str {
+    if n.k == .Field {
+        let ty = typename(mut p, n.a)
+        if json {
+            return "{\"name\":" + json_quote(n.s) + ",\"type\":" + json_quote(ty) + ",\"pub\":" + boolean(n.visible) + "}"
+        }
+        return visibility(n) + n.s + ": " + ty
+    }
+    if n.k == .Variant {
+        let payload = values(mut p, n.list, json)
+        if json { return "{\"name\":" + json_quote(n.s) + ",\"payload\":" + payload + "}" }
+        if payload == "" { return n.s }
+        return n.s + "(" + payload + ")"
+    }
+    signature(mut p, n, json)
+}
+
+fn declaration(mut p: Program, n: Node, json: bool) -> str {
+    if n.k == .Fn { return signature(mut p, n, json) }
+    if n.k == .Use {
+        let items = values(mut p, n.list, json)
+        if json {
+            return "{\"path\":" + json_quote(n.addr) + ",\"alias\":" + json_quote(n.s) +
+                ",\"items\":" + items + lines(n, true) + "}"
+        }
+        let names = if items == "" { "" } else { ".{" + items + "}" }
+        return "use " + n.addr + names + lines(n, false)
+    }
+    var out = Vec[u8].new()
+    var i = n.list
+    while i >= 0 {
+        if !json && n.k == .Impl { vec_push_str(mut out, "\n    ") }
+        else if i != n.list { vec_push_str(mut out, if json { "," } else { ", " }) }
+        vec_push_str(mut out, member(mut p, p.nodes[i], json))
+        i = p.nodes[i].next
+    }
+    let body = str_from_bytes(out)
+    let kind = match n.k { .Struct => "struct", .Enum => "enum", .Effect => "effect", _ => "impl" }
+    if json {
+        let key = match n.k { .Struct => "fields", .Enum => "variants", .Effect => "ops", _ => "methods" }
+        var s = "{"
+        if n.k == .Impl { s += "\"target\":" + json_quote(n.s) }
+        else {
+            if n.k != .Effect { s += "\"kind\":" + json_quote(kind) + "," }
+            if n.k == .Struct { s += "\"soa\":" + boolean(n.is_soa) + ",\"must\":" + boolean(n.is_must) + "," }
+            s += "\"pub\":" + boolean(n.visible) + ",\"name\":" + json_quote(n.s)
+        }
+        return s + lines(n, true) + "," + json_quote(key) + ":[" + body + "]}"
+    }
+    let prefix = if n.is_soa { "soa " } else if n.is_must { "must " } else { "" }
+    let title = visibility(n) + prefix + kind + " " + n.s
+    if n.k == .Impl { return title + " {" + lines(n, false) + body + "\n}" }
+    title + " { " + body + " }" + lines(n, false)
+}
+
+pub fn emit_outline(mut p: Program, json: bool) -> str {
+    let m = p.modules[0]
+    var out = Vec[u8].new()
+    if json {
+        vec_push_str(mut out, "{\"version\":1,\"command\":\"outline\",\"ok\":true,\"file\":")
+        push_json_str(mut out, m.path)
+        for group in 0..5 {
+            let key = match group { 0 => "imports", 1 => "types", 2 => "effects", 3 => "functions", _ => "impls" }
+            vec_push_str(mut out, "," + json_quote(key) + ":[")
+            var first = true
+            var i = m.items
+            while i >= 0 {
+                let n = p.nodes[i]
+                let category = match n.k { .Use => 0, .Effect => 2, .Fn => 3, .Impl => 4, _ => 1 }
+                if group == category {
+                    if !first { out.push(b',') }
+                    vec_push_str(mut out, declaration(mut p, n, true))
+                    first = false
+                }
+                i = n.next
+            }
+            out.push(b']')
+        }
+        vec_push_str(mut out, ",\"diagnostics\":[]}")
+    } else {
+        vec_push_str(mut out, "// outline: " + m.path)
+        var i = m.items
+        while i >= 0 {
+            out.push(b'\n')
+            vec_push_str(mut out, declaration(mut p, p.nodes[i], false))
+            i = p.nodes[i].next
+        }
+    }
+    str_from_bytes(out)
+}

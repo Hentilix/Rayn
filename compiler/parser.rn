@@ -1,8 +1,9 @@
-use diag.{diagnostic}
+use diag.{emit_error}
 use ast.{Program, Module, NodeKind, precedence}
-use lexer.{Token, lex, alpha, digit, oneof}
+use lexer.{Token, lex_with_mode, alpha, digit, oneof}
 
 struct Parser {
+    json: bool, cmd: str, follow_imports: bool,
     tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str, std_dir: str,
     ident_mask: i64, throw_mask: i64, deferred_ambig: i64
 }
@@ -19,13 +20,22 @@ pub fn load_module_with_std(mut p: Program, dir: str, std_dir: str, path: str, f
             return i
         }
     }
+    parse_module(mut p, dir, std_dir, path, true)
+}
+
+pub fn parse_single_module(mut p: Program, path: str) -> i64 {
+    parse_module(mut p, "", "", path, false)
+}
+
+fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_imports: bool) -> i64 {
     let id = p.modules.len()
     p.modules.push(Module { path: path, loading: true, items: -1 })
     var parser = Parser {
+        json: p.json, cmd: p.cmd, follow_imports: follow_imports,
         tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir, std_dir: std_dir,
         ident_mask: 0, throw_mask: 0, deferred_ambig: 0
     }
-    lex(path, mut parser.tokens)
+    lex_with_mode(path, mut parser.tokens, p.json, p.cmd)
     parser.lines()
     var tail = -1
     while !parser.at("") {
@@ -59,7 +69,7 @@ impl Parser {
     }
     fn fail(mut self, msg: str) {
         let t = self.tokens[self.pos]
-        panic(diagnostic(self.path, t.line, t.col, msg))
+        panic(emit_error(self.json, self.cmd, 2, self.path, t.line, t.col, msg))
     }
     fn need(mut self, s: str) {
         if !self.eat(s) { self.fail("expected '" + s + "'") }
@@ -482,6 +492,7 @@ impl Parser {
             append(mut p, x, mut tail, stmt)
             self.lines()
         }
+        p.nodes[x].end_line = self.tokens[self.pos - 1].line
         x
     }
     fn function(mut self, mut p: Program, method: bool) -> i64 {
@@ -561,16 +572,19 @@ impl Parser {
         }
         if req < 0 && ens < 0 { self.pos = saved }
         p.nodes[f].b = self.block(mut p)
+        p.nodes[f].end_line = p.nodes[p.nodes[f].b].end_line
         p.functions.push(f)
         f
     }
     fn import_module(mut self, mut p: Program) -> i64 {
         var root = self.dir
+        var logical = ""
         if self.at("std") {
             let first = self.name(mut p, .Use)
             if !self.eat(".") || self.at("{") { self.fail("expected std module name") }
             if self.at("*") { self.fail("wildcard import forbidden") }
-            if self.std_dir == "" { panic(p.error(first, "cannot locate std library")) }
+            logical = "std"
+            if self.follow_imports && self.std_dir == "" { panic(p.error(first, "cannot locate std library")) }
             root = self.std_dir
         }
         var path = if root == "/" { "" } else { root }
@@ -579,6 +593,8 @@ impl Parser {
             if self.at("*") { self.fail("wildcard import forbidden") }
             x = self.name(mut p, .Use)
             path += "/" + p.nodes[x].s
+            if logical != "" { logical += "." }
+            logical += p.nodes[x].s
             if !self.eat(".") { break }
             if self.eat("{") {
                 self.lines()
@@ -593,7 +609,11 @@ impl Parser {
                 break
             }
         }
-        p.nodes[x].module = load_module_with_std(mut p, root, self.std_dir, path + ".rn", x)
+        p.nodes[x].addr = logical
+        p.nodes[x].end_line = self.tokens[self.pos - 1].line
+        if self.follow_imports {
+            p.nodes[x].module = load_module_with_std(mut p, root, self.std_dir, path + ".rn", x)
+        }
         x
     }
     fn declaration(mut self, mut p: Program) -> i64 {
@@ -678,6 +698,7 @@ impl Parser {
             }
         } else if !visible && self.eat("use") { x = self.import_module(mut p) }
         else { self.fail("expected declaration") }
+        p.nodes[x].end_line = self.tokens[self.pos - 1].line
         p.nodes[x].visible = visible
         x
     }

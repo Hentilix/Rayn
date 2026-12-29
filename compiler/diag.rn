@@ -1,3 +1,156 @@
 pub fn diagnostic(path: str, line: i64, col: i64, message: str) -> str {
     path + ":" + i64_to_str(line) + ":" + i64_to_str(col) + ": error: " + message
 }
+
+pub fn push_json_str(mut out: Vec[u8], s: str) {
+    let hex = "0123456789abcdef"
+    out.push(b'"')
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
+        match c {
+            b'"' => vec_push_str(mut out, "\\\""),
+            b'\\' => vec_push_str(mut out, "\\\\"),
+            b'\x08' => vec_push_str(mut out, "\\b"),
+            b'\x0c' => vec_push_str(mut out, "\\f"),
+            b'\n' => vec_push_str(mut out, "\\n"),
+            b'\r' => vec_push_str(mut out, "\\r"),
+            b'\t' => vec_push_str(mut out, "\\t"),
+            _ => {
+                let n = i64.from(c)
+                if n < 32 {
+                    vec_push_str(mut out, "\\u00")
+                    out.push(hex.byte_at(n / 16))
+                    out.push(hex.byte_at(n % 16))
+                } else { out.push(c) }
+            }
+        }
+    }
+    out.push(b'"')
+}
+
+pub fn json_quote(s: str) -> str {
+    var out = Vec[u8].new()
+    push_json_str(mut out, s)
+    str_from_bytes(out)
+}
+
+fn starts(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s.slice(0, prefix.len()) == prefix
+}
+
+pub fn classify_code(stage: i64, msg: str) -> str {
+    if msg == "No such file or directory" || msg == "Is a directory" || starts(msg, "cannot resolve symbolic link") ||
+        msg == "cannot locate std library" || msg == "cannot locate executable" { return "E0002" }
+    if starts(msg, "output would overwrite") { return "E0003" }
+    if starts(msg, "cannot write") || starts(msg, "cannot remove temporary directory") ||
+        msg == "conflicting output or runtime paths" { return "E0004" }
+    if msg == "cannot locate Scrt1.o" || msg == "linker failed" { return "E0005" }
+    if stage == 0 { return "E0001" }
+    if stage == 1 {
+        if msg == "NUL in source" || msg == "unexpected character" { return "E0101" }
+        return "E0102"
+    }
+    if stage == 2 {
+        if msg == "wildcard import forbidden" { return "E0202" }
+        if starts(msg, "cyclic use of ") { return "E0203" }
+        return "E0201"
+    }
+    if stage == 4 && msg == "precondition not proved" { return "E0602" }
+    if stage == 4 && msg == "postcondition not proved" { return "E0603" }
+    if stage != 3 { return "E0900" }
+
+    // Match specific families before shared prefixes such as "duplicate" and "unknown".
+    if msg == "impure expression in contract" || msg == "main cannot declare requires" ||
+        msg == "parameter 'result' conflicts with ensures" || msg == "cannot use consumed must parameter in ensures" { return "E0601" }
+    if starts(msg, "unhandled effect ") || msg == "main cannot declare effects" ||
+        msg == "throwing call requires ?" || msg == "? requires throwing call" { return "E0501" }
+    if starts(msg, "unknown effect ") || msg == "invalid error type" || msg == "empty effect" ||
+        starts(msg, "ref in effect ") || msg == "abort cannot return" || msg == "cannot pass must to effect" ||
+        msg == "duplicate effect" || msg == "unknown operation" { return "E0502" }
+    if starts(msg, "resume ") || starts(msg, "wrong resume ") || starts(msg, "sync arm ") ||
+        starts(msg, "ambiguous throw arm") || starts(msg, "cannot infer throw arm") ||
+        msg == "expected one error binding" || msg == "duplicate handler arm" || starts(msg, "incomplete handler ") ||
+        msg == "invalid return arm bindings" || msg == "wrong handler arity" || msg == "return escapes handler" { return "E0503" }
+    if starts(msg, "private member ") { return "E0304" }
+    if starts(msg, "recursive value type ") || starts(msg, "cannot store ") || starts(msg, "soa struct ") ||
+        msg == "must field requires must struct" || msg == "nested ref type" { return "E0305" }
+    if starts(msg, "become ") || starts(msg, "check else ") || msg == "break outside loop" ||
+        msg == "continue outside loop" { return "E0306" }
+    if starts(msg, "immutable ") || msg == "expected mut argument" || msg == "expected non-mut argument" ||
+        msg == "mut alias with receiver" || msg == "duplicate mut alias" { return "E0401" }
+    if starts(msg, "target is ") || msg == "cannot bind reference to temporary" || msg == "expected place for ref" { return "E0402" }
+    if starts(msg, "provenance ") || starts(msg, "ambiguous provenance") || msg == "missing provenance source" ||
+        msg == "unknown provenance source" || msg == "take parameter cannot be provenance source" { return "E0403" }
+    if msg == "projection requires struct receiver" || msg == "unknown projection field" ||
+        msg == "duplicate projection field" || msg == "access outside receiver projection" ||
+        msg == "whole self outside projection" { return "E0404" }
+    if starts(msg, "must ") || starts(msg, "unconsumed must ") || starts(msg, "live must ") ||
+        starts(msg, "discarded must ") || msg == "wildcard discards must payload" || msg == "cannot move borrowed must" ||
+        msg == "cannot consume outer must in repeated arm" || msg == "cannot overwrite live must" ||
+        msg == "use of moved must" || msg == "cannot take ref" || msg == "unexpected take argument" ||
+        msg == "expected take argument" { return "E0405" }
+    if starts(msg, "unknown ") || starts(msg, "expected fn main(") || msg == "expected module" ||
+        msg == "missing argument" || msg == "too many arguments" || starts(msg, "missing field ") { return "E0302" }
+    if starts(msg, "duplicate ") && msg != "duplicate variant pattern" { return "E0303" }
+    "E0301"
+}
+
+pub fn hint_for(code: str, msg: str) -> str {
+    if msg == "throwing call requires ?" { return "Append ? to propagate the error." }
+    match code {
+        "E0001" => "Check the command, input path and option combinations.",
+        "E0002" => "Check the path and RAYN_STD_PATH for standard imports.",
+        "E0003" => "Choose an output distinct from all source and runtime files.",
+        "E0004" => "Check output paths and directory permissions.",
+        "E0005" => "Check the linker, startup objects and runtime object.",
+        "E0101" => "Remove the invalid source byte.",
+        "E0102" => "Check literal delimiters and escape sequences.",
+        "E0201" => "Check the syntax near this token.",
+        "E0202" => "List imported names explicitly in braces.",
+        "E0203" => "Break the module dependency cycle.",
+        "E0301" => "Check the expected type and expression.",
+        "E0302" => "Check the name, imports and function signature.",
+        "E0303" => "Remove or rename the duplicate binding.",
+        "E0304" => "Use a public member or declare the member pub.",
+        "E0305" => "Check field types and recursive layout.",
+        "E0306" => "Check the enclosing control flow and tail position.",
+        "E0401" => "Check mutability and exclusive access to the target.",
+        "E0402" => "End the conflicting borrow or bind the value to a local.",
+        "E0403" => "Check the returned reference against its of(...) sources.",
+        "E0404" => "Check the fields listed in the receiver projection.",
+        "E0405" => "Consume each must value exactly once on every path.",
+        "E0501" => "Check effect declarations, handlers and error propagation.",
+        "E0502" => "Check the effect definition and operation signatures.",
+        "E0503" => "Check handler arms and resume usage.",
+        "E0601" => "Use pure expressions and valid bindings in contracts.",
+        "E0602" => "Establish the callee's requires clauses before the call.",
+        "E0603" => "Establish the ensures clauses on every return path.",
+        _ => "Report this compiler error with a minimal reproducer."
+    }
+}
+
+pub fn format_error_json(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str) -> str {
+    "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":false,\"diagnostics\":[{\"severity\":\"error\",\"code\":" +
+        json_quote(code) + ",\"file\":" + json_quote(path) + ",\"line\":" + i64_to_str(line) + ",\"col\":" + i64_to_str(col) +
+        ",\"message\":" + json_quote(msg) + ",\"hint\":" + json_quote(hint) + "}]}"
+}
+
+pub fn format_ok_json(cmd: str, file: str, output: str) -> str {
+    let extra = if cmd == "build" { ",\"output\":" + json_quote(output) } else { "" }
+    "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
+}
+
+pub fn emit_error(json: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str) -> str {
+    if json {
+        let code = classify_code(stage, msg)
+        println(format_error_json(cmd, path, line, col, code, msg, hint_for(code, msg)))
+        exit(1)
+    }
+    diagnostic(path, line, col, msg)
+}
+
+pub fn emit_cli_error(json: bool, cmd: str, code: str, path: str, msg: str, status: i64) -> i64 {
+    if json { println(format_error_json(cmd, path, 0, 0, code, msg, hint_for(code, msg))) }
+    else { eprintln(msg) }
+    status
+}

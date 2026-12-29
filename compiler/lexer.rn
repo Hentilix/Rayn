@@ -1,4 +1,4 @@
-use diag.{diagnostic}
+use diag.{emit_error}
 
 pub struct Token { pub line: i64, pub col: i64, pub s: str, pub bytes: str }
 
@@ -22,14 +22,14 @@ fn continuation(s: str) -> bool {
     oneof(s, "+ - * / % == != < <= > >= && || & | ^ << >> = += -= *= /= %= , -> => .. ..=")
 }
 
-fn hex(c: u8, path: str, line: i64, col: i64) -> i64 {
+fn hex(c: u8, path: str, line: i64, col: i64, json: bool, cmd: str) -> i64 {
     if digit(c) { return i64.from(c) - 48 }
     let n = i64.from(c) | 32
     if n >= 97 && n <= 102 { return n - 87 }
-    panic(diagnostic(path, line, col, "expected hex digit"))
+    panic(emit_error(json, cmd, 1, path, line, col, "expected hex digit"))
 }
 
-fn literal(src: str, start: i64, end: i64, path: str, line: i64, col: i64) -> str {
+fn literal(src: str, start: i64, end: i64, path: str, line: i64, col: i64, json: bool, cmd: str) -> str {
     var bytes = Vec[u8].new()
     var i = start
     while i < end {
@@ -42,13 +42,13 @@ fn literal(src: str, start: i64, end: i64, path: str, line: i64, col: i64) -> st
                 b'n' => b'\n', b't' => b'\t', b'r' => b'\r', b'0' => b'\0',
                 b'\\' => c, b'"' => c, b'\'' => c,
                 b'x' => {
-                    if i + 2 > end { panic(diagnostic(path, line, col, "short hex escape")) }
-                    let a = hex(src.byte_at(i), path, line, col)
-                    let b = hex(src.byte_at(i + 1), path, line, col)
+                    if i + 2 > end { panic(emit_error(json, cmd, 1, path, line, col, "short hex escape")) }
+                    let a = hex(src.byte_at(i), path, line, col, json, cmd)
+                    let b = hex(src.byte_at(i + 1), path, line, col, json, cmd)
                     i += 2
                     u8.truncate(a * 16 + b)
                 }
-                _ => panic(diagnostic(path, line, col, "unknown escape"))
+                _ => panic(emit_error(json, cmd, 1, path, line, col, "unknown escape"))
             }
         }
         bytes.push(c)
@@ -57,15 +57,24 @@ fn literal(src: str, start: i64, end: i64, path: str, line: i64, col: i64) -> st
 }
 
 pub fn lex(path: str, mut tokens: Vec[Token]) {
-    if !file_exists(path) { panic(diagnostic(path, 1, 1, "No such file or directory")) }
+    lex_with_mode(path, mut tokens, false, "")
+}
+
+pub fn lex_with_mode(path: str, mut tokens: Vec[Token], json: bool, cmd: str) {
+    if path != "" && file_exists(path + "/.") { panic(emit_error(json, cmd, 1, path, 1, 1, "Is a directory")) }
+    if !file_exists(path) { panic(emit_error(json, cmd, 1, path, 1, 1, "No such file or directory")) }
     let src = read_file(path)
     let n = src.len()
-    for i in 0..n {
-        if src.byte_at(i) == b'\0' { panic(diagnostic(path, 1, 1, "NUL in source")) }
-    }
-    var i = 0
     var line = 1
     var col = 1
+    for i in 0..n {
+        let c = src.byte_at(i)
+        if c == b'\0' { panic(emit_error(json, cmd, 1, path, line, col, "NUL in source")) }
+        if c == b'\n' { line += 1; col = 1 } else { col += 1 }
+    }
+    var i = 0
+    line = 1
+    col = 1
     var depth = 0
     var last = ""
     while i < n {
@@ -95,9 +104,9 @@ pub fn lex(path: str, mut tokens: Vec[Token]) {
                 if src.byte_at(i) == b'\\' && i + 1 < n && src.byte_at(i + 1) != b'\n' { i += 1 }
                 i += 1
             }
-            if i == n || src.byte_at(i) != quote { panic(diagnostic(path, line, col, "unterminated literal")) }
-            bytes = literal(src, begin, i, path, line, col)
-            if c == b'b' && bytes.len() != 1 { panic(diagnostic(path, line, col, "expected one byte")) }
+            if i == n || src.byte_at(i) != quote { panic(emit_error(json, cmd, 1, path, line, col, "unterminated literal")) }
+            bytes = literal(src, begin, i, path, line, col, json, cmd)
+            if c == b'b' && bytes.len() != 1 { panic(emit_error(json, cmd, 1, path, line, col, "expected one byte")) }
             i += 1
         } else if alpha(c) || c == b'_' || digit(c) {
             while i < n {
@@ -107,7 +116,7 @@ pub fn lex(path: str, mut tokens: Vec[Token]) {
             }
         } else {
             if !oneof(src.slice(start, i), "( ) [ ] { } . , : ; + - * / % < > = ! ~ & | ^ ?") {
-                panic(diagnostic(path, line, col, "unexpected character"))
+                panic(emit_error(json, cmd, 1, path, line, col, "unexpected character"))
             }
             if c == b'(' || c == b'[' { depth += 1 }
             if c == b')' || c == b']' { depth -= 1 }

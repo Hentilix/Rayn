@@ -479,7 +479,7 @@ fn declare(mut p: Program) {
     let f = global(mut p, 0, "main")
     if f < 0 || p.nodes[f].file != 0 || p.nodes[f].k != .Fn || p.nodes[f].list >= 0 ||
         (p.nodes[f].ty != p.unit && p.nodes[f].ty != p.integer) {
-        panic(diagnostic(p.modules[0].path, 1, 1, "expected fn main() or fn main() -> i64"))
+        panic(p.error_at(p.modules[0].path, 1, 1, "expected fn main() or fn main() -> i64"))
     }
     if p.nodes[f].req >= 0 { panic(p.error(f, "main cannot declare requires")) }
     if p.nodes[f].eff_kind != 0 { panic(p.error(f, "main cannot declare effects")) }

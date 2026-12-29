@@ -1,4 +1,4 @@
-use diag.{diagnostic}
+use diag.{emit_error}
 
 pub struct Module { pub path: str, pub loading: bool, pub items: i64 }
 
@@ -12,7 +12,7 @@ pub enum NodeKind {
 
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.
 pub struct Node {
-    pub k: NodeKind, pub file: i64, pub line: i64, pub col: i64, pub s: str,
+    pub k: NodeKind, pub file: i64, pub line: i64, pub end_line: i64, pub col: i64, pub s: str,
     pub a: i64, pub b: i64, pub c: i64, pub list: i64, pub next: i64,
     pub writable: bool, pub visible: bool, pub semi: bool, pub inclusive: bool, pub payload: bool,
     pub is_soa: bool, pub is_must: bool, pub take: bool, pub by_ptr: bool, pub coerce: i64, pub prov: i64,
@@ -25,6 +25,7 @@ pub struct Node {
 }
 
 pub struct Program {
+    pub json: bool, pub cmd: str, pub stage: i64,
     pub modules: Vec[Module], pub nodes: Vec[Node], pub vectors: Vec[i64], pub refs: Vec[i64],
     pub soa_vecs: Vec[i64], pub simds: Vec[i64],
     pub builtins: Vec[i64], pub functions: Vec[i64], pub types: Vec[i64],
@@ -35,14 +36,14 @@ pub struct Program {
 
 impl Program {
     pub fn new() -> Program {
-        Program { modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
+        Program { json: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
             soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
             effects: Vec.new(), eff_clock: -1, eff_random: -1, raw_ptr: -1,
             integer: -1, byte: -1, boolean: -1, string: -1, unit: -1, never: -1, entry: -1 }
     }
 
     pub fn add(mut self, k: NodeKind, file: i64, line: i64, col: i64, s: str) -> i64 {
-        self.nodes.push(Node { k: k, file: file, line: line, col: col, s: s,
+        self.nodes.push(Node { k: k, file: file, line: line, end_line: line, col: col, s: s,
             a: -1, b: -1, c: -1, list: -1, next: -1,
             writable: false, visible: false, semi: false, inclusive: false, payload: false,
             is_soa: false, is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
@@ -52,9 +53,13 @@ impl Program {
         self.nodes.len() - 1
     }
 
+    pub fn error_at(mut self, path: str, line: i64, col: i64, msg: str) -> str {
+        emit_error(self.json, self.cmd, self.stage, path, line, col, msg)
+    }
+
     pub fn error(mut self, x: i64, msg: str) -> str {
         let n = self.nodes[x]
-        diagnostic(self.modules[n.file].path, n.line, n.col, msg)
+        self.error_at(self.modules[n.file].path, n.line, n.col, msg)
     }
 
     pub fn place(mut self, x: i64) -> bool {
