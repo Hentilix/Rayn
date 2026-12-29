@@ -1,0 +1,2 @@
+// EXPECT_ERROR: expected enum
+fn main() { let x = .Foo }

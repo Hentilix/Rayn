@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch
+fn main() { let b: u8 = 1 }

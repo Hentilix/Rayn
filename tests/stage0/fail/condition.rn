@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch
+fn main() { if 1 {} }

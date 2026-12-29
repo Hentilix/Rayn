@@ -1,0 +1,44 @@
+struct Table { rows: Vec[Vec[i64]] }
+enum Data { Empty, Value(Table) }
+struct Tree { children: Vec[Tree], value: i64 }
+
+fn modify(v: Vec[i64]) {
+    var copy = v
+    copy[0] = 99
+    assert(copy[0] == 99, "copy writable")
+}
+
+fn main() {
+    var a = Vec[i64].new()
+    a.push(7)
+    let b = a
+    modify(b)
+    assert(b[0] == 7, "parameter alias")
+    a[0] = 8
+    assert(b[0] == 7, "immutable snapshot")
+    var rows = Vec[Vec[i64]].new()
+    rows.push(b)
+    rows[0].set(0, 9)
+    assert(b[0] == 7, "nested push")
+    rows.set(0, b)
+    rows[0][0] = 10
+    assert(b[0] == 7, "nested set")
+    let table = Table { rows: rows }
+    var other = table
+    other.rows[0][0] = 11
+    assert(table.rows[0][0] == 10, "struct copy")
+    other = table
+    other.rows[0][0] = 12
+    assert(table.rows[0][0] == 10, "assignment copy")
+    let data: Data = .Value(Table { rows: rows })
+    rows[0][0] = 13
+    match data {
+        .Value(t) => assert(t.rows[0][0] == 10, "enum copy")
+        .Empty => panic("wrong tag")
+    }
+    var tree = Tree { children: Vec.new(), value: 1 }
+    tree.children.push(tree)
+    let saved = tree
+    tree.children[0].value = 2
+    assert(saved.children[0].value == 1, "recursive copy")
+}

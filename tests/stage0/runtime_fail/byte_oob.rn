@@ -1,0 +1,2 @@
+// EXPECT_ERROR: bounds
+fn main() { let b = "a".byte_at(-1) }

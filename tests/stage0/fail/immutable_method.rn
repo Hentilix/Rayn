@@ -1,0 +1,4 @@
+// EXPECT_ERROR: immutable
+struct S { x: i64 }
+impl S { fn f(mut self) {} }
+fn main() { let s = S { x: 0 }; s.f() }

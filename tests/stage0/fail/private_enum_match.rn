@@ -1,0 +1,8 @@
+// EXPECT_ERROR: private member 'Secret'
+use sub.hidden
+fn main() {
+    match hidden.make() {
+        .Secret(n) => println(i64_to_str(n))
+        _ => {}
+    }
+}

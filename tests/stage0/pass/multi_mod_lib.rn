@@ -1,0 +1,6 @@
+use sub.helper.{twice}
+pub struct Value { pub n: i64, hidden: bool }
+impl Value {
+    pub fn read(self) -> i64 { twice(self.n) }
+}
+pub fn make() -> Value { Value { hidden: false, n: 7 } }

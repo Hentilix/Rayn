@@ -1,0 +1,17 @@
+fn assign(b: bool) -> i64 {
+    var n = 0
+    n = if b { return 1 } else { return 2 }
+}
+fn compound(b: bool) -> i64 {
+    var n = 0
+    n /= if b { return 3 } else { return 4 }
+}
+fn indexed(b: bool) -> i64 {
+    var rows = Vec[Vec[i64]].new()
+    rows[if b { return 5 } else { return 6 }][0] += 1
+}
+fn main() {
+    assert(assign(true) == 1 && assign(false) == 2, "assignment")
+    assert(compound(true) == 3 && compound(false) == 4, "compound")
+    assert(indexed(true) == 5 && indexed(false) == 6, "index")
+}

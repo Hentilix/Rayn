@@ -1,0 +1,74 @@
+use sub.lexer.{Token, lex}
+
+enum Node { Literal(i64), Binary(Token, i64, i64) }
+struct Parser { tokens: Vec[Token], pos: i64, nodes: Vec[Node] }
+
+impl Parser {
+    fn advance(mut self) -> Token {
+        let t = self.tokens[self.pos]
+        self.pos += 1
+        t
+    }
+
+    fn add(mut self, node: Node) -> i64 {
+        self.nodes.push(node)
+        self.nodes.len() - 1
+    }
+
+    fn parse(mut self, min: i64) -> i64 {
+        var left = match self.advance() {
+            .Num(n) => self.add(.Literal(n))
+            .Open => {
+                let id = self.parse(1)
+                match self.advance() { .Close => {}, _ => panic("missing )") }
+                id
+            }
+            _ => panic("expected number or (")
+        }
+        while true {
+            let op = self.tokens[self.pos]
+            let precedence = match op {
+                .Plus => 1
+                .Minus => 1
+                .Star => 2
+                .Slash => 2
+                _ => break
+            }
+            if precedence < min { break }
+            self.advance()
+            let right = self.parse(precedence + 1)
+            left = self.add(.Binary(op, left, right))
+        }
+        left
+    }
+
+    fn eval(self, id: i64) -> i64 {
+        match self.nodes[id] {
+            .Literal(n) => n
+            .Binary(op, l, r) => {
+                let a = self.eval(l)
+                let b = self.eval(r)
+                match op {
+                    .Plus => a + b
+                    .Minus => a - b
+                    .Star => a * b
+                    .Slash => a / b
+                    _ => panic("expected operator")
+                }
+            }
+        }
+    }
+}
+
+fn evaluate(src: str) -> i64 {
+    var p = Parser { tokens: lex(src), pos: 0, nodes: Vec.new() }
+    let root = p.parse(1)
+    match p.advance() { .End => {}, _ => panic("trailing input") }
+    p.eval(root)
+}
+
+fn main() {
+    assert(evaluate("12 + 6 * (14 - 4) / 2") == 42, "precedence")
+    assert(evaluate("80 / 4 / 2 - 3 - 1") == 6, "associativity")
+    assert(evaluate("2*(3+4*(5-6))") == -2, "recursive parse")
+}

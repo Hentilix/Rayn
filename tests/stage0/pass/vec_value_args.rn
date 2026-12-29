@@ -1,0 +1,37 @@
+struct Table { rows: Vec[Vec[i64]] }
+enum Data { Value(Table) }
+
+fn update(a: Vec[i64], mut b: Vec[i64]) -> i64 {
+    b[0] = 2
+    a[0]
+}
+fn nested(a: Vec[Vec[i64]], mut b: Vec[Vec[i64]]) -> i64 {
+    b[0][0] = 3
+    a[0][0]
+}
+fn table(a: Table, mut b: Table) -> i64 {
+    b.rows[0][0] = 4
+    a.rows[0][0]
+}
+impl Table {
+    fn change(self, mut other: Table) -> i64 {
+        other.rows[0][0] = 5
+        self.rows[0][0]
+    }
+}
+fn edit(mut t: Table) -> i64 { t.rows[0][0] = 6; 0 }
+fn first(data: Data, i: i64) -> i64 {
+    match data { .Value(t) => t.rows[i][0] }
+}
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    assert(update(v, mut v) == 1 && v[0] == 2, "Vec value parameter")
+    var rows = Vec[Vec[i64]].new()
+    rows.push(v)
+    assert(nested(rows, mut rows) == 2 && rows[0][0] == 3, "nested Vec")
+    var t = Table { rows: rows }
+    assert(table(t, mut t) == 3 && t.rows[0][0] == 4, "struct parameter")
+    assert(t.change(mut t) == 4 && t.rows[0][0] == 5, "value receiver")
+    assert(first(.Value(t), edit(mut t)) == 5 && t.rows[0][0] == 6, "enum before next argument")
+}

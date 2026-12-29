@@ -1,0 +1,16 @@
+struct Point { x: i64, on: bool }
+impl Point {
+    fn new(x: i64) -> Point { Point { on: true, x: x } }
+    fn add(mut self, n: i64) { self.x += n }
+    fn value(self) -> i64 { if self.on { self.x } else { 0 } }
+}
+struct Store { v: Vec[Point], first: Point }
+fn update(mut p: Point) { p.add(3) }
+fn main() {
+    var s = Store { v: Vec.new(), first: Point.new(1) }
+    update(mut s.first)
+    s.v.push(s.first)
+    s.v[0].x = 8
+    update(mut s.v[0])
+    assert(s.v[0].value() == 11 && s.first.value() == 4, "nested")
+}

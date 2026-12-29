@@ -1,0 +1,17 @@
+fn add(b: bool) -> str {
+    match b {
+        true => "ok"
+        false => 2 + (if b { return "x" } else { return "y" })
+    }
+}
+fn bits(b: bool) -> str {
+    (if b { return "left" } else { return "right" }) << 1
+}
+fn compare(b: bool) -> str {
+    2 < (if b { return "a" } else { return "b" })
+}
+fn main() {
+    assert(add(true) == "ok" && add(false) == "y", "arithmetic RHS")
+    assert(bits(true) == "left" && bits(false) == "right", "bitwise LHS")
+    assert(compare(true) == "a" && compare(false) == "b", "comparison RHS")
+}

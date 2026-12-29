@@ -1,0 +1,3 @@
+// EXPECT_ERROR: private
+use sub.lib
+fn main() { let x = lib.make().x }

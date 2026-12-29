@@ -1,0 +1,13 @@
+fn move(mut rows: Vec[Vec[i64]]) -> i64 {
+    for i in 0..10 { rows.push(Vec.new()) }
+    return 3
+}
+fn append(mut row: Vec[i64], value: i64) { row.push(value) }
+fn main() {
+    var rows = Vec[Vec[i64]].new()
+    rows.push(Vec.new())
+    rows[0].push(move(mut rows))
+    assert(rows[0].len() == 1, "stale receiver")
+    append(mut rows[0], move(mut rows))
+    assert(rows[0].len() == 2, "stale mut argument")
+}

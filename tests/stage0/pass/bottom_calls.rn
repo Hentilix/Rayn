@@ -1,0 +1,31 @@
+fn branch(b: bool) -> i64 {
+    match b {
+        true => println(if b { return 1 } else { return 2 })
+        false => 3
+    }
+}
+
+fn sink(s: str) { panic("unexpected call") }
+fn nested(b: bool) -> i64 {
+    sink(i64_to_str(if b { return 4 } else { return 5 }))
+}
+
+fn index() -> i64 { panic("unexpected index") }
+fn receiver(b: bool) -> bool {
+    i64_to_str(if b { return true } else { return false }).byte_at(index())
+}
+
+enum Item { Pair(i64, bool) }
+fn consume(item: Item) { panic("unexpected constructor") }
+fn payload(b: bool) -> i64 {
+    consume(.Pair(1, if b { return 6 } else { return 7 }))
+}
+
+fn main() {
+    assert(branch(true) == 1 && branch(false) == 3, "match result")
+    assert(nested(true) == 4 && nested(false) == 5, "nested calls")
+    assert(receiver(true) && !receiver(false), "receiver before arguments")
+    assert(payload(true) == 6 && payload(false) == 7, "enum payload")
+    assert(!(false && receiver(exit(8))), "short circuit and")
+    assert(true || receiver(exit(9)), "short circuit or")
+}

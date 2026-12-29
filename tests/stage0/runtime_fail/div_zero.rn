@@ -1,0 +1,2 @@
+// EXPECT_ERROR: zero
+fn main() { let x = 2 / 0 }

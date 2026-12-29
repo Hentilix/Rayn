@@ -1,0 +1,37 @@
+struct Row { n: i64 }
+enum E { N(i64), End }
+fn main() {
+    var v = Vec[Row].new()
+    for i in 0..40 { v.push(Row { n: i }) }
+    var total = 0
+    for x in v {
+        if x.n == 0 { continue }
+        total += x.n
+    }
+    assert(total == 780 && v.pop().n == 39, "grow")
+    v.set(0, Row { n: 44 })
+    assert(v.get(0).n == 44, "set")
+    v.clear()
+    assert(v.len() == 0, "clear")
+    var nested: Vec[Vec[bool]] = Vec.new()
+    nested.push(Vec.new())
+    nested[0].push(true)
+    assert(nested[0][0], "nested bool")
+    var es = Vec[E].new()
+    es.push(.N(42))
+    match es[0] { .N(n) => assert(n == 42, "payload"), .End => panic("end") }
+    var buf = Vec[u8].new()
+    vec_push_str(mut buf, "abc\0defghi")
+    let s = str_from_bytes(buf)
+    buf[1] = b'X'
+    assert(s.byte_at(1) == b'b' && s.slice(1, 4) + "d" == "bc\0d", "str")
+    let p = "stage0 io.tmp"
+    assert(write_file(p, s) && file_exists(p) && read_file(p) == s, "io")
+    assert(remove_file(p) && !file_exists(p), "remove")
+    assert(args_len() == 3 && args_get(1) == "foo" && args_get(2) == "bar", "args")
+    assert(read_stdin() == "stdin\n", "stdin")
+    var args = Vec[str].new()
+    assert(exec("true", args) == 0, "exec")
+    args.push("abc")
+    assert(exec("test", args) == 0, "argv")
+}

@@ -1,0 +1,7 @@
+// EXPECT_ERROR: alias
+struct S { a: i64, b: i64 }
+fn f(mut x: i64, mut y: i64) {}
+fn main() {
+    var s = S { a: 1, b: 2 }
+    f(mut s.a, mut s.b)
+}

@@ -1,0 +1,7 @@
+// EXPECT_ERROR: expected enum
+struct S { n: i64 }
+fn main() {
+    let s = S { n: 1 }
+    let a = s
+    .n
+}

@@ -1,0 +1,25 @@
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+fn main() -> i64 {
+    assert(early(false) == 2, "returns")
+    var s = 0
+    for i in 0..10 {
+        if i == 5 { continue }
+        s += i
+    }
+    for j in 0..=10 { s += j }
+    while true {
+        s -= 1
+        if s == 90 { break }
+    }
+    let k = if s == 0 { 0 } else if s == 90 { fib(10) } else { -1 }
+    assert(k == 55, "loop")
+    return 0
+}
+
+fn early(b: bool) -> i64 {
+    if b { return 1 } else { return 2 }
+    println("unreachable")
+}

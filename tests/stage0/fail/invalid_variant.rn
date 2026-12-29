@@ -1,0 +1,3 @@
+// EXPECT_ERROR: missing variant payload
+enum T { A(i64) }
+fn main() { let x: T = .A }

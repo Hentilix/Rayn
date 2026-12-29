@@ -1,0 +1,2 @@
+// EXPECT_ERROR: zero
+fn main() { let n = b'x' % b'\0' }

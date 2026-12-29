@@ -1,0 +1,6 @@
+use multi_mod_lib.{Value, make}
+use sub.helper
+fn main() {
+    let v: Value = make()
+    assert(v.read() == helper.twice(v.n), "module")
+}

@@ -1,0 +1,2 @@
+// EXPECT_ERROR: chained
+fn main() { let b = 1 < 2 < 3 }

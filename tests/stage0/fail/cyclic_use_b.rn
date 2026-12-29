@@ -1,0 +1,3 @@
+// EXPECT_ERROR: cyclic
+use cyclic_use_a
+fn main() {}

@@ -1,0 +1,2 @@
+// EXPECT_ERROR: cannot open file
+fn main() { read_file("does-not-exist.rn") }

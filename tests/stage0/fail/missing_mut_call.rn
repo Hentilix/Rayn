@@ -1,0 +1,3 @@
+// EXPECT_ERROR: mut argument
+fn f(mut x: i64) {}
+fn main() { var a = 0; f(a) }

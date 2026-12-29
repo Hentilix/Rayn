@@ -1,0 +1,22 @@
+struct Tree { children: Vec[Tree], flag: bool }
+struct Packed { a: bool, b: u8, c: i64, d: bool }
+enum Union { Nil, Data(bool, Packed, str, Vec[Tree]) }
+
+fn main() {
+    var tree = Tree { flag: false, children: Vec.new() }
+    tree.children.push(Tree { children: Vec.new(), flag: true })
+    var v = Vec[Union].new()
+    for i in 0..20 {
+        let p = Packed { a: true, b: u8.truncate(i), c: -i, d: false }
+        v.push(.Data(true, p, i64_to_str(i), tree.children))
+    }
+    for i in 0..v.len() {
+        match v[i] {
+            .Nil => panic("tag")
+            .Data(ok, p, s, xs) => {
+                assert(ok && p.a && !p.d && xs[0].flag, "bool layout")
+                assert(i64.from(p.b) == i && p.c == -i && s == i64_to_str(i), "alignment")
+            }
+        }
+    }
+}

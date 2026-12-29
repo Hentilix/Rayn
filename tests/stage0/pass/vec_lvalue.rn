@@ -1,0 +1,24 @@
+fn expand(mut a: Vec[i64]) -> i64 {
+    for i in 0..20 { a.push(i) }
+    return 99
+}
+fn index(mut count: i64) -> i64 { count += 1; return 0 }
+fn replace(mut rows: Vec[Vec[i64]]) -> i64 {
+    var v = Vec[i64].new()
+    v.push(42)
+    rows[0] = v
+    return 5
+}
+fn main() {
+    var a = Vec[i64].new()
+    a.push(1)
+    a[0] = expand(mut a)
+    assert(a[0] == 99, "stale address after grow")
+    var count = 0
+    a[index(mut count)] += expand(mut a)
+    assert(count == 1 && a[0] == 198, "compound index evaluated once")
+    var rows = Vec[Vec[i64]].new()
+    rows.push(a)
+    rows[0][index(mut count)] = replace(mut rows)
+    assert(count == 2 && rows[0][0] == 5, "nested address")
+}

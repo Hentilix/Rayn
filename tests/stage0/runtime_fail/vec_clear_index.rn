@@ -1,0 +1,7 @@
+// EXPECT_ERROR: index out of bounds
+fn clear(mut a: Vec[i64]) -> i64 { a.clear(); return 0 }
+fn main() {
+    var a = Vec[i64].new()
+    a.push(1)
+    a[clear(mut a)] = 23
+}

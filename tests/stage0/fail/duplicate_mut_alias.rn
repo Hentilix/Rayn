@@ -1,0 +1,3 @@
+// EXPECT_ERROR: alias
+fn swap(mut x: i64, mut y: i64) { let z = x; x = y; y = z }
+fn main() { var a = 0; swap(mut a, mut a) }

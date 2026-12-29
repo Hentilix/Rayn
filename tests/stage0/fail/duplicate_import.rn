@@ -1,0 +1,4 @@
+// EXPECT_ERROR: duplicate import
+use sub.lib.{S}
+use sub.lib.{S}
+fn main() {}

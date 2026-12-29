@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch: expected bool, got str
+fn main() { let n = exit(1) || "bad" }

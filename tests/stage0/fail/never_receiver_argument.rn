@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch: expected i64, got bool
+fn main() { i64_to_str(panic("stop")).byte_at(false) }

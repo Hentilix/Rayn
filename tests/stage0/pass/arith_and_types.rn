@@ -1,0 +1,12 @@
+fn main() {
+    let skipped = false && panic("unexpected RHS")
+    assert(!skipped && (true || exit(1)), "never on RHS")
+    let a = 2 + 3 *
+        4
+    assert(a & 1 == 0 && a == 14, "precedence")
+    assert((~0 ^ -1) | 8 >> 2 == 2, "bits")
+    assert(!(false && 2 / 0 == 1) && (true || 1 % 0 == 0), "lazy")
+    assert(i64.from(b'A') == 65 && u8.truncate(266) == b'\n', "bytes")
+    assert(b'\xff' > b'A' && b'\x08' / b'\x02' == b'\x04', "unsigned")
+    assert("中\0\"\\".len() == 6, "literal")
+}

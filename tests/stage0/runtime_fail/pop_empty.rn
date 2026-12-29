@@ -1,0 +1,2 @@
+// EXPECT_ERROR: bounds
+fn main() { var v = Vec[i64].new(); v.pop() }

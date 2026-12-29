@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch: expected str, got i64
+fn main() { assert(panic("stop"), 42) }

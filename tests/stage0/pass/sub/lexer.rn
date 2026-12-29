@@ -1,0 +1,34 @@
+pub enum Token { Num(i64), Plus, Minus, Star, Slash, Open, Close, End }
+
+fn digit(c: u8) -> bool { c >= b'0' && c <= b'9' }
+
+pub fn lex(src: str) -> Vec[Token] {
+    var tokens: Vec[Token] = Vec.new()
+    var i = 0
+    while i < src.len() {
+        let c = src.byte_at(i)
+        if digit(c) {
+            var n = 0
+            while i < src.len() && digit(src.byte_at(i)) {
+                n = n * 10 + i64.from(src.byte_at(i)) - i64.from(b'0')
+                i += 1
+            }
+            tokens.push(.Num(n))
+            continue
+        }
+        i += 1
+        let op: Token = match c {
+            b' ' => continue
+            b'+' => .Plus
+            b'-' => .Minus
+            b'*' => .Star
+            b'/' => .Slash
+            b'(' => .Open
+            b')' => .Close
+            _ => panic("invalid token")
+        }
+        tokens.push(op)
+    }
+    tokens.push(.End)
+    tokens
+}

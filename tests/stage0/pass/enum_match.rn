@@ -1,0 +1,32 @@
+enum Flag { Yes, No }
+enum Item { Empty, Pair(bool, str, i64) }
+struct Box { f: Flag }
+fn yes() -> Flag { return .Yes }
+fn get(i: Item) -> i64 {
+    let x = match i {
+        .Empty => return 0,
+        .Pair(b, s, n) => if b && s == "ok" { n } else { -1 }
+    }
+    x
+}
+fn main() {
+    check_marker()
+    var f: Flag = .No
+    f = .Yes
+    let b = Box { f: .Yes }
+    assert(f == .Yes && b.f == yes() && get(.Empty) == 0, "variant")
+    assert(get(.Pair(true, "ok", 42)) == 42, "tuple")
+    let a = match "a" { "b" => 0, "a" => 1, _ => 2 }
+    let c = match b'x' { b'x' => 3, _ => 0 }
+    match a + c { 4 => {}, _ => panic("match") }
+}
+
+struct Unit {}
+enum Marker { None, Some(Unit) }
+fn check_marker() {
+    var m: Marker = .None
+    assert(m == .None, "empty")
+    m = .Some(Unit {})
+    assert(.None != m, "some")
+    match m { .None => panic("missing marker"), .Some(_) => {} }
+}

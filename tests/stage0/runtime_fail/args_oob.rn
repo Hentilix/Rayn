@@ -1,0 +1,2 @@
+// EXPECT_ERROR: argument index out of bounds
+fn main() { args_get(args_len()) }

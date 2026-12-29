@@ -1,0 +1,3 @@
+// EXPECT_ERROR: unknown type
+struct Bad { x: void }
+fn main() {}

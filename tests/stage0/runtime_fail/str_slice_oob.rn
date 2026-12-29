@@ -1,0 +1,2 @@
+// EXPECT_ERROR: bounds
+fn main() { let s = "abc".slice(3, 1) }

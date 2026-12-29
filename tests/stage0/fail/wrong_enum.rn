@@ -1,0 +1,4 @@
+// EXPECT_ERROR: type mismatch
+enum A { Yes }
+enum B { Yes }
+fn main() { let a: A = B.Yes }

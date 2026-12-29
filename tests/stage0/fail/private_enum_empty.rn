@@ -1,0 +1,3 @@
+// EXPECT_ERROR: private member 'Empty'
+use sub.hidden
+fn main() { hidden.take(.Empty) }

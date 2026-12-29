@@ -1,0 +1,3 @@
+// EXPECT_ERROR: recursive
+enum E { V(E) }
+fn main() {}
