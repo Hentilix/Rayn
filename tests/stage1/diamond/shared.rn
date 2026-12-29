@@ -1,0 +1,1 @@
+pub struct Shared { pub n: i64 }

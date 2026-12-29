@@ -1,0 +1,3 @@
+use a
+use b
+fn main() { assert(b.read(a.make()) == 42, "shared type identity") }

@@ -1,0 +1,758 @@
+use diag.{diagnostic}
+use ast.{Program, NodeKind, precedence}
+
+struct Checker { locals: i64, current: i64, loops: i64 }
+
+fn scalar(mut p: Program, k: NodeKind, s: str, ir: str, size: i64) -> i64 {
+    let t = p.add(k, 0, 1, 1, s)
+    p.nodes[t].ir = ir
+    p.nodes[t].size = size
+    p.nodes[t].align = if size > 8 { 8 } else { size }
+    t
+}
+
+fn vector(mut p: Program, elem: i64) -> i64 {
+    for t in p.vectors {
+        if p.nodes[t].a == elem { return t }
+    }
+    let t = scalar(mut p, .Vector, "Vec[" + p.nodes[elem].s + "]", "%rn.vec", 24)
+    p.nodes[t].a = elem
+    p.nodes[t].copy_fn = "@copy" + i64_to_str(t)
+    p.vectors.push(t)
+    t
+}
+
+fn lookup(mut p: Program, list: i64, s: str) -> i64 {
+    var x = list
+    while x >= 0 {
+        if p.nodes[x].s == s { return x }
+        x = p.nodes[x].next
+    }
+    -1
+}
+
+fn distinct(mut p: Program, list: i64, x: i64) {
+    if lookup(mut p, list, p.nodes[x].s) != x { panic(p.error(x, "duplicate '" + p.nodes[x].s + "'")) }
+}
+
+fn visible(mut p: Program, ref: i64, def: i64) -> i64 {
+    if def < 0 { panic(p.error(ref, "unknown member '" + p.nodes[ref].s + "'")) }
+    if p.nodes[def].file != p.nodes[ref].file && !p.nodes[def].visible {
+        panic(p.error(ref, "private member '" + p.nodes[ref].s + "'"))
+    }
+    def
+}
+
+fn exported(mut p: Program, m: i64, ref: i64) -> i64 {
+    var d = p.modules[m].items
+    while d >= 0 {
+        let n = p.nodes[d]
+        if n.k != .Use && n.k != .Impl && n.s == p.nodes[ref].s { return visible(mut p, ref, d) }
+        d = n.next
+    }
+    panic(p.error(ref, "unknown export '" + p.nodes[ref].s + "'"))
+}
+
+fn global(mut p: Program, m: i64, s: str) -> i64 {
+    var d = p.modules[m].items
+    while d >= 0 {
+        let n = p.nodes[d]
+        if n.k == .Use && n.list >= 0 {
+            let i = lookup(mut p, n.list, s)
+            if i >= 0 { return p.nodes[i].sym }
+        } else if n.k != .Impl && n.s == s { return d }
+        d = n.next
+    }
+    -1
+}
+
+fn aggregate(mut p: Program, t: i64) -> bool {
+    t >= 0 && (p.nodes[t].k == .Struct || p.nodes[t].k == .Enum)
+}
+
+fn resolve(mut p: Program, ref: i64) -> i64 {
+    let n = p.nodes[ref]
+    var t = -1
+    if n.a >= 0 {
+        let m = global(mut p, n.file, p.nodes[n.a].s)
+        if m < 0 || p.nodes[m].k != .Use { panic(p.error(ref, "expected module")) }
+        t = exported(mut p, p.nodes[m].module, ref)
+    } else if n.s == "Vec" && n.b >= 0 {
+        t = vector(mut p, resolve(mut p, n.b))
+    } else {
+        t = match n.s {
+            "i64" => p.integer, "u8" => p.byte, "str" => p.string, "bool" => p.boolean,
+            _ => global(mut p, n.file, n.s)
+        }
+    }
+    if !aggregate(mut p, t) && t != p.integer && t != p.byte && t != p.boolean &&
+        t != p.string && (t < 0 || p.nodes[t].k != .Vector) {
+        panic(p.error(ref, "unknown type '" + n.s + "'"))
+    }
+    p.nodes[ref].ty = t
+    t
+}
+
+fn round_up(n: i64, align: i64) -> i64 { (n + align - 1) / align * align }
+
+fn layout(mut p: Program, t: i64) {
+    if !aggregate(mut p, t) || p.nodes[t].state == 2 { return }
+    let n = p.nodes[t]
+    if n.state == 1 { panic(p.error(t, "recursive value type '" + n.s + "'")) }
+    p.nodes[t].state = 1
+    let record = n.k == .Struct
+    var align = if record { 1 } else { 8 }
+    var size = 0
+    var index = 0
+    var f = n.list
+    while f >= 0 {
+        distinct(mut p, n.list, f)
+        p.nodes[f].index = index
+        p.nodes[f].owner = t
+        index += 1
+        var part = if record { p.nodes[f].a } else { p.nodes[f].list }
+        var offset = if record { size } else { 0 }
+        var ir = "{ "
+        if !record {
+            p.nodes[f].ty = t
+            if part >= 0 { p.nodes[t].payload = true }
+        }
+        while part >= 0 {
+            let u = resolve(mut p, part)
+            layout(mut p, u)
+            let ty = p.nodes[u]
+            if ty.copy_fn != "" { p.nodes[t].copy_fn = "@copy" + i64_to_str(t) }
+            offset = round_up(offset, ty.align) + ty.size
+            if record {
+                p.nodes[f].ty = u
+                if ty.align > align { align = ty.align }
+            } else {
+                if part != p.nodes[f].list { ir += ", " }
+                ir += p.memtype(u)
+            }
+            part = p.nodes[part].next
+        }
+        if !record { p.nodes[f].ir = ir + " }" }
+        if offset > size { size = offset }
+        f = p.nodes[f].next
+    }
+    p.nodes[t].align = align
+    p.nodes[t].size = round_up(size, align)
+    if !record { p.nodes[t].size += 8 }
+    p.nodes[t].state = 2
+}
+
+fn method(mut p: Program, t: i64, s: str) -> i64 {
+    var d = p.modules[p.nodes[t].file].items
+    while d >= 0 {
+        let n = p.nodes[d]
+        if n.k == .Impl && n.s == p.nodes[t].s {
+            let f = lookup(mut p, n.list, s)
+            if f >= 0 { return f }
+        }
+        d = n.next
+    }
+    -1
+}
+
+fn signature(mut p: Program, f: i64, owner: i64) {
+    let n = p.nodes[f]
+    p.nodes[f].owner = owner
+    p.nodes[f].ir = "@m" + i64_to_str(n.file) + "_f" + i64_to_str(f)
+    p.nodes[f].ty = p.unit
+    if n.a >= 0 && (p.nodes[n.a].a >= 0 || p.nodes[n.a].s != "void") {
+        p.nodes[f].ty = resolve(mut p, n.a)
+    }
+    var i = n.list
+    while i >= 0 {
+        distinct(mut p, n.list, i)
+        let a = p.nodes[i].a
+        p.nodes[i].ty = if a < 0 { owner } else { resolve(mut p, a) }
+        i = p.nodes[i].next
+    }
+}
+
+fn declare(mut p: Program) {
+    p.integer = scalar(mut p, .Int, "i64", "i64", 8)
+    p.byte = scalar(mut p, .Byte, "u8", "i8", 1)
+    p.boolean = scalar(mut p, .Bool, "bool", "i1", 1)
+    p.string = scalar(mut p, .Str, "str", "%rn.str", 16)
+    p.unit = scalar(mut p, .Void, "void", "void", 0)
+    p.never = scalar(mut p, .Never, "never", "void", 0)
+    for m in 0..p.modules.len() {
+        var d = p.modules[m].items
+        while d >= 0 {
+            let n = p.nodes[d]
+            if n.k == .Use && n.list >= 0 {
+                var i = n.list
+                while i >= 0 {
+                    let s = p.nodes[i].s
+                    p.nodes[i].sym = exported(mut p, n.module, i)
+                    distinct(mut p, n.list, i)
+                    var prev = p.modules[m].items
+                    while prev != d {
+                        if p.nodes[prev].k == .Use && lookup(mut p, p.nodes[prev].list, s) >= 0 {
+                            panic(p.error(i, "duplicate import"))
+                        }
+                        prev = p.nodes[prev].next
+                    }
+                    if global(mut p, m, s) != p.nodes[i].sym { panic(p.error(i, "duplicate import")) }
+                    i = p.nodes[i].next
+                }
+            } else if n.k != .Impl && global(mut p, m, n.s) != d {
+                panic(p.error(d, "duplicate '" + n.s + "'"))
+            }
+            if aggregate(mut p, d) { p.nodes[d].ir = "%t" + i64_to_str(d) }
+            d = n.next
+        }
+    }
+    for t in p.types { layout(mut p, t) }
+    for m in 0..p.modules.len() {
+        var d = p.modules[m].items
+        while d >= 0 {
+            let n = p.nodes[d]
+            if n.k == .Fn { signature(mut p, d, -1) }
+            if n.k == .Impl {
+                let t = global(mut p, m, n.s)
+                if !aggregate(mut p, t) || p.nodes[t].file != m { panic(p.error(d, "expected local type for impl")) }
+                var f = n.list
+                while f >= 0 {
+                    if method(mut p, t, p.nodes[f].s) != f { panic(p.error(f, "duplicate method")) }
+                    signature(mut p, f, t)
+                    f = p.nodes[f].next
+                }
+            }
+            d = n.next
+        }
+    }
+    let f = global(mut p, 0, "main")
+    if f < 0 || p.nodes[f].file != 0 || p.nodes[f].k != .Fn || p.nodes[f].list >= 0 ||
+        (p.nodes[f].ty != p.unit && p.nodes[f].ty != p.integer) {
+        panic(diagnostic(p.modules[0].path, 1, 1, "expected fn main() or fn main() -> i64"))
+    }
+    p.entry = f
+}
+
+fn builtin(mut p: Program, owner: i64, s: str, ret: i64, a: i64, b: i64, writable: bool) -> i64 {
+    let f = p.add(.Builtin, 0, 1, 1, s)
+    p.nodes[f].owner = owner
+    p.nodes[f].ty = ret
+    p.builtins.push(f)
+    if a >= 0 {
+        let first = p.add(.Param, 0, 1, 1, "")
+        p.nodes[f].list = first
+        p.nodes[first].ty = a
+        p.nodes[first].writable = writable
+        if b >= 0 {
+            let second = p.add(.Param, 0, 1, 1, "")
+            p.nodes[first].next = second
+            p.nodes[second].ty = b
+        }
+    }
+    f
+}
+
+fn primitives(mut p: Program) {
+    let bytes = vector(mut p, p.byte)
+    let strings = vector(mut p, p.string)
+    builtin(mut p, -1, "print", p.unit, p.string, -1, false)
+    builtin(mut p, -1, "println", p.unit, p.string, -1, false)
+    builtin(mut p, -1, "eprintln", p.unit, p.string, -1, false)
+    builtin(mut p, -1, "read_stdin", p.string, -1, -1, false)
+    builtin(mut p, -1, "args_len", p.integer, -1, -1, false)
+    builtin(mut p, -1, "args_get", p.string, p.integer, -1, false)
+    builtin(mut p, -1, "get_env", p.string, p.string, -1, false)
+    builtin(mut p, -1, "has_env", p.boolean, p.string, -1, false)
+    builtin(mut p, -1, "mktemp_dir", p.string, p.string, -1, false)
+    builtin(mut p, -1, "get_pid", p.integer, -1, -1, false)
+    builtin(mut p, -1, "read_link", p.string, p.string, -1, false)
+    builtin(mut p, -1, "same_inode", p.boolean, p.string, p.string, false)
+    builtin(mut p, -1, "file_exists", p.boolean, p.string, -1, false)
+    builtin(mut p, -1, "read_file", p.string, p.string, -1, false)
+    builtin(mut p, -1, "write_file", p.boolean, p.string, p.string, false)
+    builtin(mut p, -1, "remove_file", p.boolean, p.string, -1, false)
+    builtin(mut p, -1, "remove_dir", p.boolean, p.string, -1, false)
+    builtin(mut p, -1, "exec", p.integer, p.string, strings, false)
+    builtin(mut p, -1, "i64_to_str", p.string, p.integer, -1, false)
+    builtin(mut p, -1, "str_from_bytes", p.string, bytes, -1, false)
+    builtin(mut p, -1, "vec_push_str", p.unit, bytes, p.string, true)
+    builtin(mut p, -1, "panic", p.never, p.string, -1, false)
+    builtin(mut p, -1, "exit", p.never, p.integer, -1, false)
+    builtin(mut p, -1, "assert", p.unit, p.boolean, p.string, false)
+    builtin(mut p, p.integer, "from", p.integer, p.byte, -1, false)
+    builtin(mut p, p.byte, "truncate", p.byte, p.integer, -1, false)
+    builtin(mut p, p.string, "len", p.integer, -1, -1, false)
+    builtin(mut p, p.string, "byte_at", p.byte, p.integer, -1, false)
+    builtin(mut p, p.string, "slice", p.string, p.integer, p.integer, false)
+}
+
+fn primitive(mut p: Program, owner: i64, s: str) -> i64 {
+    for f in p.builtins {
+        if p.nodes[f].owner == owner && p.nodes[f].s == s { return f }
+    }
+    if owner < 0 || p.nodes[owner].k != .Vector { return -1 }
+    let e = p.nodes[owner].a
+    match s {
+        "new" => builtin(mut p, owner, s, owner, -1, -1, false)
+        "len" => builtin(mut p, owner, s, p.integer, -1, -1, false)
+        "push" => builtin(mut p, owner, s, p.unit, e, -1, false)
+        "pop" => builtin(mut p, owner, s, e, -1, -1, false)
+        "get" => builtin(mut p, owner, s, e, p.integer, -1, false)
+        "set" => builtin(mut p, owner, s, p.unit, p.integer, e, false)
+        "clear" => builtin(mut p, owner, s, p.unit, -1, -1, false)
+        _ => -1
+    }
+}
+
+fn writable(mut p: Program, x: i64) {
+    let base = p.nodes[x].base
+    if base < 0 || !p.nodes[base].writable { panic(p.error(x, "immutable or non-addressable target")) }
+}
+
+fn variant(mut p: Program, x: i64, t: i64) -> i64 {
+    let s = p.nodes[x].s
+    if t < 0 || p.nodes[t].k != .Enum { panic(p.error(x, "expected enum type for ." + s)) }
+    visible(mut p, x, t)
+    let v = lookup(mut p, p.nodes[t].list, s)
+    if v < 0 { panic(p.error(x, "unknown variant '" + s + "'")) }
+    v
+}
+
+fn unify(mut p: Program, x: i64, a: i64, b: i64) -> i64 {
+    if a < 0 || a == p.never { return b }
+    if b != p.never && a != b {
+        panic(p.error(x, "type mismatch: expected " + p.nodes[a].s + ", got " + p.nodes[b].s))
+    }
+    a
+}
+
+fn numeric(mut p: Program, t: i64) -> bool { t == p.integer || t == p.byte }
+
+fn unit_variant(mut p: Program, sym: i64) -> bool {
+    sym >= 0 && p.nodes[sym].k == .Variant && p.nodes[sym].list < 0
+}
+
+fn literal(mut p: Program, x: i64) -> i64 {
+    let s = p.nodes[x].s
+    if s == "\"" { return p.string }
+    if s == "'" {
+        p.nodes[x].ir = i64_to_str(i64.from(p.nodes[x].ir.byte_at(0)))
+        return p.byte
+    }
+    if s == "true" || s == "false" {
+        p.nodes[x].ir = s
+        return p.boolean
+    }
+    let hex = s.len() >= 2 && s.slice(0, 2) == "0x"
+    let radix = if hex { 16 } else { 10 }
+    let start = if hex { 2 } else { 0 }
+    if start == s.len() { panic(p.error(x, "invalid i64 literal")) }
+    var n = 0
+    for i in start..s.len() {
+        let c = i64.from(s.byte_at(i))
+        var d = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if (c | 32) >= 97 && (c | 32) <= 102 { d = (c | 32) - 87 }
+        if d < 0 || d >= radix || n > (9223372036854775807 - d) / radix {
+            panic(p.error(x, "invalid i64 literal"))
+        }
+        n = n * radix + d
+    }
+    p.nodes[x].ir = i64_to_str(n)
+    p.integer
+}
+
+impl Checker {
+    fn local(mut self, mut p: Program, s: str) -> i64 {
+        var v = self.locals
+        while v >= 0 {
+            if p.nodes[v].s == s { return v }
+            v = p.nodes[v].scope
+        }
+        -1
+    }
+    fn bind(mut self, mut p: Program, x: i64, t: i64) {
+        p.nodes[x].ty = t
+        p.nodes[x].scope = self.locals
+        self.locals = x
+    }
+    fn value(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let hint = if want == p.unit || want == p.never { -1 } else { want }
+        let t = self.check(mut p, x, hint)
+        if t == p.unit { panic(p.error(x, "expected value")) }
+        t
+    }
+    fn prefix(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let n = p.nodes[x]
+        if n.k == .Type { return resolve(mut p, x) }
+        if n.k == .Name && self.local(mut p, n.s) < 0 {
+            if n.s == "Vec" {
+                if want < 0 || p.nodes[want].k != .Vector { panic(p.error(x, "expected Vec type")) }
+                return want
+            }
+            if n.s == "i64" { return p.integer }
+            if n.s == "u8" { return p.byte }
+            return global(mut p, n.file, n.s)
+        }
+        if n.k == .Dot && n.a >= 0 && p.nodes[n.a].k == .Name {
+            let m = self.prefix(mut p, n.a, -1)
+            if m >= 0 && p.nodes[m].k == .Use { return exported(mut p, p.nodes[m].module, x) }
+        }
+        -1
+    }
+
+    fn call(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let n = p.nodes[x]
+        let callee = p.nodes[n.a]
+        let s = callee.s
+        var f = -1
+        var receiver = -1
+        if callee.k == .Name {
+            f = global(mut p, n.file, s)
+            if f < 0 { f = primitive(mut p, -1, s) }
+        } else if callee.k == .Dot {
+            let left = callee.a
+            let static = s == "from" || s == "truncate" || s == "new"
+            if left < 0 { f = variant(mut p, n.a, want) }
+            else {
+                var t = self.prefix(mut p, left, want)
+                if t >= 0 && p.nodes[t].k == .Use { f = exported(mut p, p.nodes[t].module, n.a) }
+                else if t >= 0 {
+                    if p.nodes[t].k == .Enum { f = lookup(mut p, p.nodes[t].list, s) }
+                    if f < 0 && aggregate(mut p, t) { f = visible(mut p, n.a, method(mut p, t, s)) }
+                    if f < 0 && static { f = primitive(mut p, t, s) }
+                } else {
+                    receiver = left
+                    t = self.value(mut p, left, -1)
+                    if t == p.never && p.nodes[left].k == .Call { t = p.nodes[p.nodes[left].sym].ty }
+                    if aggregate(mut p, t) { f = visible(mut p, n.a, method(mut p, t, s)) }
+                    else if !static { f = primitive(mut p, t, s) }
+                }
+            }
+        }
+        if f < 0 || (p.nodes[f].k != .Fn && p.nodes[f].k != .Builtin && p.nodes[f].k != .Variant) {
+            panic(p.error(n.a, "unknown function '" + s + "'"))
+        }
+        p.nodes[x].sym = f
+        p.nodes[x].b = receiver
+        var param = p.nodes[f].list
+        var borrow = -1
+        if p.nodes[f].k == .Fn {
+            let instance = param >= 0 && p.nodes[param].a < 0
+            if instance != (receiver >= 0) { panic(p.error(n.a, "invalid method receiver")) }
+            if instance {
+                if p.nodes[param].writable {
+                    writable(mut p, receiver)
+                    borrow = p.nodes[receiver].base
+                }
+                param = p.nodes[param].next
+            }
+        } else if receiver >= 0 && (s == "push" || s == "pop" || s == "set" || s == "clear") {
+            writable(mut p, receiver)
+        }
+        var stops = receiver >= 0 && p.nodes[receiver].ty == p.never
+        var i = n.list
+        while i >= 0 {
+            let arg = p.nodes[i]
+            if param < 0 { panic(p.error(i, "too many arguments")) }
+            if p.nodes[param].writable != arg.writable {
+                panic(p.error(i, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
+            }
+            if self.value(mut p, arg.a, p.nodes[param].ty) == p.never { stops = true }
+            if arg.writable {
+                writable(mut p, arg.a)
+                let base = p.nodes[arg.a].base
+                if borrow == base { panic(p.error(i, "mut alias with receiver")) }
+                var j = n.list
+                while j != i {
+                    if p.nodes[j].writable && p.nodes[p.nodes[j].a].base == base { panic(p.error(i, "duplicate mut alias")) }
+                    j = p.nodes[j].next
+                }
+            }
+            param = p.nodes[param].next
+            i = arg.next
+        }
+        if param >= 0 { panic(p.error(x, "missing argument")) }
+        if stops { p.never } else { p.nodes[f].ty }
+    }
+
+    fn binary(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        let cmp = precedence(n.s) == 3
+        if n.s == "&&" || n.s == "||" {
+            self.value(mut p, n.a, p.boolean)
+            self.value(mut p, n.b, p.boolean)
+            return p.boolean
+        }
+        var a = -1
+        var b = -1
+        if cmp && p.nodes[n.a].k == .Dot && p.nodes[n.a].a < 0 {
+            b = self.value(mut p, n.b, -1)
+            a = self.value(mut p, n.a, b)
+        } else {
+            a = self.value(mut p, n.a, -1)
+            b = self.value(mut p, n.b, a)
+        }
+        let t = unify(mut p, x, a, b)
+        if t == p.never { return t }
+        let tag_only = p.nodes[t].k == .Enum && (!p.nodes[t].payload ||
+            unit_variant(mut p, p.nodes[n.a].sym) || unit_variant(mut p, p.nodes[n.b].sym))
+        if numeric(mut p, t) || (t == p.string && n.s == "+") ||
+            ((n.s == "==" || n.s == "!=") && (t == p.string || t == p.boolean || tag_only)) {
+            if a == p.never || b == p.never { return p.never }
+            if cmp { return p.boolean }
+            return t
+        }
+        panic(p.error(x, "invalid operator '" + n.s + "' for " + p.nodes[t].s))
+    }
+
+    fn check_match(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let n = p.nodes[x]
+        let t = self.value(mut p, n.a, -1)
+        let tagged = p.nodes[t].k == .Enum
+        if !numeric(mut p, t) && t != p.string && t != p.boolean && !tagged { panic(p.error(x, "invalid match type")) }
+        var result = p.never
+        var wildcard = false
+        var yes = false
+        var no = false
+        var covered = 0
+        var arm = n.list
+        while arm >= 0 {
+            let save = self.locals
+            let pattern = p.nodes[arm].a
+            let pat = p.nodes[pattern]
+            if wildcard { panic(p.error(pattern, "unreachable pattern")) }
+            if pat.k == .Name && pat.s == "_" { wildcard = true }
+            else if tagged {
+                let tag = if pat.k == .Call { pat.a } else { pattern }
+                let left = p.nodes[tag].a
+                if p.nodes[tag].k != .Dot || (left >= 0 && self.prefix(mut p, left, -1) != t) {
+                    panic(p.error(tag, "expected enum pattern"))
+                }
+                let v = variant(mut p, tag, t)
+                p.nodes[arm].sym = v
+                var prev = n.list
+                while prev != arm {
+                    if p.nodes[prev].sym == v { panic(p.error(pattern, "duplicate variant pattern")) }
+                    prev = p.nodes[prev].next
+                }
+                covered += 1
+                var field = p.nodes[v].list
+                var arg = pat.list
+                while arg >= 0 {
+                    let id = p.nodes[arg].a
+                    if field < 0 || p.nodes[arg].writable || p.nodes[id].k != .Name {
+                        panic(p.error(arg, "invalid payload binding"))
+                    }
+                    if p.nodes[id].s != "_" {
+                        var i = self.locals
+                        while i != save {
+                            if p.nodes[i].s == p.nodes[id].s { panic(p.error(id, "duplicate binding")) }
+                            i = p.nodes[i].scope
+                        }
+                        self.bind(mut p, id, p.nodes[field].ty)
+                    }
+                    field = p.nodes[field].next
+                    arg = p.nodes[arg].next
+                }
+                if field >= 0 { panic(p.error(pattern, "missing payload binding")) }
+            } else {
+                if pat.k != .Literal && !(pat.k == .Unary && pat.s == "-" && p.nodes[pat.a].k == .Literal) {
+                    panic(p.error(pattern, "expected literal pattern"))
+                }
+                self.value(mut p, pattern, t)
+                yes = yes || pat.s == "true"
+                no = no || pat.s == "false"
+            }
+            var hint = want
+            if hint < 0 && result != p.never { hint = result }
+            var u = self.check(mut p, p.nodes[arm].b, hint)
+            if want == p.unit && u != p.never { u = p.unit }
+            result = unify(mut p, arm, result, u)
+            self.locals = save
+            arm = p.nodes[arm].next
+        }
+        if tagged {
+            var v = p.nodes[t].list
+            while v >= 0 { covered -= 1; v = p.nodes[v].next }
+        }
+        if n.list < 0 || (!wildcard && !(yes && no && t == p.boolean) && !(tagged && covered == 0)) {
+            panic(p.error(x, "non-exhaustive match"))
+        }
+        result
+    }
+
+    fn infer(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let n = p.nodes[x]
+        let a = n.a
+        let b = n.b
+        let save = self.locals
+        match n.k {
+            .Literal => literal(mut p, x)
+            .Name => {
+                let sym = self.local(mut p, n.s)
+                if sym < 0 { panic(p.error(x, "unknown variable '" + n.s + "'")) }
+                p.nodes[x].base = sym
+                p.nodes[x].sym = sym
+                p.nodes[sym].ty
+            }
+            .Dot => {
+                var t = if a < 0 { want } else { self.prefix(mut p, a, -1) }
+                var sym = -1
+                if a < 0 || t >= 0 {
+                    sym = variant(mut p, x, t)
+                    if p.nodes[sym].list >= 0 { panic(p.error(x, "missing variant payload")) }
+                } else {
+                    t = self.value(mut p, a, -1)
+                    if p.nodes[t].k != .Struct { panic(p.error(x, "expected struct")) }
+                    sym = visible(mut p, x, lookup(mut p, p.nodes[t].list, n.s))
+                    p.nodes[x].base = p.nodes[a].base
+                }
+                p.nodes[x].sym = sym
+                p.nodes[sym].ty
+            }
+            .Call => self.call(mut p, x, want)
+            .Init => {
+                let t = self.prefix(mut p, a, -1)
+                if t < 0 || p.nodes[t].k != .Struct { panic(p.error(a, "expected struct type")) }
+                var arg = n.list
+                while arg >= 0 {
+                    distinct(mut p, n.list, arg)
+                    let f = visible(mut p, arg, lookup(mut p, p.nodes[t].list, p.nodes[arg].s))
+                    p.nodes[arg].sym = f
+                    self.value(mut p, p.nodes[arg].a, p.nodes[f].ty)
+                    arg = p.nodes[arg].next
+                }
+                var f = p.nodes[t].list
+                while f >= 0 {
+                    if lookup(mut p, n.list, p.nodes[f].s) < 0 { panic(p.error(x, "missing field '" + p.nodes[f].s + "'")) }
+                    f = p.nodes[f].next
+                }
+                t
+            }
+            .Index => {
+                let t = self.value(mut p, a, -1)
+                if p.nodes[t].k != .Vector { panic(p.error(x, "expected Vec")) }
+                self.value(mut p, b, p.integer)
+                p.nodes[x].base = p.nodes[a].base
+                p.nodes[t].a
+            }
+            .Binary => self.binary(mut p, x)
+            .Unary => {
+                if n.s == "!" { self.value(mut p, a, p.boolean); return p.boolean }
+                if n.s == "-" && p.nodes[a].k == .Literal && p.nodes[a].s == "9223372036854775808" {
+                    p.nodes[a].ty = p.integer
+                    p.nodes[a].ir = p.nodes[a].s
+                    return p.integer
+                }
+                let t = self.value(mut p, a, -1)
+                if t != p.never && !numeric(mut p, t) { panic(p.error(x, "expected integer")) }
+                t
+            }
+            .Let => {
+                let t = self.value(mut p, a, if b < 0 { -1 } else { resolve(mut p, b) })
+                if t == p.never { panic(p.error(x, "binding has no value")) }
+                self.bind(mut p, x, t)
+                p.unit
+            }
+            .Assign => {
+                let t = self.value(mut p, a, -1)
+                writable(mut p, a)
+                let rhs = self.value(mut p, b, t)
+                if n.s != "=" && !numeric(mut p, t) && !(t == p.string && n.s == "+=") {
+                    panic(p.error(x, "invalid compound assignment"))
+                }
+                var i = a
+                while p.nodes[i].k == .Dot || p.nodes[i].k == .Index {
+                    if p.nodes[i].k == .Index && p.nodes[p.nodes[i].b].ty == p.never { return p.never }
+                    i = p.nodes[i].a
+                }
+                if rhs == p.never { p.never } else { p.unit }
+            }
+            .Return => {
+                let t = p.nodes[self.current].ty
+                if a >= 0 {
+                    if t == p.unit { panic(p.error(x, "unexpected return value")) }
+                    self.value(mut p, a, t)
+                } else if t != p.unit { panic(p.error(x, "missing return value")) }
+                p.never
+            }
+            .Break => self.control(mut p, x)
+            .Continue => self.control(mut p, x)
+            .While => self.loop(mut p, x)
+            .For => self.loop(mut p, x)
+            .If => {
+                self.value(mut p, a, p.boolean)
+                let u = self.check(mut p, b, if n.c < 0 { p.unit } else { want })
+                if n.c < 0 { return p.unit }
+                var hint = want
+                if want < 0 && u != p.never { hint = u }
+                let v = self.check(mut p, n.c, hint)
+                if want == p.unit && (u != p.never || v != p.never) { return p.unit }
+                unify(mut p, x, u, v)
+            }
+            .Match => self.check_match(mut p, x, want)
+            .Block => {
+                var result = p.unit
+                var i = n.list
+                while i >= 0 {
+                    let tail = p.nodes[i].next < 0 && !p.nodes[i].semi && result != p.never
+                    let t = self.check(mut p, i, if tail { want } else { p.unit })
+                    if result != p.never {
+                        result = if t == p.never || (tail && want != p.unit) { t } else { p.unit }
+                    }
+                    i = p.nodes[i].next
+                }
+                self.locals = save
+                result
+            }
+            _ => panic(p.error(x, "expected expression"))
+        }
+    }
+    fn control(mut self, mut p: Program, x: i64) -> i64 {
+        if self.loops == 0 { panic(p.error(x, p.nodes[x].s + " outside loop")) }
+        p.never
+    }
+    fn loop(mut self, mut p: Program, x: i64) -> i64 {
+        let n = p.nodes[x]
+        let save = self.locals
+        if n.k == .While { self.value(mut p, n.a, p.boolean) }
+        else if n.b >= 0 {
+            self.value(mut p, n.a, p.integer)
+            self.value(mut p, n.b, p.integer)
+            self.bind(mut p, x, p.integer)
+        } else {
+            let t = self.value(mut p, n.a, -1)
+            if p.nodes[t].k != .Vector { panic(p.error(x, "expected Vec or range")) }
+            self.bind(mut p, x, p.nodes[t].a)
+        }
+        self.loops += 1
+        self.check(mut p, n.c, p.unit)
+        self.loops -= 1
+        self.locals = save
+        p.unit
+    }
+    fn check(mut self, mut p: Program, x: i64, want: i64) -> i64 {
+        let t = self.infer(mut p, x, want)
+        if p.nodes[x].k != .Let && p.nodes[x].k != .For { p.nodes[x].ty = t }
+        if want >= 0 && want != p.unit && want != p.never {
+            if t == p.unit { panic(p.error(x, "missing return value or expression")) }
+            unify(mut p, x, want, t)
+        }
+        t
+    }
+}
+
+pub fn check_program(mut p: Program) {
+    declare(mut p)
+    primitives(mut p)
+    for f in p.functions {
+        var checker = Checker { locals: -1, current: f, loops: 0 }
+        var i = p.nodes[f].list
+        while i >= 0 {
+            checker.bind(mut p, i, p.nodes[i].ty)
+            i = p.nodes[i].next
+        }
+        checker.check(mut p, p.nodes[f].b, p.nodes[f].ty)
+    }
+}

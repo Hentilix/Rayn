@@ -3,13 +3,19 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
 flags="-std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L"
-clang $flags bootstrap/rayn0.c -o build/rayn0
+if [ -z "${RAYN_BIN:-}" ]; then
+    clang $flags bootstrap/rayn0.c -o build/rayn0
+    RAYN_BIN=$PWD/build/rayn0
+fi
+case "$RAYN_BIN" in
+    /*) r=$RAYN_BIN ;;
+    *) r=$PWD/$RAYN_BIN ;;
+esac
 clang $flags -c runtime/rayn_rt.c -o build/rayn_rt.o
 test "$(wc -l < runtime/rayn_rt.c)" -le 250
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-r=$PWD/build/rayn0
 tests=$PWD/tests/stage0
 cd "$tmp"
 for src in "$tests"/pass/*.rn; do
@@ -48,6 +54,7 @@ fn main() -> i64 {
     print("arg=")
     println(args_get(1))
     eprintln(i64_to_str(-9))
+    assert(write_file("run-path", args_get(0)), "record executable path")
     return 37
 }
 EOF
@@ -58,7 +65,13 @@ wait "$pid" || status=$?
 test "$status" = 37
 test "$(cat stdout)" = 'arg=x ; $PATH'
 test "$(cat err)" = -9
-test ! -e "/tmp/rayn0_run_$pid"
+run_path=$(cat run-path)
+test ! -e "$run_path"
+case "$run_path" in
+    "/tmp/rayn0_run_$pid") ;;
+    /tmp/rayn_??????/*) test ! -e "${run_path%/*}" ;;
+    *) echo "unexpected run path: $run_path" >&2; exit 1 ;;
+esac
 status=0
 "$r" check cli.rn -o unused 2>err || status=$?
 test "$status" = 2

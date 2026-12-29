@@ -1,0 +1,3 @@
+pub fn diagnostic(path: str, line: i64, col: i64, message: str) -> str {
+    path + ":" + i64_to_str(line) + ":" + i64_to_str(col) + ": error: " + message
+}

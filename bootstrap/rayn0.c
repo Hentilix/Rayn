@@ -649,10 +649,17 @@ static void primitives(void) {
     builtin(NULL, "read_stdin", string, NULL, NULL, false);
     builtin(NULL, "args_len", integer, NULL, NULL, false);
     builtin(NULL, "args_get", string, integer, NULL, false);
+    builtin(NULL, "get_env", string, string, NULL, false);
+    builtin(NULL, "has_env", boolean, string, NULL, false);
+    builtin(NULL, "mktemp_dir", string, string, NULL, false);
+    builtin(NULL, "get_pid", integer, NULL, NULL, false);
+    builtin(NULL, "read_link", string, string, NULL, false);
+    builtin(NULL, "same_inode", boolean, string, string, false);
     builtin(NULL, "file_exists", boolean, string, NULL, false);
     builtin(NULL, "read_file", string, string, NULL, false);
     builtin(NULL, "write_file", boolean, string, string, false);
     builtin(NULL, "remove_file", boolean, string, NULL, false);
+    builtin(NULL, "remove_dir", boolean, string, NULL, false);
     builtin(NULL, "exec", integer, string, vec(string), false);
     builtin(NULL, "i64_to_str", string, integer, NULL, false);
     builtin(NULL, "str_from_bytes", string, vec(byte), NULL, false);
@@ -1584,10 +1591,17 @@ static void irgen(void) {
           "declare void @rn_read_stdin(ptr)\n"
           "declare i64 @rn_args_len()\n"
           "declare void @rn_args_get(i64, ptr)\n"
+          "declare void @rn_get_env(ptr, i64, ptr)\n"
+          "declare i64 @rn_has_env(ptr, i64)\n"
+          "declare void @rn_mktemp_dir(ptr, i64, ptr)\n"
+          "declare i64 @rn_get_pid()\n"
+          "declare void @rn_read_link(ptr, i64, ptr)\n"
+          "declare i64 @rn_same_inode(ptr, i64, ptr, i64)\n"
           "declare i64 @rn_file_exists(ptr, i64)\n"
           "declare void @rn_read_file(ptr, i64, ptr)\n"
           "declare i64 @rn_write_file(ptr, i64, ptr, i64)\n"
           "declare i64 @rn_remove_file(ptr, i64)\n"
+          "declare i64 @rn_remove_dir(ptr, i64)\n"
           "declare i64 @rn_exec(ptr, i64, ptr)\n", out);
     for (Module *m = modules; m; m = m->next) EACH(d, m->items) {
         if (d->k == STRUCT) {

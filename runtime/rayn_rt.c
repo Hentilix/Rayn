@@ -1,9 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -83,6 +85,43 @@ static char *cstring(const uint8_t *s, int64_t len) {
     p[len] = 0;
     return p;
 }
+void rn_get_env(const uint8_t *k, int64_t kl, RnStr *out) {
+    char *key = cstring(k, kl);
+    const char *value = getenv(key);
+    free(key);
+    *out = (RnStr){(const uint8_t *)value, value ? (int64_t)strlen(value) : 0};
+}
+int64_t rn_has_env(const uint8_t *k, int64_t kl) {
+    char *key = cstring(k, kl);
+    int present = getenv(key) != NULL;
+    free(key);
+    return present;
+}
+void rn_mktemp_dir(const uint8_t *prefix, int64_t pl, RnStr *out) {
+    char *path = cstring(prefix, pl);
+    if (!mkdtemp(path)) FAIL("cannot create temporary directory");
+    *out = (RnStr){(const uint8_t *)path, pl};
+}
+int64_t rn_get_pid(void) { return (int64_t)getpid(); }
+int64_t rn_same_inode(const uint8_t *a, int64_t al, const uint8_t *b, int64_t bl) {
+    char *x = cstring(a, al), *y = cstring(b, bl);
+    struct stat first, second;
+    int same = !stat(x, &first) && !stat(y, &second) &&
+        first.st_dev == second.st_dev && first.st_ino == second.st_ino;
+    free(x);
+    free(y);
+    return same;
+}
+void rn_read_link(const uint8_t *p, int64_t pl, RnStr *out) {
+    char *path = cstring(p, pl), buf[PATH_MAX];
+    ssize_t n = readlink(path, buf, sizeof(buf));
+    int err = errno;
+    free(path);
+    if (n >= 0 && n < PATH_MAX)
+        rn_str_concat((const uint8_t *)buf, n, NULL, 0, out);
+    else
+        *out = (RnStr){(const uint8_t *)"", n < 0 && (err == EINVAL || err == ENOENT) ? 0 : 1};
+}
 static void read_all(FILE *file, RnStr *out) {
     RnVec v = {0};
     do {
@@ -118,6 +157,12 @@ int64_t rn_write_file(const uint8_t *p, int64_t pl, const uint8_t *c, int64_t cl
 int64_t rn_remove_file(const uint8_t *p, int64_t pl) {
     char *path = cstring(p, pl);
     int ok = unlink(path) == 0;
+    free(path);
+    return ok;
+}
+int64_t rn_remove_dir(const uint8_t *p, int64_t pl) {
+    char *path = cstring(p, pl);
+    int ok = rmdir(path) == 0;
     free(path);
     return ok;
 }

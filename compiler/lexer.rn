@@ -1,0 +1,123 @@
+use diag.{diagnostic}
+
+pub struct Token { pub line: i64, pub col: i64, pub s: str, pub bytes: str }
+
+pub fn alpha(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z')
+}
+pub fn digit(c: u8) -> bool { c >= b'0' && c <= b'9' }
+
+pub fn oneof(s: str, words: str) -> bool {
+    var start = 0
+    for i in 0..=words.len() {
+        if i == words.len() || words.byte_at(i) == b' ' {
+            if words.slice(start, i) == s { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+fn continuation(s: str) -> bool {
+    oneof(s, "+ - * / % == != < <= > >= && || & | ^ << >> = += -= *= /= %= , -> => .. ..=")
+}
+
+fn hex(c: u8, path: str, line: i64, col: i64) -> i64 {
+    if digit(c) { return i64.from(c) - 48 }
+    let n = i64.from(c) | 32
+    if n >= 97 && n <= 102 { return n - 87 }
+    panic(diagnostic(path, line, col, "expected hex digit"))
+}
+
+fn literal(src: str, start: i64, end: i64, path: str, line: i64, col: i64) -> str {
+    var bytes = Vec[u8].new()
+    var i = start
+    while i < end {
+        var c = src.byte_at(i)
+        i += 1
+        if c == b'\\' {
+            c = src.byte_at(i)
+            i += 1
+            c = match c {
+                b'n' => b'\n', b't' => b'\t', b'r' => b'\r', b'0' => b'\0',
+                b'\\' => c, b'"' => c, b'\'' => c,
+                b'x' => {
+                    if i + 2 > end { panic(diagnostic(path, line, col, "short hex escape")) }
+                    let a = hex(src.byte_at(i), path, line, col)
+                    let b = hex(src.byte_at(i + 1), path, line, col)
+                    i += 2
+                    u8.truncate(a * 16 + b)
+                }
+                _ => panic(diagnostic(path, line, col, "unknown escape"))
+            }
+        }
+        bytes.push(c)
+    }
+    str_from_bytes(bytes)
+}
+
+pub fn lex(path: str, mut tokens: Vec[Token]) {
+    if !file_exists(path) { panic(diagnostic(path, 1, 1, "No such file or directory")) }
+    let src = read_file(path)
+    let n = src.len()
+    for i in 0..n {
+        if src.byte_at(i) == b'\0' { panic(diagnostic(path, 1, 1, "NUL in source")) }
+    }
+    var i = 0
+    var line = 1
+    var col = 1
+    var depth = 0
+    var last = ""
+    while i < n {
+        let start = i
+        let row = line
+        let column = col
+        let c = src.byte_at(i)
+        i += 1
+        var bytes = ""
+        var s = ""
+        if c == b'\n' {
+            line += 1
+            col = 1
+            if depth != 0 || last == "\n" || continuation(last) { continue }
+        } else if c == b' ' || (c >= b'\t' && c <= b'\r') {
+            col += 1
+            continue
+        } else if c == b'/' && i < n && src.byte_at(i) == b'/' {
+            while i < n && src.byte_at(i) != b'\n' { i += 1 }
+            continue
+        } else if c == b'"' || (c == b'b' && i < n && src.byte_at(i) == b'\'') {
+            if c == b'b' { i += 1 }
+            s = src.slice(i - 1, i)
+            let quote = src.byte_at(i - 1)
+            let begin = i
+            while i < n && src.byte_at(i) != b'\n' && src.byte_at(i) != quote {
+                if src.byte_at(i) == b'\\' && i + 1 < n && src.byte_at(i + 1) != b'\n' { i += 1 }
+                i += 1
+            }
+            if i == n || src.byte_at(i) != quote { panic(diagnostic(path, line, col, "unterminated literal")) }
+            bytes = literal(src, begin, i, path, line, col)
+            if c == b'b' && bytes.len() != 1 { panic(diagnostic(path, line, col, "expected one byte")) }
+            i += 1
+        } else if alpha(c) || c == b'_' || digit(c) {
+            while i < n {
+                let d = src.byte_at(i)
+                if !alpha(d) && !digit(d) && (digit(c) || d != b'_') { break }
+                i += 1
+            }
+        } else {
+            if !oneof(src.slice(start, i), "( ) [ ] { } . , : ; + - * / % < > = ! ~ & | ^") {
+                panic(diagnostic(path, line, col, "unexpected character"))
+            }
+            if c == b'(' || c == b'[' { depth += 1 }
+            if c == b')' || c == b']' { depth -= 1 }
+            if i + 1 < n && src.slice(start, i + 2) == "..=" { i += 2 }
+            else if i < n && continuation(src.slice(start, i + 1)) { i += 1 }
+        }
+        if c != b'\n' { col += i - start }
+        if s == "" { s = src.slice(start, i) }
+        tokens.push(Token { line: row, col: column, s: s, bytes: bytes })
+        last = s
+    }
+    tokens.push(Token { line: line, col: col, s: "", bytes: "" })
+}

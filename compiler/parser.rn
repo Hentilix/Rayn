@@ -1,0 +1,331 @@
+use diag.{diagnostic}
+use ast.{Program, Module, NodeKind, precedence}
+use lexer.{Token, lex, alpha, digit, oneof}
+
+struct Parser { tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str }
+
+pub fn load_module(mut p: Program, dir: str, path: str, from: i64) -> i64 {
+    for i in 0..p.modules.len() {
+        if p.modules[i].path == path {
+            if p.modules[i].loading { panic(p.error(from, "cyclic use of " + path)) }
+            return i
+        }
+    }
+    let id = p.modules.len()
+    p.modules.push(Module { path: path, loading: true, items: -1 })
+    var parser = Parser { tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir }
+    lex(path, mut parser.tokens)
+    parser.lines()
+    var tail = -1
+    while !parser.at("") {
+        let d = parser.declaration(mut p)
+        if tail < 0 { p.modules[id].items = d } else { p.nodes[tail].next = d }
+        tail = d
+        if !parser.at("") && !parser.at("\n") && !parser.eat(";") { parser.fail("expected newline") }
+        parser.lines()
+    }
+    p.modules[id].loading = false
+    id
+}
+
+fn append(mut p: Program, parent: i64, mut tail: i64, item: i64) {
+    if tail < 0 { p.nodes[parent].list = item } else { p.nodes[tail].next = item }
+    tail = item
+}
+
+impl Parser {
+    fn peek(mut self) -> str { self.tokens[self.pos].s }
+    fn at(mut self, s: str) -> bool { self.peek() == s }
+    fn eat(mut self, s: str) -> bool {
+        if !self.at(s) { return false }
+        self.pos += 1
+        true
+    }
+    fn fail(mut self, msg: str) {
+        let t = self.tokens[self.pos]
+        panic(diagnostic(self.path, t.line, t.col, msg))
+    }
+    fn need(mut self, s: str) {
+        if !self.eat(s) { self.fail("expected '" + s + "'") }
+    }
+    fn lines(mut self) { while self.eat("\n") {} }
+    fn separator(mut self, end: str) {
+        if !self.at(end) && !self.eat(",") && !self.eat("\n") { self.fail("expected ',' or newline") }
+        self.lines()
+    }
+    fn node(mut self, mut p: Program, k: NodeKind) -> i64 {
+        let t = self.tokens[self.pos]
+        self.pos += 1
+        p.add(k, self.file, t.line, t.col, t.s)
+    }
+    fn name(mut self, mut p: Program, k: NodeKind) -> i64 {
+        let s = self.peek()
+        if s == "" || (!alpha(s.byte_at(0)) && s.byte_at(0) != b'_') ||
+            oneof(s, "fn pub var let if else for in while match return break continue struct enum impl use mut true false") {
+            self.fail("expected identifier")
+        }
+        self.node(mut p, k)
+    }
+    fn typename(mut self, mut p: Program) -> i64 {
+        var x = self.name(mut p, .Type)
+        if self.eat(".") {
+            let y = self.name(mut p, .Type)
+            p.nodes[y].a = x
+            x = y
+        }
+        if p.nodes[x].s == "Vec" && self.eat("[") {
+            p.nodes[x].b = self.typename(mut p)
+            self.need("]")
+        }
+        x
+    }
+    fn condition(mut self, mut p: Program) -> i64 {
+        let x = self.node(mut p, .If)
+        p.nodes[x].a = self.expr(mut p, 1, true)
+        p.nodes[x].b = self.block(mut p)
+        let save = self.pos
+        self.lines()
+        if self.eat("else") {
+            self.lines()
+            p.nodes[x].c = if self.at("if") { self.condition(mut p) } else { self.block(mut p) }
+        } else { self.pos = save }
+        x
+    }
+    fn selection(mut self, mut p: Program) -> i64 {
+        let x = self.node(mut p, .Match)
+        p.nodes[x].a = self.expr(mut p, 1, true)
+        self.need("{")
+        self.lines()
+        var tail = -1
+        while !self.eat("}") {
+            let t = self.tokens[self.pos]
+            let arm = p.add(.Arm, self.file, t.line, t.col, t.s)
+            p.nodes[arm].a = self.expr(mut p, 1, false)
+            self.need("=>")
+            p.nodes[arm].b = if self.at("{") { self.block(mut p) } else { self.statement(mut p) }
+            append(mut p, x, mut tail, arm)
+            self.separator("}")
+        }
+        x
+    }
+    fn primary(mut self, mut p: Program, head: bool) -> i64 {
+        let t = self.tokens[self.pos]
+        if self.eat("(") {
+            let x = self.expr(mut p, 1, false)
+            self.need(")")
+            return x
+        }
+        if self.at("if") { return self.condition(mut p) }
+        if self.at("match") { return self.selection(mut p) }
+        if self.eat(".") { return self.name(mut p, .Dot) }
+        if oneof(t.s, "- ! ~") {
+            let x = self.node(mut p, .Unary)
+            p.nodes[x].a = self.expr(mut p, 10, head)
+            return x
+        }
+        if oneof(t.s, "' \" true false") || (t.s != "" && digit(t.s.byte_at(0))) {
+            let x = self.node(mut p, .Literal)
+            p.nodes[x].size = t.bytes.len()
+            p.nodes[x].ir = t.bytes
+            return x
+        }
+        if self.at("Vec") && self.tokens[self.pos + 1].s == "[" { return self.typename(mut p) }
+        self.name(mut p, .Name)
+    }
+    fn expr(mut self, mut p: Program, min: i64, head: bool) -> i64 {
+        var x = self.primary(mut p, head)
+        while true {
+            let k = p.nodes[x].k
+            if self.eat(".") {
+                let y = self.name(mut p, .Dot)
+                p.nodes[y].a = x
+                x = y
+            } else if self.at("[") {
+                let y = self.node(mut p, .Index)
+                p.nodes[y].a = x
+                p.nodes[y].b = self.expr(mut p, 1, false)
+                self.need("]")
+                x = y
+            } else if self.at("(") || (!head && (k == .Name || k == .Dot) && self.at("{")) {
+                let call = self.at("(")
+                let end = if call { ")" } else { "}" }
+                let y = self.node(mut p, if call { .Call } else { .Init })
+                p.nodes[y].a = x
+                var tail = -1
+                self.lines()
+                while !self.eat(end) {
+                    let t = self.tokens[self.pos]
+                    var arg = -1
+                    if call {
+                        arg = p.add(.Arg, self.file, t.line, t.col, t.s)
+                        p.nodes[arg].writable = self.eat("mut")
+                    } else {
+                        arg = self.name(mut p, .Arg)
+                        self.need(":")
+                    }
+                    p.nodes[arg].a = self.expr(mut p, 1, false)
+                    append(mut p, y, mut tail, arg)
+                    self.separator(end)
+                }
+                x = y
+            } else { break }
+        }
+        var comparison = false
+        while precedence(self.peek()) >= min {
+            let level = precedence(self.peek())
+            if level == 3 && comparison { self.fail("chained comparison") }
+            comparison = level == 3
+            let y = self.node(mut p, .Binary)
+            p.nodes[y].a = x
+            p.nodes[y].b = self.expr(mut p, level + 1, head)
+            x = y
+        }
+        x
+    }
+    fn statement(mut self, mut p: Program) -> i64 {
+        let s = self.peek()
+        if self.eat("let") || self.eat("var") {
+            let x = self.name(mut p, .Let)
+            p.nodes[x].writable = s == "var"
+            if self.eat(":") { p.nodes[x].b = self.typename(mut p) }
+            self.need("=")
+            p.nodes[x].a = self.expr(mut p, 1, false)
+            return x
+        }
+        if s == "return" {
+            let x = self.node(mut p, .Return)
+            if !oneof(self.peek(), "; } , \n") { p.nodes[x].a = self.expr(mut p, 1, false) }
+            return x
+        }
+        if s == "break" { return self.node(mut p, .Break) }
+        if s == "continue" { return self.node(mut p, .Continue) }
+        if s == "while" || s == "for" {
+            var x = -1
+            if self.eat("for") {
+                x = self.name(mut p, .For)
+                self.need("in")
+            } else { x = self.node(mut p, .While) }
+            p.nodes[x].a = self.expr(mut p, 1, true)
+            if s == "for" && (self.at("..") || self.at("..=")) {
+                p.nodes[x].inclusive = self.at("..=")
+                self.pos += 1
+                p.nodes[x].b = self.expr(mut p, 1, true)
+            }
+            p.nodes[x].c = self.block(mut p)
+            return x
+        }
+        let x = self.expr(mut p, 1, false)
+        if !oneof(self.peek(), "= += -= *= /= %=") { return x }
+        let y = self.node(mut p, .Assign)
+        p.nodes[y].a = x
+        p.nodes[y].b = self.expr(mut p, 1, false)
+        y
+    }
+    fn block(mut self, mut p: Program) -> i64 {
+        if !self.at("{") { self.fail("expected '{'") }
+        let x = self.node(mut p, .Block)
+        var tail = -1
+        self.lines()
+        while !self.eat("}") {
+            let stmt = self.statement(mut p)
+            p.nodes[stmt].semi = self.eat(";")
+            if !p.nodes[stmt].semi && !self.at("}") && !self.at("\n") { self.fail("expected statement separator") }
+            append(mut p, x, mut tail, stmt)
+            self.lines()
+        }
+        x
+    }
+    fn function(mut self, mut p: Program, method: bool) -> i64 {
+        self.need("fn")
+        let f = self.name(mut p, .Fn)
+        self.need("(")
+        var tail = -1
+        while !self.eat(")") {
+            let writable = self.eat("mut")
+            let arg = self.name(mut p, .Param)
+            p.nodes[arg].writable = writable
+            if !(method && tail < 0 && p.nodes[arg].s == "self") {
+                self.need(":")
+                p.nodes[arg].a = self.typename(mut p)
+            }
+            append(mut p, f, mut tail, arg)
+            self.separator(")")
+        }
+        if self.eat("->") { p.nodes[f].a = self.typename(mut p) }
+        p.nodes[f].b = self.block(mut p)
+        p.functions.push(f)
+        f
+    }
+    fn import_module(mut self, mut p: Program) -> i64 {
+        var path = self.dir
+        var x = -1
+        while true {
+            if self.at("*") { self.fail("wildcard import forbidden") }
+            x = self.name(mut p, .Use)
+            path += "/" + p.nodes[x].s
+            if !self.eat(".") { break }
+            if self.eat("{") {
+                self.lines()
+                var tail = -1
+                while true {
+                    if self.at("*") { self.fail("wildcard import forbidden") }
+                    let item = self.name(mut p, .Name)
+                    append(mut p, x, mut tail, item)
+                    self.separator("}")
+                    if self.eat("}") { break }
+                }
+                break
+            }
+        }
+        p.nodes[x].module = load_module(mut p, self.dir, path + ".rn", x)
+        x
+    }
+    fn declaration(mut self, mut p: Program) -> i64 {
+        let visible = self.eat("pub")
+        var x = -1
+        if self.at("fn") { x = self.function(mut p, false) }
+        else if self.at("struct") || self.at("enum") {
+            let record = self.at("struct")
+            self.pos += 1
+            x = self.name(mut p, if record { .Struct } else { .Enum })
+            p.types.push(x)
+            self.need("{")
+            self.lines()
+            var tail = -1
+            while !self.eat("}") {
+                let public = record && self.eat("pub")
+                let field = self.name(mut p, if record { .Field } else { .Variant })
+                p.nodes[field].visible = public
+                if record {
+                    self.need(":")
+                    p.nodes[field].a = self.typename(mut p)
+                } else if self.eat("(") {
+                    var last = -1
+                    while true {
+                        let ty = self.typename(mut p)
+                        append(mut p, field, mut last, ty)
+                        self.separator(")")
+                        if self.eat(")") { break }
+                    }
+                }
+                append(mut p, x, mut tail, field)
+                self.separator("}")
+            }
+        } else if !visible && self.eat("impl") {
+            x = self.name(mut p, .Impl)
+            self.need("{")
+            self.lines()
+            var tail = -1
+            while !self.eat("}") {
+                let public = self.eat("pub")
+                let f = self.function(mut p, true)
+                p.nodes[f].visible = public
+                append(mut p, x, mut tail, f)
+                self.lines()
+            }
+        } else if !visible && self.eat("use") { x = self.import_module(mut p) }
+        else { self.fail("expected declaration") }
+        p.nodes[x].visible = visible
+        x
+    }
+}

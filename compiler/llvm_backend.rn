@@ -1,0 +1,765 @@
+use ast.{Program, Node, NodeKind}
+
+struct Emitter {
+    out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
+    serial: i64, terminated: bool, stop: str, step: str, result: str
+}
+
+fn opcode(op: str, byte: bool) -> str {
+    match op {
+        "+" => "add", "-" => "sub", "*" => "mul",
+        "/" => if byte { "udiv" } else { "sdiv" }
+        "%" => if byte { "urem" } else { "srem" }
+        "<<" => "shl", ">>" => if byte { "lshr" } else { "ashr" }
+        "&" => "and", "|" => "or", "^" => "xor",
+        "==" => "icmp eq", "!=" => "icmp ne",
+        "<" => if byte { "icmp ult" } else { "icmp slt" }
+        ">" => if byte { "icmp ugt" } else { "icmp sgt" }
+        "<=" => if byte { "icmp ule" } else { "icmp sle" }
+        ">=" => if byte { "icmp uge" } else { "icmp sge" }
+        _ => panic("invalid operator")
+    }
+}
+
+impl Emitter {
+    fn fresh(mut self, prefix: str) -> str {
+        self.serial += 1
+        prefix + i64_to_str(self.serial)
+    }
+    fn label(mut self) -> str { self.fresh("L") }
+    fn emit(mut self, s: str) {
+        if self.terminated { return }
+        vec_push_str(mut self.body, "  ")
+        vec_push_str(mut self.body, s)
+        self.body.push(b'\n')
+    }
+    fn ins(mut self, s: str) -> str {
+        if self.terminated { return "poison" }
+        let r = self.fresh("%r")
+        self.emit(r + " = " + s)
+        r
+    }
+    fn begin(mut self, label: str) {
+        vec_push_str(mut self.body, label + ":\n")
+        self.terminated = false
+    }
+    fn jump(mut self, label: str) {
+        self.emit("br label %" + label)
+        self.terminated = true
+    }
+    fn branch(mut self, v: str, yes: str, no: str) {
+        self.emit("br i1 " + v + ", label %" + yes + ", label %" + no)
+        self.terminated = true
+    }
+    fn finish(mut self) {
+        vec_push_str(mut self.out, str_from_bytes(self.allocas))
+        vec_push_str(mut self.out, str_from_bytes(self.body))
+        vec_push_str(mut self.out, "}\n\n")
+        self.allocas.clear()
+        self.body.clear()
+        self.terminated = false
+    }
+    fn slot(mut self, mut p: Program, t: i64) -> str {
+        if t == p.unit || t == p.never { return "" }
+        let r = self.fresh("%r")
+        vec_push_str(mut self.allocas, "  " + r + " = alloca " + p.memtype(t) + "\n")
+        r
+    }
+    fn load(mut self, mut p: Program, t: i64, ptr: str) -> str {
+        if ptr == "" { return "poison" }
+        let v = self.ins("load " + p.memtype(t) + ", ptr " + ptr)
+        if t == p.boolean { return self.ins("trunc i8 " + v + " to i1") }
+        v
+    }
+    fn store(mut self, mut p: Program, t: i64, v: str, ptr: str) {
+        if ptr == "" { return }
+        let val = if t == p.boolean { self.ins("zext i1 " + v + " to i8") } else { v }
+        self.emit("store " + p.memtype(t) + " " + val + ", ptr " + ptr)
+    }
+    fn spill(mut self, mut p: Program, t: i64, v: str) -> str {
+        let ptr = self.slot(mut p, t)
+        self.store(mut p, t, v, ptr)
+        ptr
+    }
+    fn field(mut self, ty: str, ptr: str, i: i64) -> str {
+        self.ins("getelementptr " + ty + ", ptr " + ptr + ", i32 0, i32 " + i64_to_str(i))
+    }
+    fn extract(mut self, ty: str, v: str, i: i64) -> str {
+        self.ins("extractvalue " + ty + " " + v + ", " + i64_to_str(i))
+    }
+    fn owned(mut self, mut p: Program, t: i64, v: str) -> str {
+        let copy = p.nodes[t].copy_fn
+        if copy == "" { return v }
+        let ptr = self.spill(mut p, t, v)
+        self.emit("call void " + copy + "(ptr " + ptr + ")")
+        self.load(mut p, t, ptr)
+    }
+    fn copy_fields(mut self, mut p: Program, decl: Node, ptr: str) {
+        var i = 0
+        var f = decl.list
+        while f >= 0 {
+            let copy = p.nodes[p.nodes[f].ty].copy_fn
+            if copy != "" { self.emit("call void " + copy + "(ptr " + self.field(decl.ir, ptr, i) + ")") }
+            i += 1
+            f = p.nodes[f].next
+        }
+    }
+    fn gen_copy(mut self, mut p: Program, t: i64) {
+        let ty = p.nodes[t]
+        if ty.copy_fn == "" { return }
+        let ptr = self.fresh("%r")
+        vec_push_str(mut self.allocas, "define internal void " + ty.copy_fn + "(ptr " + ptr + ") {\n")
+        if ty.k == .Vector {
+            let elem = p.nodes[ty.a]
+            let len = self.load(mut p, p.integer, self.field(ty.ir, ptr, 1))
+            let empty = self.label()
+            let copy = self.label()
+            let done = self.label()
+            self.branch(self.ins("icmp eq i64 " + len + ", 0"), empty, copy)
+            self.begin(empty)
+            self.store(mut p, t, "zeroinitializer", ptr)
+            self.jump(done)
+            self.begin(copy)
+            // grow detaches the backing store. Base its capacity on the live length.
+            self.store(mut p, p.integer, len, self.field(ty.ir, ptr, 2))
+            self.emit("call void @rn_vec_grow(ptr " + ptr + ", i64 " + i64_to_str(elem.size) + ")")
+            if elem.copy_fn != "" {
+                let index = self.spill(mut p, p.integer, "0")
+                let data = self.ins("load ptr, ptr " + ptr)
+                let next = self.label()
+                self.jump(next)
+                self.begin(next)
+                let i = self.load(mut p, p.integer, index)
+                let item = self.ins("getelementptr " + p.memtype(ty.a) + ", ptr " + data + ", i64 " + i)
+                self.emit("call void " + elem.copy_fn + "(ptr " + item + ")")
+                let inc = self.ins("add i64 " + i + ", 1")
+                self.store(mut p, p.integer, inc, index)
+                self.branch(self.ins("icmp eq i64 " + inc + ", " + len), done, next)
+            } else { self.jump(done) }
+            self.begin(done)
+        } else if ty.k == .Struct { self.copy_fields(mut p, ty, ptr) }
+        else {
+            let tag = self.load(mut p, p.integer, ptr)
+            var v = ty.list
+            while v >= 0 {
+                let variant = p.nodes[v]
+                if variant.list >= 0 {
+                    let hit = self.label()
+                    let next = self.label()
+                    self.branch(self.ins("icmp eq i64 " + tag + ", " + i64_to_str(variant.index)), hit, next)
+                    self.begin(hit)
+                    self.copy_fields(mut p, variant, self.field(ty.ir, ptr, 1))
+                    self.jump(next)
+                    self.begin(next)
+                }
+                v = variant.next
+            }
+        }
+        self.emit("ret void")
+        self.finish()
+    }
+    fn constant(mut self, s: str) -> str {
+        let g = self.fresh("@s")
+        let hex = "0123456789ABCDEF"
+        vec_push_str(mut self.out, g + " = private constant [" + i64_to_str(s.len()) + " x i8] c\"")
+        for i in 0..s.len() {
+            let c = s.byte_at(i)
+            if c < b' ' || c > b'~' || c == b'"' || c == b'\\' {
+                self.out.push(b'\\')
+                self.out.push(hex.byte_at(i64.from(c) / 16))
+                self.out.push(hex.byte_at(i64.from(c) % 16))
+            } else { self.out.push(c) }
+        }
+        vec_push_str(mut self.out, "\"\n")
+        g
+    }
+    fn guard(mut self, ok: str, msg: str) {
+        if self.terminated { return }
+        let pass = self.label()
+        let fail = self.label()
+        self.branch(ok, pass, fail)
+        self.begin(fail)
+        self.emit("call void @rn_panic(ptr " + self.constant(msg) + ", i64 " + i64_to_str(msg.len()) + ")")
+        self.emit("unreachable")
+        self.begin(pass)
+    }
+    fn element(mut self, mut p: Program, t: i64, v: str, i: str) -> str {
+        let ty = p.nodes[t]
+        let len = self.extract(ty.ir, v, 1)
+        self.guard(self.ins("icmp ult i64 " + i + ", " + len), "index out of bounds")
+        let elem = if t == p.string { "i8" } else { p.memtype(ty.a) }
+        self.ins("getelementptr " + elem + ", ptr " + self.extract(ty.ir, v, 0) + ", i64 " + i)
+    }
+
+    // Cache index values, never addresses across a potentially mutating expression.
+    fn indices(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        if n.base < 0 || n.k == .Name { return }
+        self.indices(mut p, n.a)
+        if !self.terminated && n.k == .Index && n.ir == "" { p.nodes[x].ir = self.generate(mut p, n.b) }
+    }
+    fn address(mut self, mut p: Program, x: i64) -> str {
+        let n = p.nodes[x]
+        if n.k == .Name { return p.nodes[n.sym].addr }
+        if n.k == .Dot && p.nodes[n.sym].k == .Field {
+            let ptr = self.address(mut p, n.a)
+            if self.terminated { return "poison" }
+            return self.field(p.nodes[p.nodes[n.a].ty].ir, ptr, p.nodes[n.sym].index)
+        }
+        if n.k == .Index {
+            self.indices(mut p, x)
+            let v = self.generate(mut p, n.a)
+            let i = if n.base >= 0 { p.nodes[x].ir } else { self.generate(mut p, n.b) }
+            if self.terminated { return "poison" }
+            return self.element(mut p, p.nodes[n.a].ty, v, i)
+        }
+        let v = self.generate(mut p, x)
+        if self.terminated { return "poison" }
+        self.spill(mut p, n.ty, v)
+    }
+    fn strargs(mut self, v: str) -> str {
+        "ptr " + self.extract("%rn.str", v, 0) + ", i64 " + self.extract("%rn.str", v, 1)
+    }
+    fn operation(mut self, mut p: Program, op: str, t: i64, a: str, b: str) -> str {
+        if t == p.string {
+            let args = self.strargs(a) + ", " + self.strargs(b)
+            if op == "+" {
+                let ptr = self.slot(mut p, t)
+                self.emit("call void @rn_str_concat(" + args + ", ptr " + ptr + ")")
+                return self.load(mut p, t, ptr)
+            }
+            let r = self.ins("call i64 @rn_str_eq(" + args + ")")
+            let cmp = if op == "==" { "ne" } else { "eq" }
+            return self.ins("icmp " + cmp + " i64 " + r + ", 0")
+        }
+        let ty = p.nodes[t].ir
+        if p.nodes[t].k == .Enum {
+            let left = self.extract(ty, a, 0)
+            let right = self.extract(ty, b, 0)
+            return self.ins(opcode(op, false) + " i64 " + left + ", " + right)
+        }
+        if op == "/" || op == "%" {
+            self.guard(self.ins("icmp ne " + ty + " " + b + ", 0"), "division by zero")
+            if t == p.integer {
+                let min = self.ins("icmp eq i64 " + a + ", -9223372036854775808")
+                let neg_one = self.ins("icmp eq i64 " + b + ", -1")
+                let overflow = self.ins("and i1 " + min + ", " + neg_one)
+                if op == "/" {
+                    self.guard(self.ins("xor i1 " + overflow + ", true"), "division overflow")
+                } else {
+                    // LLVM srem also requires a representable quotient.
+                    let zero = self.label()
+                    let normal = self.label()
+                    let end = self.label()
+                    self.branch(overflow, zero, normal)
+                    self.begin(zero)
+                    self.jump(end)
+                    self.begin(normal)
+                    let rem = self.ins("srem i64 " + a + ", " + b)
+                    self.jump(end)
+                    self.begin(end)
+                    return self.ins("phi i64 [ 0, %" + zero + " ], [ " + rem + ", %" + normal + " ]")
+                }
+            }
+        }
+        self.ins(opcode(op, t == p.byte) + " " + ty + " " + a + ", " + b)
+    }
+    fn logic(mut self, mut p: Program, n: Node, a: str) -> str {
+        let rhs = self.label()
+        let end = self.label()
+        let ptr = self.spill(mut p, p.boolean, a)
+        if n.s == "&&" { self.branch(a, rhs, end) } else { self.branch(a, end, rhs) }
+        self.begin(rhs)
+        let v = self.generate(mut p, n.b)
+        if !self.terminated {
+            self.store(mut p, p.boolean, v, ptr)
+            self.jump(end)
+        }
+        self.begin(end)
+        self.load(mut p, p.boolean, ptr)
+    }
+    fn make_enum(mut self, mut p: Program, n: Node) -> str {
+        let variant = p.nodes[n.sym]
+        let t = variant.ty
+        let ptr = self.slot(mut p, t)
+        self.store(mut p, t, "zeroinitializer", ptr)
+        self.store(mut p, p.integer, i64_to_str(variant.index), ptr)
+        if variant.list >= 0 {
+            let payload = self.field(p.nodes[t].ir, ptr, 1)
+            var i = 0
+            var arg = n.list
+            while arg >= 0 {
+                let a = p.nodes[arg].a
+                let v = self.generate(mut p, a)
+                if self.terminated { return "poison" }
+                let u = p.nodes[a].ty
+                self.store(mut p, u, self.owned(mut p, u, v), self.field(variant.ir, payload, i))
+                i += 1
+                arg = p.nodes[arg].next
+            }
+        }
+        self.load(mut p, t, ptr)
+    }
+    fn vec_method(mut self, mut p: Program, n: Node, s: str) -> str {
+        if s == "new" { return "zeroinitializer" }
+        let receiver = p.nodes[n.b]
+        let t = receiver.ty
+        let elem = p.nodes[t].a
+        self.indices(mut p, n.b)
+        if self.terminated { return "poison" }
+        var ptr = ""
+        if receiver.base < 0 { ptr = self.address(mut p, n.b) }
+        var a = ""
+        var b = ""
+        if n.list >= 0 {
+            let arg = p.nodes[n.list]
+            a = self.generate(mut p, arg.a)
+            if arg.next >= 0 { b = self.generate(mut p, p.nodes[arg.next].a) }
+        }
+        if self.terminated { return "poison" }
+        if receiver.base >= 0 { ptr = self.address(mut p, n.b) }
+        let v = self.load(mut p, t, ptr)
+        let len = self.extract("%rn.vec", v, 1)
+        if s == "len" { return len }
+        if s == "get" { return self.load(mut p, elem, self.element(mut p, t, v, a)) }
+        if s == "set" {
+            let dest = self.element(mut p, t, v, a)
+            self.store(mut p, elem, self.owned(mut p, elem, b), dest)
+            return "poison"
+        }
+        let lenptr = self.field("%rn.vec", ptr, 1)
+        if s == "clear" { self.store(mut p, p.integer, "0", lenptr) }
+        else if s == "pop" {
+            let last = self.ins("sub i64 " + len + ", 1")
+            let r = self.load(mut p, elem, self.element(mut p, t, v, last))
+            self.store(mut p, p.integer, last, lenptr)
+            return r
+        } else {
+            let grow = self.label()
+            let append = self.label()
+            let cap = self.extract("%rn.vec", v, 2)
+            self.branch(self.ins("icmp eq i64 " + len + ", " + cap), grow, append)
+            self.begin(grow)
+            self.emit("call void @rn_vec_grow(ptr " + ptr + ", i64 " + i64_to_str(p.nodes[elem].size) + ")")
+            self.jump(append)
+            self.begin(append)
+            let data = self.ins("load ptr, ptr " + ptr)
+            let dest = self.ins("getelementptr " + p.memtype(elem) + ", ptr " + data + ", i64 " + len)
+            self.store(mut p, elem, self.owned(mut p, elem, a), dest)
+            self.store(mut p, p.integer, self.ins("add i64 " + len + ", 1"), lenptr)
+        }
+        "poison"
+    }
+
+    fn intrinsic(mut self, mut p: Program, n: Node) -> str {
+        let f = p.nodes[n.sym]
+        let s = f.s
+        let t = n.ty
+        if f.owner >= 0 && p.nodes[f.owner].k == .Vector { return self.vec_method(mut p, n, s) }
+        var v = ""
+        if n.b >= 0 { v = self.generate(mut p, n.b) }
+        if self.terminated { return "poison" }
+        var a = ""
+        var b = ""
+        if n.list >= 0 {
+            let first = p.nodes[n.list]
+            if first.writable { self.indices(mut p, first.a) }
+            else { a = self.generate(mut p, first.a) }
+            if first.next >= 0 { b = self.generate(mut p, p.nodes[first.next].a) }
+            if self.terminated { return "poison" }
+            if first.writable { a = self.address(mut p, first.a) }
+        }
+        if s == "from" { return self.ins("zext i8 " + a + " to i64") }
+        if s == "truncate" { return self.ins("trunc i64 " + a + " to i8") }
+        if s == "len" { return self.extract("%rn.str", v, 1) }
+        if s == "byte_at" { return self.load(mut p, p.byte, self.element(mut p, p.string, v, a)) }
+        if s == "slice" {
+            let order = self.ins("icmp ule i64 " + a + ", " + b)
+            let limit = self.ins("icmp ule i64 " + b + ", " + self.extract("%rn.str", v, 1))
+            self.guard(self.ins("and i1 " + order + ", " + limit), "slice out of bounds")
+            let start = self.ins("getelementptr i8, ptr " + self.extract("%rn.str", v, 0) + ", i64 " + a)
+            let r = self.ins("insertvalue %rn.str poison, ptr " + start + ", 0")
+            return self.ins("insertvalue %rn.str " + r + ", i64 " + self.ins("sub i64 " + b + ", " + a) + ", 1")
+        }
+        if s == "assert" {
+            let ok = self.label()
+            let fail = self.label()
+            self.branch(a, ok, fail)
+            self.begin(fail)
+            self.emit("call void @rn_panic(" + self.strargs(b) + ")")
+            self.emit("unreachable")
+            self.begin(ok)
+            return "poison"
+        }
+        var args = ""
+        var i = n.list
+        while i >= 0 {
+            let arg = p.nodes[i]
+            let u = p.nodes[arg.a].ty
+            var val = if i == n.list { a } else { b }
+            if args != "" { args += ", " }
+            if u == p.string { args += self.strargs(val) }
+            else if p.nodes[u].k == .Vector {
+                if !arg.writable { val = self.spill(mut p, u, val) }
+                args += "ptr " + val
+            } else { args += "i64 " + val }
+            i = arg.next
+        }
+        if t == p.string {
+            let dest = self.slot(mut p, t)
+            if args != "" { args += ", " }
+            self.emit("call void @rn_" + s + "(" + args + "ptr " + dest + ")")
+            return self.load(mut p, t, dest)
+        }
+        if t == p.integer || t == p.boolean {
+            let r = self.ins("call i64 @rn_" + s + "(" + args + ")")
+            if t == p.boolean { return self.ins("icmp ne i64 " + r + ", 0") }
+            return r
+        }
+        self.emit("call void @rn_" + s + "(" + args + ")")
+        if t == p.never { self.emit("unreachable"); self.terminated = true }
+        "poison"
+    }
+
+    // Snapshot value arguments in order. Resolve mut addresses only after the last argument.
+    fn invoke(mut self, mut p: Program, n: Node) -> str {
+        let f = p.nodes[n.sym]
+        if f.k == .Variant { return self.make_enum(mut p, n) }
+        if f.k == .Builtin { return self.intrinsic(mut p, n) }
+        var receiver = ""
+        if n.b >= 0 {
+            if p.nodes[f.list].writable { self.indices(mut p, n.b) }
+            else {
+                let v = self.generate(mut p, n.b)
+                if self.terminated { return "poison" }
+                receiver = self.owned(mut p, p.nodes[n.b].ty, v)
+            }
+            if self.terminated { return "poison" }
+        }
+        var i = n.list
+        while i >= 0 {
+            let arg = p.nodes[i]
+            if arg.writable { self.indices(mut p, arg.a) }
+            else {
+                let v = self.generate(mut p, arg.a)
+                if self.terminated { return "poison" }
+                p.nodes[i].ir = self.owned(mut p, p.nodes[arg.a].ty, v)
+            }
+            if self.terminated { return "poison" }
+            i = arg.next
+        }
+        var args = Vec[u8].new()
+        i = n.list
+        var j = f.list
+        while j >= 0 {
+            let param = p.nodes[j]
+            let e = if param.a < 0 { n.b } else { p.nodes[i].a }
+            let ty = if param.writable { "ptr" } else { p.nodes[param.ty].ir }
+            let v = if param.writable { self.address(mut p, e) } else if param.a < 0 { receiver } else { p.nodes[i].ir }
+            if j != f.list { vec_push_str(mut args, ", ") }
+            vec_push_str(mut args, ty + " " + v)
+            if param.a >= 0 { i = p.nodes[i].next }
+            j = param.next
+        }
+        let call = "call " + p.nodes[f.ty].ir + " " + f.ir + "(" + str_from_bytes(args) + ")"
+        if n.ty == p.unit { self.emit(call); return "poison" }
+        self.ins(call)
+    }
+
+    fn arm(mut self, mut p: Program, x: i64, t: i64, dest: str, end: str) -> bool {
+        if x >= 0 {
+            let v = self.generate(mut p, x)
+            if self.terminated { return false }
+            self.store(mut p, t, v, dest)
+        }
+        self.jump(end)
+        true
+    }
+    fn selection(mut self, mut p: Program, n: Node) -> str {
+        let v = self.generate(mut p, n.a)
+        if self.terminated { return "poison" }
+        let dest = self.slot(mut p, n.ty)
+        let end = self.label()
+        var reaches = false
+        if n.k == .If {
+            let yes = self.label()
+            let no = self.label()
+            self.branch(v, yes, no)
+            self.begin(yes)
+            reaches = self.arm(mut p, n.b, n.ty, dest, end)
+            self.begin(no)
+            if self.arm(mut p, n.c, n.ty, dest, end) { reaches = true }
+        } else {
+            let u = p.nodes[n.a].ty
+            let ty = p.nodes[u]
+            let obj = if ty.k == .Enum { self.spill(mut p, u, v) } else { "" }
+            var i = n.list
+            while i >= 0 {
+                let arm = p.nodes[i]
+                let hit = self.label()
+                let next = self.label()
+                if arm.sym >= 0 {
+                    let tag = self.extract(ty.ir, v, 0)
+                    self.branch(self.ins("icmp eq i64 " + tag + ", " + i64_to_str(p.nodes[arm.sym].index)), hit, next)
+                } else if p.nodes[arm.a].k == .Name { self.jump(hit) }
+                else { self.branch(self.operation(mut p, "==", u, v, self.generate(mut p, arm.a)), hit, next) }
+                self.begin(hit)
+                if arm.sym >= 0 && p.nodes[arm.sym].list >= 0 {
+                    let payload = self.field(ty.ir, obj, 1)
+                    var index = 0
+                    var arg = p.nodes[arm.a].list
+                    while arg >= 0 {
+                        p.nodes[p.nodes[arg].a].addr = self.field(p.nodes[arm.sym].ir, payload, index)
+                        index += 1
+                        arg = p.nodes[arg].next
+                    }
+                }
+                if self.arm(mut p, arm.b, n.ty, dest, end) { reaches = true }
+                self.begin(next)
+                i = arm.next
+            }
+            self.emit("unreachable")
+            self.terminated = true
+        }
+        if !reaches { return "poison" }
+        self.begin(end)
+        self.load(mut p, n.ty, dest)
+    }
+
+    fn loop(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        let oldstep = self.step
+        let oldstop = self.stop
+        let cond = self.label()
+        let run = self.label()
+        let done = self.label()
+        let advance = self.label()
+        var index = ""
+        var limit = ""
+        var v = ""
+        if n.k == .For {
+            v = self.generate(mut p, n.a)
+            if self.terminated { return }
+            index = self.spill(mut p, p.integer, if n.b >= 0 { v } else { "0" })
+            limit = if n.b >= 0 { self.generate(mut p, n.b) } else { self.extract("%rn.vec", v, 1) }
+            if self.terminated { return }
+            p.nodes[x].addr = self.slot(mut p, n.ty)
+        }
+        self.jump(cond)
+        self.begin(cond)
+        var i = ""
+        if n.k == .While {
+            let test = self.generate(mut p, n.a)
+            if self.terminated { return }
+            self.branch(test, run, done)
+        } else {
+            i = self.load(mut p, p.integer, index)
+            let cmp = if n.inclusive { "sle" } else { "slt" }
+            self.branch(self.ins("icmp " + cmp + " i64 " + i + ", " + limit), run, done)
+        }
+        self.begin(run)
+        if n.k == .For {
+            var value = i
+            if n.b < 0 { value = self.load(mut p, n.ty, self.element(mut p, p.nodes[n.a].ty, v, i)) }
+            self.store(mut p, n.ty, value, p.nodes[x].addr)
+        }
+        self.step = if n.k == .For { advance } else { cond }
+        self.stop = done
+        self.generate(mut p, n.c)
+        self.jump(self.step)
+        if n.k == .For {
+            self.begin(advance)
+            if n.inclusive {
+                let inc = self.label()
+                self.branch(self.ins("icmp eq i64 " + i + ", " + limit), done, inc)
+                self.begin(inc)
+            }
+            self.store(mut p, p.integer, self.ins("add i64 " + i + ", 1"), index)
+            self.jump(cond)
+        }
+        self.begin(done)
+        self.step = oldstep
+        self.stop = oldstop
+    }
+
+    fn generate(mut self, mut p: Program, x: i64) -> str {
+        if self.terminated { return "poison" }
+        let n = p.nodes[x]
+        let t = n.ty
+        match n.k {
+            .Block => {
+                var v = "poison"
+                var i = n.list
+                while i >= 0 && !self.terminated {
+                    v = self.generate(mut p, i)
+                    i = p.nodes[i].next
+                }
+                return v
+            }
+            .Let => {
+                let v = self.generate(mut p, n.a)
+                if self.terminated { return "poison" }
+                p.nodes[x].addr = self.spill(mut p, t, self.owned(mut p, t, v))
+            }
+            .Literal => {
+                if t == p.string { return "{ ptr " + self.constant(n.ir) + ", i64 " + i64_to_str(n.size) + " }" }
+                return n.ir
+            }
+            .Dot => {
+                if p.nodes[n.sym].k == .Variant { return self.make_enum(mut p, n) }
+                return self.load(mut p, t, self.address(mut p, x))
+            }
+            .Name => return self.load(mut p, t, self.address(mut p, x))
+            .Index => return self.load(mut p, t, self.address(mut p, x))
+            .Call => return self.invoke(mut p, n)
+            .Init => {
+                let ptr = self.slot(mut p, t)
+                var i = n.list
+                while i >= 0 {
+                    let arg = p.nodes[i]
+                    let field = p.nodes[arg.sym]
+                    let v = self.generate(mut p, arg.a)
+                    if self.terminated { return "poison" }
+                    self.store(mut p, field.ty, self.owned(mut p, field.ty, v), self.field(p.nodes[t].ir, ptr, field.index))
+                    i = arg.next
+                }
+                return self.load(mut p, t, ptr)
+            }
+            .Unary => {
+                let v = self.generate(mut p, n.a)
+                if self.terminated { return "poison" }
+                if n.s == "-" { return self.ins("sub " + p.nodes[t].ir + " 0, " + v) }
+                return self.ins("xor " + p.nodes[t].ir + " " + v + ", -1")
+            }
+            .Binary => {
+                let a = self.generate(mut p, n.a)
+                if self.terminated { return "poison" }
+                if n.s == "&&" || n.s == "||" { return self.logic(mut p, n, a) }
+                let b = self.generate(mut p, n.b)
+                if self.terminated { return "poison" }
+                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b)
+            }
+            .Assign => {
+                self.indices(mut p, n.a)
+                if self.terminated { return "poison" }
+                let u = p.nodes[n.a].ty
+                var old = ""
+                if n.s != "=" { old = self.load(mut p, u, self.address(mut p, n.a)) }
+                var v = self.generate(mut p, n.b)
+                if self.terminated { return "poison" }
+                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v) }
+                let ptr = self.address(mut p, n.a)
+                self.store(mut p, u, self.owned(mut p, u, v), ptr)
+            }
+            .If => return self.selection(mut p, n)
+            .Match => return self.selection(mut p, n)
+            .While => self.loop(mut p, x)
+            .For => self.loop(mut p, x)
+            .Break => self.jump(self.stop)
+            .Continue => self.jump(self.step)
+            .Return => {
+                if n.a < 0 { self.emit("ret void") }
+                else {
+                    let v = self.generate(mut p, n.a)
+                    if !self.terminated {
+                        self.emit("ret " + self.result + " " + self.owned(mut p, p.nodes[n.a].ty, v))
+                    }
+                }
+                self.terminated = true
+            }
+            _ => panic(p.error(x, "unexpected IR node"))
+        }
+        "poison"
+    }
+
+    fn gen_fn(mut self, mut p: Program, f: Node) {
+        self.result = p.nodes[f.ty].ir
+        vec_push_str(mut self.allocas, "define " + self.result + " " + f.ir + "(")
+        var i = f.list
+        while i >= 0 {
+            let param = p.nodes[i]
+            let r = self.fresh("%r")
+            p.nodes[i].ir = r
+            let ty = if param.writable { "ptr" } else { p.nodes[param.ty].ir }
+            if i != f.list { vec_push_str(mut self.allocas, ", ") }
+            vec_push_str(mut self.allocas, ty + " " + r)
+            i = param.next
+        }
+        vec_push_str(mut self.allocas, ") {\nentry:\n")
+        i = f.list
+        while i >= 0 {
+            let param = p.nodes[i]
+            p.nodes[i].addr = if param.writable { param.ir } else { self.spill(mut p, param.ty, param.ir) }
+            i = param.next
+        }
+        let v = self.generate(mut p, f.b)
+        if f.ty == p.unit { self.emit("ret void") }
+        else if !self.terminated { self.emit("ret " + self.result + " " + self.owned(mut p, f.ty, v)) }
+        self.finish()
+    }
+
+    fn module(mut self, mut p: Program) -> str {
+        vec_push_str(mut self.out, "source_filename = \"rayn\"\ntarget triple = \"x86_64-pc-linux-gnu\"\n")
+        vec_push_str(mut self.out, "%rn.str = type { ptr, i64 }\n%rn.vec = type { ptr, i64, i64 }\n")
+        vec_push_str(mut self.out, "declare void @rn_rt_init(i32, ptr)\n")
+        vec_push_str(mut self.out, "declare void @rn_panic(ptr, i64) noreturn\n")
+        vec_push_str(mut self.out, "declare void @rn_exit(i64) noreturn\n")
+        vec_push_str(mut self.out, "declare void @rn_vec_grow(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_str_eq(ptr, i64, ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_str_concat(ptr, i64, ptr, i64, ptr)\n")
+        vec_push_str(mut self.out, "declare void @rn_i64_to_str(i64, ptr)\n")
+        vec_push_str(mut self.out, "declare void @rn_str_from_bytes(ptr, ptr)\n")
+        vec_push_str(mut self.out, "declare void @rn_vec_push_str(ptr, ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_print(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_println(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_eprintln(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_read_stdin(ptr)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_args_len()\n")
+        vec_push_str(mut self.out, "declare void @rn_args_get(i64, ptr)\n")
+        vec_push_str(mut self.out, "declare void @rn_get_env(ptr, i64, ptr)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_has_env(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_mktemp_dir(ptr, i64, ptr)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_get_pid()\n")
+        vec_push_str(mut self.out, "declare void @rn_read_link(ptr, i64, ptr)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_same_inode(ptr, i64, ptr, i64)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_file_exists(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare void @rn_read_file(ptr, i64, ptr)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_write_file(ptr, i64, ptr, i64)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_remove_file(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_remove_dir(ptr, i64)\n")
+        vec_push_str(mut self.out, "declare i64 @rn_exec(ptr, i64, ptr)\n")
+        for t in p.types {
+            let ty = p.nodes[t]
+            vec_push_str(mut self.out, ty.ir + " = type { ")
+            if ty.k == .Struct {
+                var i = ty.list
+                while i >= 0 {
+                    if i != ty.list { vec_push_str(mut self.out, ", ") }
+                    vec_push_str(mut self.out, p.memtype(p.nodes[i].ty))
+                    i = p.nodes[i].next
+                }
+            } else {
+                vec_push_str(mut self.out, "i64")
+                if ty.payload { vec_push_str(mut self.out, ", [" + i64_to_str(ty.size - 8) + " x i8]") }
+            }
+            vec_push_str(mut self.out, " }\n")
+        }
+        for t in p.vectors { self.gen_copy(mut p, t) }
+        for t in p.types { self.gen_copy(mut p, t) }
+        for f in p.functions { self.gen_fn(mut p, p.nodes[f]) }
+        let entry = p.nodes[p.entry]
+        vec_push_str(mut self.out, "define i32 @main(i32 %argc, ptr %argv) {\n  call void @rn_rt_init(i32 %argc, ptr %argv)\n")
+        if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + entry.ir + "()\n  ret i32 0\n") }
+        else {
+            vec_push_str(mut self.out, "  %code = call i64 " + entry.ir + "()\n  %rc = trunc i64 %code to i32\n  ret i32 %rc\n")
+        }
+        vec_push_str(mut self.out, "}\n")
+        str_from_bytes(self.out)
+    }
+}
+
+pub fn irgen(mut p: Program) -> str {
+    var emitter = Emitter { out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
+        serial: 0, terminated: false, stop: "", step: "", result: "" }
+    emitter.module(mut p)
+}

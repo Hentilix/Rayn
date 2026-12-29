@@ -1,0 +1,2 @@
+use shared.{Shared}
+pub fn read(value: Shared) -> i64 { value.n }

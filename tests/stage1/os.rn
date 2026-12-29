@@ -1,0 +1,12 @@
+fn main() {
+    assert(get_env("RAYN_SET") == "value" && get_env("RAYN_UNSET") == "", "environment")
+    assert(get_pid() > 0, "pid")
+    assert(same_inode("file", "hard") && !same_inode("file", "other"), "inode")
+    assert(read_link("file") == "" && read_link("missing") == "", "non-link")
+    assert(read_link("soft") == "file", "link target")
+    assert(read_link("loop/file") == "\0", "readlink error")
+    let dir = mktemp_dir("empty_XXXXXX")
+    assert(!remove_file(dir) && file_exists(dir), "remove_file must preserve directories")
+    assert(remove_dir(dir) && !file_exists(dir), "remove_dir must remove empty directories")
+    assert(!remove_dir("file") && file_exists("file"), "remove_dir must preserve files")
+}

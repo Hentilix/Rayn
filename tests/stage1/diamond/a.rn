@@ -1,0 +1,2 @@
+use shared.{Shared}
+pub fn make() -> Shared { Shared { n: 42 } }

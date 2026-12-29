@@ -1,0 +1,153 @@
+use diag.{diagnostic}
+use ast.{Program}
+use parser.{load_module}
+use checker.{check_program}
+use llvm_backend.{irgen}
+
+fn usage() -> i64 {
+    eprintln("usage: rayn check <input.rn>")
+    eprintln("       rayn build <input.rn> -o <out> [--emit-llvm <out.ll>]")
+    eprintln("       rayn run <input.rn> [-- args...]")
+    2
+}
+
+fn split(path: str) -> i64 {
+    var i = path.len()
+    while i > 0 && path.byte_at(i - 1) != b'/' { i -= 1 }
+    i
+}
+
+fn parent(path: str) -> str {
+    let i = split(path)
+    if i == 0 { "./" } else { path.slice(0, i) }
+}
+
+fn runtime(mut p: Program) -> str {
+    if has_env("RAYN_RT_PATH") { return get_env("RAYN_RT_PATH") }
+    let exe = read_link("/proc/self/exe")
+    if exe == "" || exe == "\0" { panic(p.error(p.entry, "cannot locate executable")) }
+    parent(exe) + "rayn_rt.o"
+}
+
+fn link_target(path: str) -> str {
+    var current = path
+    for hop in 0..=40 {
+        let target = read_link(current)
+        if target == "" { return current }
+        if target == "\0" || hop == 40 { break }
+        current = if target.byte_at(0) == b'/' { target } else { parent(current) + target }
+    }
+    eprintln("cannot resolve symbolic link: " + current)
+    exit(2)
+}
+
+// Missing outputs can still alias through relative paths and linked parents.
+fn same_file(a: str, b: str) -> bool {
+    if a == b || same_inode(a, b) { return true }
+    if a.slice(split(a), a.len()) != b.slice(split(b), b.len()) { return false }
+    let x = parent(a)
+    let y = parent(b)
+    x == y || same_inode(x, y)
+}
+
+fn link(ir: str, rt: str, bin: str) -> i64 {
+    var args = Vec[str].new()
+    args.push("-O2")
+    args.push("-fuse-ld=lld")
+    args.push("-Wno-override-module")
+    args.push(ir)
+    args.push(rt)
+    args.push("-o")
+    args.push(bin)
+    exec("clang", args)
+}
+
+fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool) -> i64 {
+    if (!run && output == "") || (has_emit && emit == "") {
+        panic(p.error(p.entry, "cannot write output: empty path"))
+    }
+    let rt = runtime(mut p)
+    let rt_path = link_target(rt)
+    let temporary = !has_emit
+    let bin_path = if run { "" } else { link_target(output) }
+    var ir_path = if temporary { "" } else { link_target(emit) }
+    if !temporary && same_file(ir_path, bin_path) { return usage() }
+    for m in p.modules {
+        if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(ir_path, m.path)) {
+            if m.items >= 0 { panic(p.error(m.items, "output would overwrite input")) }
+            panic(diagnostic(m.path, 1, 1, "output would overwrite input"))
+        }
+    }
+    if (!run && same_file(bin_path, rt_path)) || (!temporary && same_file(ir_path, rt_path)) {
+        panic(p.error(p.entry, "output would overwrite runtime input"))
+    }
+    let created = !temporary && !file_exists(ir_path)
+    let code = irgen(mut p)
+    // Finish validation and emission before acquiring any temporary resources.
+    let dir = if temporary { mktemp_dir("/tmp/rayn_XXXXXX") } else { "" }
+    if temporary { ir_path = dir + "/program.ll" }
+    let ir = if temporary { ir_path } else { emit }
+    let bin = if run { dir + "/program" } else { output }
+    var status = 1
+    if !write_file(ir_path, code) { eprintln("cannot write " + ir) }
+    else if same_inode(ir, bin) || same_inode(ir, rt) || same_inode(bin, rt) {
+        eprintln("conflicting output or runtime paths")
+        if created { remove_file(ir_path) }
+        status = 2
+    } else if link(ir, rt, bin) == 0 {
+        status = 0
+        if run {
+            var args = Vec[str].new()
+            for i in 4..args_len() { args.push(args_get(i)) }
+            status = exec(bin, args)
+        }
+    }
+    if temporary { remove_file(ir) }
+    if run { remove_file(bin) }
+    if temporary && !remove_dir(dir) {
+        let msg = "cannot remove temporary directory: " + dir
+        if !run { panic(msg) }
+        eprintln("warning: " + msg)
+    }
+    status
+}
+
+fn main() -> i64 {
+    let argc = args_len()
+    if argc < 3 { return usage() }
+    let cmd = args_get(1)
+    let path = args_get(2)
+    if path != "" && path.byte_at(0) == b'-' { return usage() }
+    let run = cmd == "run"
+    var bin = ""
+    var ir = ""
+    var has_out = false
+    var has_emit = false
+    if run {
+        if argc > 3 && args_get(3) != "--" { return usage() }
+    } else if cmd == "build" {
+        var i = 3
+        while i < argc {
+            if i + 1 == argc { return usage() }
+            let flag = args_get(i)
+            let value = args_get(i + 1)
+            if value != "" && value.byte_at(0) == b'-' { return usage() }
+            if flag == "-o" && !has_out {
+                has_out = true
+                bin = value
+            } else if flag == "--emit-llvm" && !has_emit {
+                has_emit = true
+                ir = value
+            } else { return usage() }
+            i += 2
+        }
+        if !has_out { return usage() }
+    } else if cmd != "check" || argc != 3 { return usage() }
+    let i = split(path)
+    let dir = if i == 0 { "." } else { path.slice(0, i - 1) }
+    var p = Program.new()
+    load_module(mut p, dir, path, -1)
+    check_program(mut p)
+    if cmd == "check" { return 0 }
+    build(mut p, bin, ir, run, has_emit)
+}

@@ -1,0 +1,32 @@
+struct Pair { a: Vec[i64], b: i64 }
+enum Item { Pair(Vec[i64], i64) }
+
+fn explicit(mut v: Vec[i64]) -> Vec[i64] { return v }
+fn implicit(mut v: Vec[i64]) -> Vec[i64] { v }
+fn index(mut v: Vec[i64]) -> i64 {
+    v[0] = 9
+    0
+}
+
+fn change(mut v: Vec[i64]) -> i64 {
+    v[0] = 2
+    v[0]
+}
+
+fn main() {
+    var v = Vec[i64].new()
+    v.push(1)
+    let a = explicit(mut v)[index(mut v)]
+    assert(a == 1 && v[0] == 9, "explicit return snapshot")
+    v[0] = 1
+    let b = implicit(mut v)[index(mut v)]
+    assert(b == 1 && v[0] == 9, "implicit return snapshot")
+    v[0] = 1
+    let s = Pair { a: v, b: change(mut v) }
+    assert(s.a[0] == 1 && s.b == 2 && v[0] == 2, "struct field snapshot")
+    v[0] = 1
+    let item: Item = .Pair(v, change(mut v))
+    match item {
+        .Pair(a, b) => assert(a[0] == 1 && b == 2 && v[0] == 2, "enum payload snapshot")
+    }
+}
