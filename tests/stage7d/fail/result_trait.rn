@@ -1,0 +1,4 @@
+// E0601 2:16 parameter 'result' conflicts with ensures
+trait Get { fn get(self, result: i64) -> i64 requires result > 0 ensures result > 0 }
+impl Get for i64 { fn get(self, x: i64) -> i64 { -999 } }
+fn main() { println(i64_to_str(Get.get(0, 1))) }

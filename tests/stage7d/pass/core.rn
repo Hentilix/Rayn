@@ -1,0 +1,41 @@
+trait Hash {}
+trait Eq { fn eq(self, other: Self) -> bool }
+impl Hash for i64 {}
+impl Eq for i64 { fn eq(self, rhs: i64) -> bool { self == rhs } }
+struct Box[T] { value: T }
+impl Eq for Box[T: Eq] {
+    fn eq(self, rhs: Box[T]) -> bool { self.value.eq(rhs.value) }
+}
+impl Hash for Box[T: Hash + Eq] {}
+struct Pair[A, B] { a: A, b: B }
+impl Eq for Pair[A: Eq, B: Eq] {
+    fn eq(self, rhs: Self) -> bool { self.a.eq(rhs.a) && self.b.eq(rhs.b) }
+}
+impl Eq for Vec[T: Eq] {
+    fn eq(self, rhs: Vec[T]) -> bool {
+        if self.len() != rhs.len() { return false }
+        for i in 0..self.len() { if !self[i].eq(rhs[i]) { return false } }
+        true
+    }
+}
+struct Key[T: Hash + Eq] { k: T }
+enum Choice[T: Eq] { Some(T), None }
+impl Choice[T: Eq] {
+    fn matches(self, y: T) -> bool { match self { .Some(x) => x.eq(y), .None => false } }
+}
+fn same[T: Eq](a: T, b: T) -> bool { a.eq(b) }
+fn key[T: Hash + Eq](x: T) -> Key[T] { Key { k: x } }
+fn main() {
+    let x = Box[i64] { value: 1 }
+    let trait = key(x)
+    assert(same(trait.k, x) && Choice.Some(x).matches(x), "bounds")
+    var v = Vec[i64].new()
+    v.push(5)
+    var w = Vec[Box[Vec[i64]]].new()
+    w.push(Box { value: v })
+    let pair = Pair { a: w, b: x }
+    assert(same(pair, pair), "nested")
+    w[0].value[0] = 9
+    assert(!Eq.eq(w, pair.a), "snapshot")
+    println("core")
+}

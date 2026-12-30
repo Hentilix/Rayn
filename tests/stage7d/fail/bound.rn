@@ -1,0 +1,4 @@
+// E0301 4:17 type 'i64' does not implement trait 'Eq'
+trait Eq {}
+fn test[T: Eq](x: T) {}
+fn main() { test(1) }

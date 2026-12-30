@@ -1,0 +1,5 @@
+// E0305 5:339 trait bound depth limit exceeded
+trait A {}
+impl A for Vec[T: A] {}
+fn f[T: A]() {}
+fn main() { f[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[Vec[i64]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]() }

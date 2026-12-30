@@ -1,0 +1,4 @@
+// E0301 4:24 type 'bool' does not implement trait 'Eq'
+trait Eq {}
+struct Key[T: Eq] { x: T }
+fn main() { let k = Key[bool] { x: true } }

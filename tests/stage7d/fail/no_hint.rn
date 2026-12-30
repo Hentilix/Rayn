@@ -1,0 +1,4 @@
+// E0301 4:21 cannot infer Self
+trait Default { fn default() -> Self }
+impl Default for i64 { fn default() -> Self { 0 } }
+fn main() { Default.default() }

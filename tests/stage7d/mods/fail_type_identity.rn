@@ -1,0 +1,5 @@
+// E0301 4:47 trait method parameter type mismatch
+use api
+struct Remote { x: i64 }
+impl api.ReadRemote for Remote { fn get(self, other: Remote) -> i64 { self.x } }
+fn main() {}

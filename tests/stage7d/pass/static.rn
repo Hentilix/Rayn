@@ -1,0 +1,33 @@
+trait Init { fn create() -> Vec[Self] }
+impl Init for i64 { fn create() -> Vec[Self] { Vec.new() } }
+trait Default { fn default() -> Self }
+impl Default for i64 { fn default() -> Self { 17 } }
+impl Default for u8 { fn default() -> Self { b'x' } }
+impl Default for bool { fn default() -> bool { true } }
+impl Default for str { fn default() -> Self { "static" } }
+impl Default for f64 { fn default() -> f64 { 1.25 } }
+impl Default for Vec[T] { fn default() -> Self { Self.new() } }
+enum Flag { Yes, No }
+impl Default for Flag { fn default() -> Self { Self.Yes } }
+fn init[T: Default]() -> T { T.default() }
+trait A { fn tag(self) -> i64 }
+trait B { fn tag(self) -> i64 }
+impl A for Flag { fn tag(self) -> i64 { 1 } }
+impl B for Flag { fn tag(self) -> i64 { 2 } }
+impl Flag {
+    fn tag(self) -> i64 { 3 }
+    fn keep[T](self, x: T) -> Self { self }
+}
+trait Length { fn len(self) -> i64 }
+impl Length for str { fn len(self) -> i64 { 7 } }
+fn main() {
+    let x: Flag = Default.default()
+    assert(x.keep(1) == Flag.Yes && x.tag() == 3 && A.tag(x) == 1 && B.tag(x) == 2, "dispatch")
+    assert(i64.default() == 17 && bool.default() && init[u8]() == b'x', "scalars")
+    let v: Vec[i64] = Default.default()
+    let created: Vec[i64] = Init.create()
+    assert(created.len() == 0, "nested Self")
+    assert(init[f64]() == 1.25 && Vec[i64].default().len() == v.len(), "generic")
+    assert(str.default().len() == 6 && Length.len("a") == 7, "builtin")
+    println(init[str]())
+}

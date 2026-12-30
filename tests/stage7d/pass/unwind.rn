@@ -1,0 +1,35 @@
+struct Box[T] { val: T }
+effect Ask { ctl ask(x: Box[Vec[i64]]) -> i64 }
+effect Fail { abort fail(x: Box[Vec[i64]]) }
+fn make() -> Box[Vec[i64]] {
+    var v = Vec[i64].new()
+    v.push(7)
+    Box { val: v }
+}
+trait Run {
+    fn suspend(self) -> i64 with Ask
+    fn stop(self) -> i64 with Fail
+    fn raise(self) -> i64 throws Self
+    fn pure(self) -> i64 with Ask
+}
+impl Run for Box[T] {
+    fn suspend(self) -> i64 with Ask {
+        let keep = make()
+        let a = Ask.ask(self)
+        keep.val[0] + a
+    }
+    fn stop(self) -> i64 with Fail { let keep = make(); Fail.fail(self) }
+    fn raise(self) -> i64 throws Box[T] { throw (self) }
+    fn pure(self) -> i64 { 1 }
+}
+fn run[T: Run](x: T) -> i64 {
+    let a = handle { x.suspend() } with { Ask.ask(y) => resume(y.val[0]) }
+    let b = handle { x.suspend() } with { Ask.ask(y) => y.val[0] }
+    let c = handle { x.stop() } with { Fail.fail(y) => y.val[0] }
+    let d = handle { x.raise()? } with { throw(e: T) => e.val[0] }
+    a + b + c + d + x.pure()
+}
+fn main() {
+    for i in 0..5 { assert(run(make()) == 36, "ctl abort throws") }
+    println("unwind")
+}

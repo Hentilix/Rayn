@@ -1,0 +1,4 @@
+// E0502 3:16 invalid error type
+must struct Token {}
+trait Bad { fn f(self) throws Token }
+fn main() {}

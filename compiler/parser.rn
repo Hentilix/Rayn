@@ -88,6 +88,13 @@ impl Parser {
         if !identifier(self.peek()) { self.fail("expected identifier") }
         self.node(mut p, k)
     }
+    fn trait_ref(mut self, mut p: Program) -> i64 {
+        let x = self.name(mut p, .Type)
+        if !self.eat(".") { return x }
+        let y = self.name(mut p, .Type)
+        p.nodes[y].a = x
+        y
+    }
     fn type_params(mut self, mut p: Program, owner: i64) {
         self.need("[")
         self.lines()
@@ -96,6 +103,14 @@ impl Parser {
         while !self.eat("]") {
             let param = self.name(mut p, .TypeParam)
             if tail < 0 { p.nodes[owner].tparams = param } else { p.nodes[tail].next = param }
+            if self.eat(":") {
+                var last = -1
+                while true {
+                    let bound = self.trait_ref(mut p)
+                    append(mut p, param, mut last, bound)
+                    if !self.eat("+") { break }
+                }
+            }
             tail = param
             self.separator("]")
         }
@@ -116,12 +131,7 @@ impl Parser {
             p.nodes[r].a = self.typename(mut p)
             return r
         }
-        var x = self.name(mut p, .Type)
-        if self.eat(".") {
-            let y = self.name(mut p, .Type)
-            p.nodes[y].a = x
-            x = y
-        }
+        let x = self.trait_ref(mut p)
         if p.nodes[x].a < 0 && p.nodes[x].s == "Vec" && self.eat("[") {
             if self.at("soa") && identifier(self.tokens[self.pos + 1].s) {
                 self.pos += 1
@@ -540,12 +550,17 @@ impl Parser {
             self.lines()
         }
         p.nodes[x].end_line = self.tokens[self.pos - 1].line
+        p.nodes[x].index = p.nodes.len()
         x
     }
-    fn function(mut self, mut p: Program, method: bool) -> i64 {
+    fn function(mut self, mut p: Program, method: bool, has_body: bool) -> i64 {
         self.need("fn")
         let f = self.name(mut p, .Fn)
-        if self.at("[") { self.type_params(mut p, f) }
+        if !has_body { p.nodes[f].k = .TraitFn }
+        if self.at("[") {
+            if !has_body { self.fail("generic trait methods are not supported") }
+            self.type_params(mut p, f)
+        }
         self.need("(")
         var tail = -1
         while !self.eat(")") {
@@ -559,7 +574,7 @@ impl Parser {
                 self.need(":")
                 p.nodes[arg].a = self.typename(mut p)
             } else if self.eat(".") {
-                if writable || moving { self.fail("invalid projection receiver") }
+                if !has_body || writable || moving { self.fail("invalid projection receiver") }
                 self.need("{")
                 self.lines()
                 var last = -1
@@ -602,7 +617,7 @@ impl Parser {
                 }
             }
         }
-        let saved = self.pos
+        var saved = self.pos
         self.lines()
         var req = -1
         var ens = -1
@@ -616,7 +631,14 @@ impl Parser {
                 if ens < 0 { p.nodes[f].ens = c } else { p.nodes[ens].next = c }
                 ens = c
             }
+            saved = self.pos
             self.lines()
+        }
+        if !has_body {
+            if self.at("{") { self.fail("trait methods cannot have bodies") }
+            self.pos = saved
+            p.nodes[f].end_line = self.tokens[saved - 1].line
+            return f
         }
         if req < 0 && ens < 0 { self.pos = saved }
         p.nodes[f].b = self.block(mut p)
@@ -673,7 +695,20 @@ impl Parser {
         let required = self.at("must") && self.tokens[self.pos + 1].s == "struct"
         if required { self.pos += 1 }
         var x = -1
-        if self.at("fn") { x = self.function(mut p, false) }
+        if self.at("fn") { x = self.function(mut p, false, true) }
+        else if self.at("trait") && identifier(self.tokens[self.pos + 1].s) {
+            self.pos += 1
+            x = self.name(mut p, .Trait)
+            p.traits.push(x)
+            self.need("{")
+            self.lines()
+            var tail = -1
+            while !self.eat("}") {
+                let f = self.function(mut p, true, false)
+                append(mut p, x, mut tail, f)
+                if self.eat(";") { self.lines() } else { self.separator("}") }
+            }
+        }
         else if self.at("effect") && identifier(self.tokens[self.pos + 1].s) {
             self.pos += 1
             x = self.name(mut p, .Effect)
@@ -734,14 +769,26 @@ impl Parser {
                 self.separator("}")
             }
         } else if !visible && self.eat("impl") {
-            x = self.name(mut p, .Impl)
+            let first = self.trait_ref(mut p)
+            if self.eat("for") {
+                let target = self.trait_ref(mut p)
+                let n = p.nodes[target]
+                x = p.add(.Impl, n.file, n.line, n.col, n.s)
+                p.nodes[x].a = target
+                p.nodes[x].b = first
+                p.impls.push(x)
+            } else {
+                if p.nodes[first].a >= 0 { self.fail("expected 'for'") }
+                x = first
+                p.nodes[x].k = .Impl
+            }
             if self.at("[") { self.type_params(mut p, x) }
             self.need("{")
             self.lines()
             var tail = -1
             while !self.eat("}") {
-                let public = self.eat("pub")
-                let f = self.function(mut p, true)
+                let public = p.nodes[x].b < 0 && self.eat("pub")
+                let f = self.function(mut p, true, true)
                 p.nodes[f].visible = public
                 append(mut p, x, mut tail, f)
                 self.lines()

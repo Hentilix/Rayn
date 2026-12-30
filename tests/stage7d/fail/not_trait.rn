@@ -1,0 +1,4 @@
+// E0301 3:13 expected trait 'A'
+struct A {}
+struct X[T: A] {}
+fn main() {}

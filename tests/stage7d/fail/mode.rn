@@ -1,0 +1,4 @@
+// E0301 3:27 trait method parameter mode mismatch
+trait A { fn f(self, x: Self) -> i64 }
+impl A for i64 { fn f(mut self, y: Self) -> i64 { 0 } }
+fn main() {}

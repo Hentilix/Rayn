@@ -1,0 +1,5 @@
+// E0301 5:40 type 'i64' does not implement trait 'A'
+trait A {}
+struct Box[T] { x: T }
+impl Box[T: A] { fn get(self) -> T { self.x } }
+fn main() { let x = Box { x: 1 }; x.get() }

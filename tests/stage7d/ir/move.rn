@@ -1,0 +1,11 @@
+struct Box[T] { val: T }
+trait Identity { fn id(self) -> Self }
+impl Identity for Box[T] { fn id(self) -> Self { self } }
+fn main() {
+    var v = Vec[i64].new()
+    v.push(9)
+    let a = Box { val: v }
+    let b = a.id()
+    assert(b.val[0] == 9, "move")
+    println("move")
+}

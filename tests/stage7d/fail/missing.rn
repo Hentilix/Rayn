@@ -1,0 +1,4 @@
+// E0302 3:12 missing trait method 'f'
+trait A { fn f(self) }
+impl A for i64 {}
+fn main() {}

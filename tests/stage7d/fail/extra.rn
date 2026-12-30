@@ -1,0 +1,4 @@
+// E0302 3:21 method 'g' is not a member of trait 'A'
+trait A {}
+impl A for i64 { fn g() {} }
+fn main() {}

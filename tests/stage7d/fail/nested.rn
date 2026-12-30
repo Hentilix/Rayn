@@ -1,0 +1,7 @@
+// E0301 7:17 type 'Box[Raw]' does not implement trait 'Eq'
+trait Eq {}
+struct Raw {}
+struct Box[T] { x: T }
+impl Eq for Box[T: Eq] {}
+fn test[T: Eq](x: T) {}
+fn main() { test(Box { x: Raw {} }) }

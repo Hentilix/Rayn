@@ -1,0 +1,5 @@
+// E0301 5:26 ambiguous trait method 'tag'
+use api.{A}
+trait B { fn tag(self) -> i64 }
+impl B for i64 { fn tag(self) -> i64 { 1 } }
+fn main() { let x = 1; x.tag() }

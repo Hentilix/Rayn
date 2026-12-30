@@ -1,0 +1,3 @@
+// E0302 3:26 unknown function 'tag'
+use mods.bound
+fn main() { let x = 1; x.tag() }

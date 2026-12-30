@@ -1,0 +1,4 @@
+// E0401 4:24 immutable or non-addressable target
+trait A { fn inc(mut self) }
+impl A for i64 { fn inc(mut self) { self += 1 } }
+fn main() { let n = 1; n.inc() }

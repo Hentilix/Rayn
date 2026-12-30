@@ -1,0 +1,2 @@
+use mods.api
+pub fn f[K: api.A](x: K) -> i64 { x.tag() }

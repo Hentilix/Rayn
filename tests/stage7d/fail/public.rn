@@ -1,0 +1,3 @@
+// E0201 2:11 expected 'fn'
+trait A { pub fn f() }
+fn main() {}

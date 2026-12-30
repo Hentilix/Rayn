@@ -1,0 +1,4 @@
+// E0301 3:53 trait method provenance mismatch
+trait A { fn f(self, x: Self) -> ref Self of(self) }
+impl A for i64 { fn f(self, y: Self) -> ref Self of(y) { y } }
+fn main() {}

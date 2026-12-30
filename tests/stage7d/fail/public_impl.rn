@@ -1,0 +1,4 @@
+// E0201 3:18 expected 'fn'
+trait A { fn f() }
+impl A for i64 { pub fn f() {} }
+fn main() {}

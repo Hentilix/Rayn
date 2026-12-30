@@ -1,0 +1,5 @@
+// E0601 4:26 parameter 'result' conflicts with ensures
+trait Get { fn get(self, x: i64) -> i64 ensures result > 0 }
+struct Box[T] {}
+impl Get for Box[T] { fn get(self, result: i64) -> i64 { -1 } }
+fn main() {}

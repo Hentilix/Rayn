@@ -1,0 +1,6 @@
+// E0301 5:16 specialized trait impl is not supported
+trait A {}
+struct Box[T] { x: T }
+struct Local {}
+impl A for Box[Local] {}
+fn main() {}

@@ -1,0 +1,5 @@
+// E0405 5:11 unconsumed must t
+must struct Token {}
+trait Show { fn show(self) }
+impl Show for Token { fn show(self) {} }
+fn main() { let t = Token {}; t.show() }

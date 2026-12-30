@@ -1,0 +1,4 @@
+// E0402 4:44 target is still borrowed by r
+trait A { fn read(self) -> ref Self }
+impl A for i64 { fn read(self) -> ref Self { self } }
+fn main() { var x = 1; let r = x.read(); x = 2; assert(r == 1, "borrow") }

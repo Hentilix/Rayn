@@ -1,0 +1,5 @@
+// E0405 5:43 expected take argument
+must struct Token {}
+trait Close { fn close(take self) }
+impl Close for Token { fn close(take self) {} }
+fn main() { let t = Token {}; Close.close(t) }

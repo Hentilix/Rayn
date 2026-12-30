@@ -867,8 +867,7 @@ pub fn prove_program(mut p: Program) {
             param = p.nodes[param].next
         }
         // Function bodies occupy contiguous parser arena ranges.
-        var end = n.b
-        while end < p.nodes.len() && p.nodes[end].k != .Fn { end += 1 }
+        let end = p.nodes[n.b].index
         for i in n.b..end {
             let k = p.nodes[i].k
             if k == .Let || k == .For { r.collect(mut p, i, p.nodes[i].ty) }

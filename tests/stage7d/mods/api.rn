@@ -1,0 +1,5 @@
+pub trait A { fn tag(self) -> i64 }
+impl A for i64 { fn tag(self) -> i64 { self } }
+pub struct Remote { pub x: i64 }
+trait Private {}
+pub trait ReadRemote { fn get(self, item: Remote) -> i64 }

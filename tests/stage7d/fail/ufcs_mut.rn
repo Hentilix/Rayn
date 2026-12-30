@@ -1,0 +1,4 @@
+// E0401 4:30 expected mut argument
+trait A { fn inc(mut self) }
+impl A for i64 { fn inc(mut self) { self += 1 } }
+fn main() { var n = 1; A.inc(n) }

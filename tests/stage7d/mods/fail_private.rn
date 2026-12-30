@@ -1,0 +1,4 @@
+// E0304 3:13 private member 'Private'
+use api
+fn f[T: api.Private]() {}
+fn main() {}

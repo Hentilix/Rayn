@@ -1,0 +1,5 @@
+// E0301 5:39 type 'i64' does not implement trait 'A'
+trait A {}
+trait Read { fn read(self) }
+impl Read for Vec[T: A] { fn read(self) {} }
+fn main() { let x = Vec[i64].new(); x.read() }

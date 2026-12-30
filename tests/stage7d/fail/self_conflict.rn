@@ -1,0 +1,4 @@
+// E0301 4:50 type mismatch: expected Box[i64], got Box[bool]
+struct Box[T] { x: T }
+impl Box[T] { fn pair(x: T, y: Self) -> Self { y } }
+fn main() { let b = Box { x: true }; Box.pair(1, b) }

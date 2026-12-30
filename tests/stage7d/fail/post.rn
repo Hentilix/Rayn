@@ -1,0 +1,4 @@
+// E0603 3:48 postcondition not proved
+trait Id { fn id(self, x: i64) -> i64 ensures result == x }
+impl Id for i64 { fn id(self, y: i64) -> i64 { 0 } }
+fn main() {}

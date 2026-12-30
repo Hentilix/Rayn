@@ -64,11 +64,19 @@ fn soa_col(mut p: Program, t: i64, field: i64) -> i64 {
     col
 }
 
-fn simd_type(mut p: Program, x: i64, elem: i64, lanes: i64) -> i64 {
+fn check_simd(mut p: Program, x: i64, elem: i64, lanes: i64) {
+    if elem < 0 {
+        if lanes != 2 && lanes != 4 && lanes != 16 && lanes != 32 { panic(p.error(x, "unsupported Simd lane count")) }
+        return
+    }
     if elem != p.integer && elem != p.float64 && elem != p.byte { panic(p.error(x, "unsupported Simd element type")) }
     if (elem != p.byte && lanes != 2 && lanes != 4) || (elem == p.byte && lanes != 16 && lanes != 32) {
         panic(p.error(x, "unsupported Simd lane count"))
     }
+}
+
+fn simd_type(mut p: Program, x: i64, elem: i64, lanes: i64) -> i64 {
+    check_simd(mut p, x, elem, lanes)
     for t in p.simds {
         if p.nodes[t].a == elem && p.nodes[t].index == lanes { return t }
     }
@@ -182,7 +190,7 @@ fn check_tparams(mut p: Program, x: i64, outer: i64) -> i64 {
         let s = p.nodes[i].s
         distinct(mut p, head, i)
         if lookup(mut p, outer, s) >= 0 { panic(p.error(i, "duplicate '" + s + "'")) }
-        if oneof(s, "i64 f64 u8 bool str void Vec Simd") { panic(p.error(i, "invalid type parameter name")) }
+        if oneof(s, "i64 f64 u8 bool str void Vec Simd Self") { panic(p.error(i, "invalid type parameter name")) }
         count += 1
         i = p.nodes[i].next
     }
@@ -238,6 +246,7 @@ fn clone_node(mut p: Program, x: i64) -> i64 {
         if n.k != .Throw { n.c = clone_node(mut p, n.c) }
         n.list = clone_list(mut p, n.list)
     }
+    if n.k == .Block { n.index = p.nodes.len() }
     p.nodes[dst] = n
     dst
 }
@@ -250,6 +259,12 @@ fn type_instance(mut m: Mono, t: i64) -> i64 {
 }
 
 fn bind_owner(mut p: Program, mut m: Mono, t: i64, params: i64) {
+    m.binds.push(TypeBind { name: "Self", ty: t })
+    if params < 0 { return }
+    if p.nodes[t].k == .Vector {
+        m.binds.push(TypeBind { name: p.nodes[params].s, ty: p.nodes[t].a })
+        return
+    }
     let i = type_instance(mut m, t)
     var param = params
     var j = 0
@@ -260,9 +275,105 @@ fn bind_owner(mut p: Program, mut m: Mono, t: i64, params: i64) {
     }
 }
 
+fn target_base(mut p: Program, t: i64) -> i64 {
+    if p.nodes[t].k == .Vector { return p.vec_tmpl }
+    if aggregate(mut p, t) && p.nodes[t].owner >= 0 { return p.nodes[t].owner }
+    t
+}
+
+fn satisfies_trait(mut p: Program, mut m: Mono, site: i64, t: i64, iface: i64, depth: i64) -> bool {
+    if depth >= 64 { panic(p.error(site, "trait bound depth limit exceeded")) }
+    let base = target_base(mut p, t)
+    for d in p.impls {
+        if p.nodes[d].sym == iface && p.nodes[d].owner == base {
+            return impl_bounds(mut p, mut m, site, t, d, depth + 1, false)
+        }
+    }
+    false
+}
+
+fn check_inst_bounds(mut p: Program, mut m: Mono, site: i64, param: i64, t: i64, depth: i64, required: bool) -> bool {
+    var b = p.nodes[param].list
+    while b >= 0 {
+        if !satisfies_trait(mut p, mut m, site, t, p.nodes[b].sym, depth) {
+            if required { panic(p.error(site, "type '" + p.nodes[t].s + "' does not implement trait '" + p.nodes[b].s + "'")) }
+            return false
+        }
+        b = p.nodes[b].next
+    }
+    true
+}
+
+fn impl_bounds(mut p: Program, mut m: Mono, site: i64, t: i64, d: i64, depth: i64, required: bool) -> bool {
+    var param = p.nodes[d].tparams
+    if param < 0 { return true }
+    if p.nodes[t].k == .Vector {
+        return check_inst_bounds(mut p, mut m, site, param, p.nodes[t].a, depth, required)
+    }
+    let index = type_instance(mut m, t)
+    var j = 0
+    while param >= 0 {
+        if !check_inst_bounds(mut p, mut m, site, param, m.type_insts[index].args[j], depth, required) { return false }
+        param = p.nodes[param].next
+        j += 1
+    }
+    true
+}
+
+fn check_args(mut p: Program, mut m: Mono, site: i64, tmpl: i64, mut args: Vec[i64]) {
+    var param = p.nodes[tmpl].tparams
+    for t in args {
+        check_inst_bounds(mut p, mut m, site, param, t, 0, true)
+        param = p.nodes[param].next
+    }
+}
+
+fn trait_visible(mut p: Program, file: i64, iface: i64) -> bool {
+    let n = p.nodes[iface]
+    if n.file == file { return true }
+    if !n.visible { return false }
+    var d = p.modules[file].items
+    while d >= 0 {
+        let item = p.nodes[d]
+        if item.k == .Use && item.module == n.file && (item.list < 0 || lookup(mut p, item.list, n.s) >= 0) {
+            return true
+        }
+        d = item.next
+    }
+    false
+}
+
+fn trait_method(mut p: Program, mut m: Mono, key: i64, t: i64, iface: i64) -> i64 {
+    let base = target_base(mut p, t)
+    let name = p.nodes[key].s
+    var found = -1
+    var rejected = -1
+    for d in p.impls {
+        let n = p.nodes[d]
+        if n.owner != base { continue }
+        if iface >= 0 {
+            if n.sym != iface { continue }
+        } else if !trait_visible(mut p, p.nodes[key].file, n.sym) { continue }
+        let f = lookup(mut p, n.list, name)
+        if f < 0 { continue }
+        if p.nodes[t].tparams < 0 && !impl_bounds(mut p, mut m, key, t, d, 1, false) {
+            rejected = d
+            continue
+        }
+        if found >= 0 { panic(p.error(key, "ambiguous trait method '" + name + "'")) }
+        found = f
+    }
+    if found < 0 && rejected >= 0 { impl_bounds(mut p, mut m, key, t, rejected, 1, true) }
+    if found < 0 && iface >= 0 {
+        panic(p.error(key, "type '" + p.nodes[t].s + "' does not implement trait '" + p.nodes[iface].s + "'"))
+    }
+    found
+}
+
 fn instantiate_type(mut p: Program, mut m: Mono, site: i64, tmpl: i64, mut args: Vec[i64]) -> i64 {
     arity(mut p, site, tmpl, args.len())
     if args.len() == 0 { return tmpl }
+    check_args(mut p, mut m, site, tmpl, mut args)
     for i in 0..m.type_insts.len() {
         if m.type_insts[i].template != tmpl { continue }
         var j = 0
@@ -409,7 +520,7 @@ fn method(mut p: Program, t: i64, s: str) -> i64 {
     var d = p.modules[p.nodes[t].file].items
     while d >= 0 {
         let n = p.nodes[d]
-        if n.k == .Impl && n.s == p.nodes[base].s {
+        if n.k == .Impl && n.b < 0 && n.s == p.nodes[base].s {
             let f = lookup(mut p, n.list, s)
             if f >= 0 { return f }
         }
@@ -418,9 +529,14 @@ fn method(mut p: Program, t: i64, s: str) -> i64 {
     -1
 }
 
-fn provenance(mut p: Program, f: i64) {
+fn ref_param(mut p: Program, i: i64, syntax: bool) -> bool {
+    let ty = if syntax { p.nodes[i].a } else { p.nodes[i].ty }
+    ty >= 0 && p.nodes[ty].k == .Ref
+}
+
+fn provenance(mut p: Program, f: i64, syntax: bool) {
     let n = p.nodes[f]
-    if p.nodes[n.ty].k != .Ref {
+    if !ref_param(mut p, f, syntax) {
         if n.prov >= 0 { panic(p.error(f, "provenance requires ref result")) }
         return
     }
@@ -434,7 +550,7 @@ fn provenance(mut p: Program, f: i64) {
             if !p.nodes[i].take {
                 count += 1
                 sole = i
-                if p.nodes[p.nodes[i].ty].k == .Ref { refs += 1; shared = i }
+                if ref_param(mut p, i, syntax) { refs += 1; shared = i }
             }
             i = p.nodes[i].next
         }
@@ -452,7 +568,7 @@ fn provenance(mut p: Program, f: i64) {
         if param < 0 { panic(p.error(src, "unknown provenance source")) }
         if p.nodes[param].take { panic(p.error(src, "take parameter cannot be provenance source")) }
         p.nodes[src].sym = param
-        if p.nodes[p.nodes[param].ty].k != .Ref { p.nodes[param].by_ptr = true }
+        if !syntax && !ref_param(mut p, param, false) { p.nodes[param].by_ptr = true }
         src = p.nodes[src].next
     }
 }
@@ -582,19 +698,15 @@ fn signature(mut p: Program, mut m: Mono, f: i64, owner: i64) {
         }
         i = p.nodes[i].next
     }
-    provenance(mut p, f)
+    provenance(mut p, f, false)
     if n.throws >= 0 {
         p.nodes[f].throws = throwing(mut p, resolve(mut p, mut m, n.throws), f)
         p.nodes[f].eff_kind = 1
     }
+    check_effects(mut p, n.effs, -1)
     var eff = n.effs
     while eff >= 0 {
-        let e = effect_name(mut p, eff)
-        var prev = n.effs
-        while prev != eff {
-            if p.nodes[prev].sym == e { panic(p.error(eff, "duplicate effect")) }
-            prev = p.nodes[prev].next
-        }
+        let e = p.nodes[eff].sym
         p.nodes[f].eff_kind = p.nodes[f].eff_kind | p.nodes[e].state
         eff = p.nodes[eff].next
     }
@@ -603,6 +715,7 @@ fn signature(mut p: Program, mut m: Mono, f: i64, owner: i64) {
 fn bind_function(mut p: Program, mut m: Mono, i: i64) {
     let block = m.fn_insts[i].impl_node
     if block >= 0 { bind_owner(mut p, mut m, m.fn_insts[i].owner, p.nodes[block].tparams) }
+    else if m.fn_insts[i].owner >= 0 { bind_owner(mut p, mut m, m.fn_insts[i].owner, -1) }
     var param = p.nodes[m.fn_insts[i].template].tparams
     var j = 0
     while param >= 0 {
@@ -613,6 +726,8 @@ fn bind_function(mut p: Program, mut m: Mono, i: i64) {
 }
 
 fn instantiate_fn(mut p: Program, mut m: Mono, site: i64, tmpl: i64, owner: i64, impl_node: i64, mut args: Vec[i64]) -> i64 {
+    check_args(mut p, mut m, site, tmpl, mut args)
+    if impl_node >= 0 { impl_bounds(mut p, mut m, site, owner, impl_node, 0, true) }
     for i in 0..m.fn_insts.len() {
         if m.fn_insts[i].template != tmpl || m.fn_insts[i].owner != owner { continue }
         var j = 0
@@ -678,6 +793,29 @@ fn unify_pattern(mut p: Program, mut m: Mono, mut vars: Vec[TypeBind], pattern: 
     }
 }
 
+// In a bare static call Self denotes Owner[impl parameters]. Propagate
+// information in both directions between that pattern and the other formals.
+fn infer_self(mut p: Program, mut m: Mono, mut vars: Vec[TypeBind], owner: i64, split: i64, site: i64) {
+    let last = vars.len() - 1
+    let t = vars[last].ty
+    if t >= 0 {
+        let actual = p.unwrap_ref(t)
+        if p.nodes[actual].owner != owner { panic(p.error(site, "expected instance of '" + p.nodes[owner].s + "'")) }
+        let index = type_instance(mut m, actual)
+        for j in 0..split {
+            if vars[j].ty < 0 { vars[j].ty = m.type_insts[index].args[j] }
+        }
+        vars[last].ty = actual
+        return
+    }
+    var args = Vec[i64].new()
+    for j in 0..split {
+        if vars[j].ty < 0 { return }
+        args.push(vars[j].ty)
+    }
+    vars[last].ty = instantiate_type(mut p, mut m, site, owner, mut args)
+}
+
 fn ready(mut p: Program, mut vars: Vec[TypeBind], pattern: i64) -> bool {
     let n = p.nodes[pattern]
     if n.k == .Ref { return ready(mut p, mut vars, n.a) }
@@ -712,7 +850,278 @@ fn check_vectors(mut p: Program) {
     }
 }
 
+fn trait_symbol(mut p: Program, mut m: Mono, x: i64) -> i64 {
+    let t = type_name(mut p, mut m, x)
+    if t < 0 { panic(p.error(x, "unknown trait '" + p.nodes[x].s + "'")) }
+    if p.nodes[t].k != .Trait { panic(p.error(x, "expected trait '" + p.nodes[x].s + "'")) }
+    t
+}
+
+fn check_bounds(mut p: Program, mut m: Mono, d: i64) {
+    var param = p.nodes[d].tparams
+    while param >= 0 {
+        let head = p.nodes[param].list
+        var b = head
+        while b >= 0 {
+            let sym = trait_symbol(mut p, mut m, b)
+            var prev = head
+            while prev != b {
+                if p.nodes[prev].sym == sym { panic(p.error(b, "duplicate trait bound")) }
+                prev = p.nodes[prev].next
+            }
+            p.nodes[b].sym = sym
+            b = p.nodes[b].next
+        }
+        param = p.nodes[param].next
+    }
+}
+
+// Compare open signatures without laying out a fictitious instantiation.
+// Named types and impl parameters use arena identities, including across imports.
+fn sig_type(mut p: Program, mut m: Mono, x: i64, block: i64, formal: bool) -> str {
+    if x < 0 { return "void" }
+    let n = p.nodes[x]
+    if n.k == .Ref { return "ref " + sig_type(mut p, mut m, n.a, block, formal) }
+    if n.b >= 0 {
+        let elem = sig_type(mut p, mut m, n.b, block, formal)
+        if n.c >= 0 { return "Simd[" + elem + "," + p.nodes[n.c].s + "]" }
+        return (if n.is_soa { "soa" } else { i64_to_str(p.vec_tmpl) }) + "[" + elem + "]"
+    }
+    if n.a < 0 && n.list < 0 {
+        if n.s == "void" { return "void" }
+        if n.s == "Self" {
+            if block < 0 { return "Self" }
+            var key = i64_to_str(p.nodes[block].owner)
+            var i = p.nodes[block].tparams
+            if i < 0 { return key }
+            key += "["
+            while i >= 0 {
+                key += i64_to_str(i)
+                i = p.nodes[i].next
+                if i >= 0 { key += "," }
+            }
+            return key + "]"
+        }
+        if !formal {
+            let param = lookup(mut p, p.nodes[block].tparams, n.s)
+            if param >= 0 { return i64_to_str(param) }
+        }
+    }
+    let t = type_name(mut p, mut m, x)
+    if !aggregate(mut p, t) && t != p.integer && t != p.float64 && t != p.boolean && t != p.string && t != p.byte {
+        panic(p.error(x, "unknown type '" + n.s + "'"))
+    }
+    var key = i64_to_str(t)
+    var count = 0
+    var arg = n.list
+    while arg >= 0 {
+        key += if count == 0 { "[" } else { "," }
+        key += sig_type(mut p, mut m, arg, block, formal)
+        count += 1
+        arg = p.nodes[arg].next
+    }
+    arity(mut p, x, t, count)
+    if count > 0 { key += "]" }
+    key
+}
+
+fn sig_types_equal(mut p: Program, mut m: Mono, a: i64, b: i64, d: i64) -> bool {
+    sig_type(mut p, mut m, a, d, true) == sig_type(mut p, mut m, b, d, false)
+}
+
+fn check_effects(mut p: Program, head: i64, tf: i64) {
+    var i = head
+    while i >= 0 {
+        let e = effect_name(mut p, i)
+        var prev = head
+        while prev != i {
+            if p.nodes[prev].sym == e { panic(p.error(i, "duplicate effect")) }
+            prev = p.nodes[prev].next
+        }
+        if tf >= 0 {
+            var allowed = p.nodes[tf].effs
+            while allowed >= 0 && p.nodes[allowed].sym != e { allowed = p.nodes[allowed].next }
+            if allowed < 0 { panic(p.error(i, "effect not allowed by trait")) }
+        }
+        i = p.nodes[i].next
+    }
+}
+
+// Resolve closed parts with the ordinary type checker. For an open type,
+// retain its known outer constructor so restrictions on Vec and throws
+// also apply before a generic impl has any concrete callers.
+fn check_sig_type(mut p: Program, mut m: Mono, mut vars: Vec[TypeBind], owner: i64, x: i64) -> i64 {
+    if ready(mut p, mut vars, x) { return resolve(mut p, mut m, x) }
+    let n = p.nodes[x]
+    if n.k == .Ref {
+        if p.nodes[n.a].k == .Ref { panic(p.error(x, "nested ref type")) }
+        check_sig_type(mut p, mut m, mut vars, owner, n.a)
+        return x
+    }
+    if n.b >= 0 {
+        let elem = check_sig_type(mut p, mut m, mut vars, owner, n.b)
+        if n.c >= 0 {
+            if literal(mut p, n.c) != p.integer { panic(p.error(x, "unsupported Simd lane count")) }
+            check_simd(mut p, x, elem, p.nodes[n.c].index)
+            return x
+        }
+        if elem >= 0 && p.nodes[elem].k == .Ref { panic(p.error(x, "cannot store ref in Vec")) }
+        if elem >= 0 && p.nodes[elem].is_must { panic(p.error(x, "cannot store must in Vec")) }
+        if elem >= 0 && n.is_soa && !p.nodes[elem].is_soa { panic(p.error(x, "Vec[soa T] requires soa struct")) }
+        return p.vec_tmpl
+    }
+    if n.list < 0 { return if n.s == "Self" { owner } else { -1 } }
+    var arg = n.list
+    while arg >= 0 {
+        check_sig_type(mut p, mut m, mut vars, owner, arg)
+        arg = p.nodes[arg].next
+    }
+    type_name(mut p, mut m, x)
+}
+
+fn check_trait_types(mut p: Program, mut m: Mono, f: i64, block: i64) {
+    let n = p.nodes[f]
+    var vars = Vec[TypeBind].new()
+    vars.push(TypeBind { name: "Self", ty: -1 })
+    if block >= 0 { add_params(mut p, mut vars, p.nodes[block].tparams) }
+    let owner = if block < 0 { -1 } else { p.nodes[block].owner }
+    var i = n.list
+    while i >= 0 {
+        let a = p.nodes[i]
+        if a.a >= 0 { check_sig_type(mut p, mut m, mut vars, owner, a.a) }
+        if ref_param(mut p, i, true) {
+            if a.take { panic(p.error(i, "cannot take ref")) }
+            if a.writable { panic(p.error(i, "immutable ref parameter")) }
+        }
+        i = a.next
+    }
+    if n.a >= 0 && (p.nodes[n.a].a >= 0 || p.nodes[n.a].s != "void" || p.nodes[n.a].list >= 0) {
+        check_sig_type(mut p, mut m, mut vars, owner, n.a)
+    }
+    if n.throws >= 0 {
+        let t = check_sig_type(mut p, mut m, mut vars, owner, n.throws)
+        if t >= 0 && (p.nodes[t].k == .Ref || p.nodes[t].is_must) { panic(p.error(f, "invalid error type")) }
+    }
+}
+
+fn trait_declarations(mut p: Program, mut m: Mono) {
+    for t in p.traits {
+        var f = p.nodes[t].list
+        while f >= 0 {
+            distinct(mut p, p.nodes[t].list, f)
+            let n = p.nodes[f]
+            if n.ens >= 0 && lookup(mut p, n.list, "result") >= 0 {
+                panic(p.error(f, "parameter 'result' conflicts with ensures"))
+            }
+            var i = n.list
+            while i >= 0 {
+                distinct(mut p, n.list, i)
+                sig_type(mut p, mut m, p.nodes[i].a, -1, true)
+                i = p.nodes[i].next
+            }
+            sig_type(mut p, mut m, n.a, -1, true)
+            sig_type(mut p, mut m, n.throws, -1, true)
+            provenance(mut p, f, true)
+            f = n.next
+        }
+    }
+    for d in p.impls {
+        let n = p.nodes[d]
+        let iface = trait_symbol(mut p, mut m, n.b)
+        let vec = n.s == "Vec" && p.nodes[n.a].a < 0
+        let t = if vec { p.vec_tmpl } else { type_name(mut p, mut m, n.a) }
+        if !vec && !aggregate(mut p, t) && t != p.integer && t != p.float64 && t != p.boolean && t != p.string && t != p.byte {
+            panic(p.error(n.a, "invalid trait impl target"))
+        }
+        if p.nodes[iface].file != n.file && (!aggregate(mut p, t) || p.nodes[t].file != n.file) {
+            panic(p.error(d, "orphan impl requires local trait or type"))
+        }
+        let count = check_tparams(mut p, d, -1)
+        var arg = n.tparams
+        while arg >= 0 {
+            if aggregate(mut p, global(mut p, n.file, p.nodes[arg].s)) {
+                panic(p.error(arg, "specialized trait impl is not supported"))
+            }
+            arg = p.nodes[arg].next
+        }
+        if vec {
+            if count != 1 { panic(p.error(d, "expected one type parameter for Vec")) }
+        } else { arity(mut p, d, t, count) }
+        for prev in p.impls {
+            if prev == d { break }
+            if p.nodes[prev].sym == iface && p.nodes[prev].owner == t { panic(p.error(d, "duplicate trait impl")) }
+        }
+        p.nodes[d].sym = iface
+        p.nodes[d].owner = t
+    }
+}
+
+fn inherit_contract(mut p: Program, head: i64, tf: i64, f: i64, extra: i64) -> i64 {
+    if head < 0 { return extra }
+    let start = p.nodes.len()
+    let first = clone_list(mut p, head)
+    for x in start..p.nodes.len() {
+        if p.nodes[x].k != .Name { continue }
+        var a = p.nodes[tf].list
+        var b = p.nodes[f].list
+        while a >= 0 {
+            if p.nodes[a].s == p.nodes[x].s { p.nodes[x].s = p.nodes[b].s; break }
+            a = p.nodes[a].next
+            b = p.nodes[b].next
+        }
+    }
+    var last = first
+    while p.nodes[last].next >= 0 { last = p.nodes[last].next }
+    p.nodes[last].next = extra
+    first
+}
+
+fn trait_signature(mut p: Program, mut m: Mono, d: i64, f: i64) {
+    let n = p.nodes[f]
+    let iface = p.nodes[d].sym
+    let tf = lookup(mut p, p.nodes[iface].list, n.s)
+    if tf < 0 { panic(p.error(f, "method '" + n.s + "' is not a member of trait '" + p.nodes[iface].s + "'")) }
+    let spec = p.nodes[tf]
+    if n.tparams >= 0 { panic(p.error(f, "generic trait methods are not supported")) }
+    if n.req >= 0 { panic(p.error(n.req, "trait impl cannot declare requires")) }
+    if (spec.ens >= 0 || n.ens >= 0) && lookup(mut p, n.list, "result") >= 0 {
+        panic(p.error(f, "parameter 'result' conflicts with ensures"))
+    }
+    check_trait_types(mut p, mut m, f, d)
+    var a = spec.list
+    var b = n.list
+    while a >= 0 && b >= 0 {
+        let x = p.nodes[a]
+        let y = p.nodes[b]
+        distinct(mut p, n.list, b)
+        if (x.a < 0) != (y.a < 0) || y.list >= 0 || x.writable != y.writable || x.take != y.take {
+            panic(p.error(b, "trait method parameter mode mismatch"))
+        }
+        if !sig_types_equal(mut p, mut m, x.a, y.a, d) { panic(p.error(b, "trait method parameter type mismatch")) }
+        a = x.next
+        b = y.next
+    }
+    if a >= 0 || b >= 0 { panic(p.error(f, "trait method parameter count mismatch")) }
+    if !sig_types_equal(mut p, mut m, spec.a, n.a, d) { panic(p.error(f, "trait method return type mismatch")) }
+    if (spec.throws < 0) != (n.throws < 0) || !sig_types_equal(mut p, mut m, spec.throws, n.throws, d) {
+        panic(p.error(f, "trait method throws mismatch"))
+    }
+    check_effects(mut p, n.effs, tf)
+    provenance(mut p, f, true)
+    var src = p.nodes[f].prov
+    while src >= 0 {
+        a = spec.list
+        b = n.list
+        while b != p.nodes[src].sym { a = p.nodes[a].next; b = p.nodes[b].next }
+        if lookup(mut p, p.nodes[tf].prov, p.nodes[a].s) < 0 { panic(p.error(src, "trait method provenance mismatch")) }
+        src = p.nodes[src].next
+    }
+    p.nodes[f].req = inherit_contract(mut p, spec.req, tf, f, -1)
+    p.nodes[f].ens = inherit_contract(mut p, spec.ens, tf, f, n.ens)
+}
+
 fn declare(mut p: Program, mut mono: Mono) {
+    p.vec_tmpl = p.add(.Vector, 0, 1, 1, "Vec")
     p.integer = scalar(mut p, .Int, "i64", "i64", 8)
     p.float64 = scalar(mut p, .Float, "f64", "double", 8)
     p.byte = scalar(mut p, .Byte, "u8", "i8", 1)
@@ -724,6 +1133,7 @@ fn declare(mut p: Program, mut mono: Mono) {
         var d = p.modules[m].items
         while d >= 0 {
             let n = p.nodes[d]
+            if n.s == "Self" && n.k != .Impl { panic(p.error(d, "invalid declaration name 'Self'")) }
             if n.k == .Use && n.list >= 0 {
                 var i = n.list
                 while i >= 0 {
@@ -751,6 +1161,21 @@ fn declare(mut p: Program, mut mono: Mono) {
             d = n.next
         }
     }
+    trait_declarations(mut p, mut mono)
+    for m in 0..p.modules.len() {
+        var d = p.modules[m].items
+        while d >= 0 {
+            check_bounds(mut p, mut mono, d)
+            if p.nodes[d].k == .Impl {
+                var f = p.nodes[d].list
+                while f >= 0 {
+                    check_bounds(mut p, mut mono, f)
+                    f = p.nodes[f].next
+                }
+            }
+            d = p.nodes[d].next
+        }
+    }
     // Compact in parser order. Layout may append new concrete types.
     var count = 0
     for t in p.types {
@@ -759,6 +1184,15 @@ fn declare(mut p: Program, mut mono: Mono) {
     while p.types.len() > count { p.types.pop() }
     for i in 0..count { layout(mut p, mut mono, p.types[i]) }
     effect_declarations(mut p, mut mono)
+    // Resolving Clock/Random may append already typed synthetic operations.
+    for t in p.traits {
+        var f = p.nodes[t].list
+        while f >= 0 {
+            check_trait_types(mut p, mut mono, f, -1)
+            check_effects(mut p, p.nodes[f].effs, -1)
+            f = p.nodes[f].next
+        }
+    }
     check_vectors(mut p)
     for m in 0..p.modules.len() {
         var d = p.modules[m].items
@@ -766,16 +1200,37 @@ fn declare(mut p: Program, mut mono: Mono) {
             let n = p.nodes[d]
             if n.k == .Fn && n.tparams < 0 { signature(mut p, mut mono, d, -1) }
             if n.k == .Impl {
-                let t = global(mut p, m, n.s)
-                if !aggregate(mut p, t) || p.nodes[t].file != m { panic(p.error(d, "expected local type for impl")) }
-                arity(mut p, d, t, check_tparams(mut p, d, -1))
+                var t = n.owner
+                if n.b < 0 {
+                    t = global(mut p, m, n.s)
+                    if !aggregate(mut p, t) || p.nodes[t].file != m { panic(p.error(d, "expected local type for impl")) }
+                    arity(mut p, d, t, check_tparams(mut p, d, -1))
+                }
                 var f = n.list
                 while f >= 0 {
-                    if method(mut p, t, p.nodes[f].s) != f { panic(p.error(f, "duplicate method")) }
-                    check_tparams(mut p, f, n.tparams)
+                    if n.b >= 0 {
+                        distinct(mut p, n.list, f)
+                        trait_signature(mut p, mut mono, d, f)
+                    } else {
+                        if method(mut p, t, p.nodes[f].s) != f { panic(p.error(f, "duplicate method")) }
+                        check_tparams(mut p, f, n.tparams)
+                    }
                     if n.tparams >= 0 || p.nodes[f].tparams >= 0 { p.nodes[f].owner = d }
-                    else { signature(mut p, mut mono, f, t) }
+                    else {
+                        let mark = enter(mut mono)
+                        bind_owner(mut p, mut mono, t, -1)
+                        signature(mut p, mut mono, f, t)
+                        leave(mut mono, mark)
+                    }
                     f = p.nodes[f].next
+                }
+                if n.b >= 0 {
+                    var tf = p.nodes[n.sym].list
+                    while tf >= 0 {
+                        let name = p.nodes[tf].s
+                        if lookup(mut p, n.list, name) < 0 { panic(p.error(d, "missing trait method '" + name + "'")) }
+                        tf = p.nodes[tf].next
+                    }
                 }
             }
             d = n.next
@@ -1242,6 +1697,8 @@ impl Checker {
             if n.s == "u8" { return p.byte }
             t = bound(mut self.mono, n.s)
             if t < 0 { t = global(mut p, n.file, n.s) }
+            if t < 0 && n.s == "bool" { return p.boolean }
+            if t < 0 && n.s == "str" { return p.string }
         }
         if n.k == .Dot && n.a >= 0 && p.nodes[n.a].k == .Name {
             let m = self.prefix(mut p, n.a, -1)
@@ -1486,7 +1943,8 @@ impl Checker {
         var vars = Vec[TypeBind].new()
         if block >= 0 {
             add_params(mut p, mut vars, p.nodes[block].tparams)
-            if p.nodes[owner].owner >= 0 {
+            if p.nodes[owner].k == .Vector { vars[0].ty = p.nodes[owner].a }
+            else if p.nodes[owner].owner >= 0 {
                 let index = type_instance(mut self.mono, owner)
                 for j in 0..vars.len() { vars[j].ty = self.mono.type_insts[index].args[j] }
             }
@@ -1498,6 +1956,9 @@ impl Checker {
             arity(mut p, x, target, args.len())
             for j in 0..args.len() { vars[split + j].ty = args[j] }
         }
+        // Self is a formal pattern binding, never an argument of the template.
+        let open_owner = func && owner >= 0 && p.nodes[owner].tparams >= 0
+        if func && owner >= 0 { vars.push(TypeBind { name: "Self", ty: if open_owner { -1 } else { owner } }) }
         // A bare result T can satisfy ref U either by returning a reference
         // or by borrowing the returned U. Let the arguments decide which.
         let defer_ref = func && want >= 0 && p.nodes[want].k == .Ref && n.a >= 0 &&
@@ -1511,6 +1972,7 @@ impl Checker {
             if init { param = visible(mut p, arg, lookup(mut p, n.list, a.s)) }
             if param < 0 { panic(p.error(arg, "too many arguments")) }
             let pattern = if func || init { p.nodes[param].a } else { param }
+            if open_owner { infer_self(mut p, mut self.mono, mut vars, owner, split, x) }
             let hint = pattern_hint(mut p, mut self.mono, mut vars, pattern)
             let direct = defer_ref && hint < 0 && p.nodes[pattern].a < 0 && p.nodes[pattern].s == p.nodes[n.a].s
             // Only calls and constructors need the result hint. Propagating
@@ -1530,6 +1992,8 @@ impl Checker {
             arg = a.next
         }
         if defer_ref { unify_pattern(mut p, mut self.mono, mut vars, n.a, want, false) }
+        if open_owner { infer_self(mut p, mut self.mono, mut vars, owner, split, x) }
+        if func && owner >= 0 { vars.pop() }
         var types = Vec[i64].new()
         var params = Vec[i64].new()
         for j in 0..vars.len() {
@@ -1546,7 +2010,7 @@ impl Checker {
     }
 
     fn call(mut self, mut p: Program, x: i64, want: i64, tail_site: i64) -> i64 {
-        let n = p.nodes[x]
+        var n = p.nodes[x]
         let applied = p.nodes[n.a].k == .Inst
         let key = if applied { p.nodes[n.a].a } else { n.a }
         let callee = p.nodes[key]
@@ -1595,23 +2059,60 @@ impl Checker {
                 // can reorder or nest the impl's parameters in their result.
                 var t = self.raw_prefix(mut p, left, want)
                 if t >= 0 && p.nodes[t].k == .Use { f = exported(mut p, p.nodes[t].module, key) }
-                else if t >= 0 {
+                else if t >= 0 && p.nodes[t].k == .Trait {
+                    let tf = lookup(mut p, p.nodes[t].list, s)
+                    if tf < 0 { panic(p.error(key, "unknown trait method '" + s + "'")) }
+                    let param = p.nodes[tf].list
+                    if param >= 0 && p.nodes[param].a < 0 {
+                        if n.list < 0 { panic(p.error(key, "missing argument")) }
+                        let arg = p.nodes[n.list]
+                        if arg.writable != p.nodes[param].writable {
+                            panic(p.error(n.list, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
+                        }
+                        if arg.take != p.nodes[param].take {
+                            panic(p.error(n.list, if arg.take { "unexpected take argument" } else { "expected take argument" }))
+                        }
+                        receiver = arg.a
+                        owner = p.unwrap_ref(self.subject(mut p, receiver))
+                        n.list = arg.next
+                        p.nodes[x].list = n.list
+                    } else {
+                        var vars = Vec[TypeBind].new()
+                        vars.push(TypeBind { name: "Self", ty: -1 })
+                        unify_pattern(mut p, mut self.mono, mut vars, p.nodes[tf].a, want, false)
+                        owner = vars[0].ty
+                        if owner < 0 { panic(p.error(key, "cannot infer Self")) }
+                    }
+                    f = trait_method(mut p, mut self.mono, key, owner, t)
+                } else if t >= 0 {
                     owner = t
                     if p.nodes[t].k == .Enum || p.nodes[t].k == .Effect { f = lookup(mut p, p.nodes[t].list, s) }
                     if f >= 0 && p.nodes[f].k == .Variant {
                         owner = expected_instance(mut p, t, want)
                         if owner != t { f = variant(mut p, key, owner) }
                     }
-                    if f < 0 && aggregate(mut p, t) { f = visible(mut p, key, method(mut p, t, s)) }
+                    if f < 0 && aggregate(mut p, t) {
+                        f = method(mut p, t, s)
+                        if f >= 0 { visible(mut p, key, f) }
+                    }
                     if f < 0 && (static || s == "splat" || s == "load") { f = primitive(mut p, t, s) }
+                    if f < 0 {
+                        owner = expected_instance(mut p, t, want)
+                        f = trait_method(mut p, mut self.mono, key, owner, -1)
+                        if f < 0 && aggregate(mut p, t) { panic(p.error(key, "unknown member '" + s + "'")) }
+                    }
                 } else {
                     receiver = left
                     t = if s == "len" && p.nodes[left].k == .Dot { self.view(mut p, left) } else { self.subject(mut p, left) }
                     t = p.unwrap_ref(t)
                     if t == p.never && p.nodes[left].k == .Call { t = p.nodes[p.nodes[left].sym].ty }
                     owner = t
-                    if aggregate(mut p, t) { f = visible(mut p, key, method(mut p, t, s)) }
-                    else if !static && s != "splat" && s != "load" { f = primitive(mut p, t, s) }
+                    if aggregate(mut p, t) {
+                        f = method(mut p, t, s)
+                        if f >= 0 { visible(mut p, key, f) }
+                    } else if !static && s != "splat" && s != "load" { f = primitive(mut p, t, s) }
+                    if f < 0 { f = trait_method(mut p, mut self.mono, key, t, -1) }
+                    if f < 0 && aggregate(mut p, t) { panic(p.error(key, "unknown member '" + s + "'")) }
                 }
             }
         }
@@ -3124,7 +3625,7 @@ impl Moves {
                 }
             }
             if n.k == .Call {
-                self.walk(mut p, n.b, false)
+                self.walk(mut p, n.b, self.by_value[x])
                 self.protect(mut p, start)
             }
         } else if n.k == .Match {
@@ -3183,6 +3684,7 @@ fn mark_moves(mut p: Program) {
             if n.b >= 0 && f.k == .Fn {
                 let base = p.nodes[n.b].base
                 if base >= 0 && (returns_ref || p.nodes[param].by_ptr) { m.borrowed[base] = true }
+                m.by_value[i] = !p.nodes[param].writable && !p.nodes[param].by_ptr
                 param = p.nodes[param].next
             }
             var arg = n.list
@@ -3221,7 +3723,7 @@ pub fn check_program(mut p: Program) {
             let index = fi - ordinary
             checker.mono.cur_fn_depth = checker.mono.fn_insts[index].depth
             bind_function(mut p, mut checker.mono, index)
-        }
+        } else if p.nodes[f].owner >= 0 { bind_owner(mut p, mut checker.mono, p.nodes[f].owner, -1) }
         fi += 1
         checker.locals = -1
         checker.current = f

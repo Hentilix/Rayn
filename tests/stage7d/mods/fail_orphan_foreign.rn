@@ -1,0 +1,4 @@
+// E0301 3:20 orphan impl requires local trait or type
+use api
+impl api.A for api.Remote { fn tag(self) -> i64 { 0 } }
+fn main() {}

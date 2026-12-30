@@ -1,0 +1,4 @@
+// E0302 3:9 unknown type 'A'
+trait A {}
+fn f(x: A) {}
+fn main() {}

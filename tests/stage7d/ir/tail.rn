@@ -1,0 +1,19 @@
+trait Parity {
+    fn even(self) -> bool
+    fn odd(self) -> bool
+}
+impl Parity for i64 {
+    fn even(self) -> bool {
+        if self == 0 { return true }
+        let next = self - 1
+        become next.odd()
+    }
+    fn odd(self) -> bool {
+        if self == 0 { return false }
+        become Parity.even(self - 1)
+    }
+}
+fn main() {
+    assert(Parity.even(100000) && !Parity.odd(100000), "mutual")
+    println("tail")
+}

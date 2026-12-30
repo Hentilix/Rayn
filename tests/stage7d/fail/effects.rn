@@ -1,0 +1,4 @@
+// E0301 3:36 effect not allowed by trait
+trait A { fn run(self) with Clock }
+impl A for i64 { fn run(self) with Random {} }
+fn main() {}

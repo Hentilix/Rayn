@@ -100,6 +100,16 @@ fn values(mut p: Program, head: i64, json: bool) -> str {
     while i >= 0 {
         let n = p.nodes[i]
         let s = match n.k {
+            .TypeParam => {
+                var name = n.s
+                var b = n.list
+                while b >= 0 {
+                    name += if b == n.list { ": " } else { " + " }
+                    name += typename(mut p, b)
+                    b = p.nodes[b].next
+                }
+                name
+            }
             .Contract => expression(mut p, n.a, 1),
             .Type => typename(mut p, i),
             .Ref => typename(mut p, i),
@@ -212,17 +222,19 @@ fn declaration(mut p: Program, n: Node, json: bool) -> str {
     var out = Vec[u8].new()
     var i = n.list
     while i >= 0 {
-        if !json && n.k == .Impl { vec_push_str(mut out, "\n    ") }
+        if !json && (n.k == .Impl || n.k == .Trait) { vec_push_str(mut out, "\n    ") }
         else if i != n.list { vec_push_str(mut out, if json { "," } else { ", " }) }
         vec_push_str(mut out, member(mut p, p.nodes[i], json))
         i = p.nodes[i].next
     }
     let body = str_from_bytes(out)
-    let kind = match n.k { .Struct => "struct", .Enum => "enum", .Effect => "effect", _ => "impl" }
+    let kind = match n.k { .Struct => "struct", .Enum => "enum", .Effect => "effect", .Trait => "trait", _ => "impl" }
+    let target = if n.k == .Impl && n.a >= 0 { typename(mut p, n.a) } else { n.s }
+    let iface = if n.k == .Impl && n.b >= 0 { typename(mut p, n.b) } else { "" }
     if json {
         let key = match n.k { .Struct => "fields", .Enum => "variants", .Effect => "ops", _ => "methods" }
         var s = "{"
-        if n.k == .Impl { s += "\"target\":" + json_quote(n.s) }
+        if n.k == .Impl { s += "\"target\":" + json_quote(target) + ",\"trait\":" + json_quote(iface) }
         else {
             if n.k != .Effect { s += "\"kind\":" + json_quote(kind) + "," }
             if n.k == .Struct { s += "\"soa\":" + boolean(n.is_soa) + ",\"must\":" + boolean(n.is_must) + "," }
@@ -231,8 +243,8 @@ fn declaration(mut p: Program, n: Node, json: bool) -> str {
         return s + type_params(mut p, n, true) + lines(n, true) + "," + json_quote(key) + ":[" + body + "]}"
     }
     let prefix = if n.is_soa { "soa " } else if n.is_must { "must " } else { "" }
-    let title = visibility(n) + prefix + kind + " " + n.s + type_params(mut p, n, false)
-    if n.k == .Impl { return title + " {" + lines(n, false) + body + "\n}" }
+    let title = visibility(n) + prefix + kind + " " + (if iface == "" { "" } else { iface + " for " }) + target + type_params(mut p, n, false)
+    if n.k == .Impl || n.k == .Trait { return title + " {" + lines(n, false) + body + "\n}" }
     title + " { " + body + " }" + lines(n, false)
 }
 
@@ -242,14 +254,14 @@ pub fn emit_outline(mut p: Program, json: bool) -> str {
     if json {
         vec_push_str(mut out, "{\"version\":1,\"command\":\"outline\",\"ok\":true,\"file\":")
         push_json_str(mut out, m.path)
-        for group in 0..5 {
-            let key = match group { 0 => "imports", 1 => "types", 2 => "effects", 3 => "functions", _ => "impls" }
+        for group in 0..6 {
+            let key = match group { 0 => "imports", 1 => "types", 2 => "effects", 3 => "functions", 4 => "impls", _ => "traits" }
             vec_push_str(mut out, "," + json_quote(key) + ":[")
             var first = true
             var i = m.items
             while i >= 0 {
                 let n = p.nodes[i]
-                let category = match n.k { .Use => 0, .Effect => 2, .Fn => 3, .Impl => 4, _ => 1 }
+                let category = match n.k { .Use => 0, .Effect => 2, .Fn => 3, .Impl => 4, .Trait => 5, _ => 1 }
                 if group == category {
                     if !first { out.push(b',') }
                     vec_push_str(mut out, declaration(mut p, n, true))

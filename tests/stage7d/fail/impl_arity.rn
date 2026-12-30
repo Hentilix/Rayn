@@ -1,0 +1,4 @@
+// E0301 3:12 expected one type parameter for Vec
+trait A {}
+impl A for Vec[T, U] {}
+fn main() {}

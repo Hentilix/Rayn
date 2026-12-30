@@ -1,0 +1,29 @@
+trait Inc { fn inc(mut self) }
+impl Inc for i64 { fn inc(mut self) { self += 1 } }
+trait Borrow { fn pick(self, other: Self) -> ref i64 of(self, other) }
+impl Borrow for i64 { fn pick(self, rhs: Self) -> ref i64 of(rhs) { rhs } }
+must struct Token { id: i64 }
+trait Close { fn close(take self) -> i64 }
+impl Close for Token { fn close(take self) -> i64 { self.id } }
+struct Box[T] { val: T }
+trait Clone { fn snapshot(self) -> Self }
+impl Clone for Box[T] { fn snapshot(self) -> Box[T] { self } }
+fn main() {
+    var n = 1
+    n.inc()
+    Inc.inc(mut n)
+    let a = 8
+    let r = n.pick(a)
+    n.inc()
+    assert(r == 8 && n == 4, "borrow subset")
+    let f = Token { id: n }
+    let g = Token { id: 9 }
+    assert(f.close() == 4, "take")
+    assert(Close.close(take g) == 9, "UFCS take")
+    var b = Box[Vec[i64]] { val: Vec.new() }
+    b.val.push(n)
+    let copy = b.snapshot()
+    b.val.clear()
+    assert(copy.val[0] == 4, "snapshot")
+    println("ownership")
+}

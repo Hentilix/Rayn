@@ -1,0 +1,4 @@
+// E0602 4:27 precondition not proved
+trait A { fn f(self, x: i64) requires x > 0 }
+impl A for i64 { fn f(self, y: i64) {} }
+fn main() { let x = 1; x.f(0) }

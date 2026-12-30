@@ -1,0 +1,23 @@
+struct Box[T] { value: T }
+trait Same { fn same(a: Self, b: Self) -> bool }
+trait Wrap { fn wrap() -> Vec[Self] }
+impl Same for Box[T] {
+    fn same(a: Self, b: Self) -> bool { a.value == b.value }
+}
+impl Wrap for Box[T] {
+    fn wrap() -> Vec[Self] { Vec.new() }
+}
+impl Box[X] {
+    fn pair(x: X, y: Self) -> Self { y }
+    fn first(xs: Vec[Self]) -> Self { xs[0] }
+}
+trait Valid { fn lanes(x: Simd[i64, 2], y: Simd[u8, 16], z: Simd[f64, 4]) -> void }
+fn main() {
+    let b = Box { value: 3 }
+    assert(Box.same(b, b), "Self parameters")
+    assert(Box.pair(1, b).value == 3, "inherent Self")
+    var v: Vec[Box[i64]] = Box.wrap()
+    v.push(b)
+    assert(Box.first(v).value == 3, "nested Self")
+    println("self_inference")
+}

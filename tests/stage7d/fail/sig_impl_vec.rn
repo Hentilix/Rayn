@@ -1,0 +1,5 @@
+// E0305 4:39 cannot store must in Vec
+trait Bad { fn f(self, x: Vec[Self]) }
+must struct Token[T] {}
+impl Bad for Token[T] { fn f(self, x: Vec[Token[T]]) {} }
+fn main() {}

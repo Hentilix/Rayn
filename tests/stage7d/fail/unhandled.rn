@@ -1,0 +1,4 @@
+// E0501 4:29 unhandled effect Clock
+trait A { fn run(self) with Clock }
+impl A for i64 { fn run(self) with Clock { Clock.sleep(self) } }
+fn main() { let x = 1; x.run() }

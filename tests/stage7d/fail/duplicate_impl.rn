@@ -1,0 +1,5 @@
+// E0303 4:12 duplicate trait impl
+trait A {}
+impl A for Vec[T] {}
+impl A for Vec[X: A] {}
+fn main() {}

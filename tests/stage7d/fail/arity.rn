@@ -1,0 +1,4 @@
+// E0301 3:21 trait method parameter count mismatch
+trait A { fn f(self, x: Self) -> i64 }
+impl A for i64 { fn f(self) -> i64 { 0 } }
+fn main() {}

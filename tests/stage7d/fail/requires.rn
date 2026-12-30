@@ -1,0 +1,4 @@
+// E0301 3:29 trait impl cannot declare requires
+trait A { fn f(self) }
+impl A for i64 { fn f(self) requires self > 0 {} }
+fn main() {}

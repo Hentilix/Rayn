@@ -1,0 +1,14 @@
+trait Index {
+    fn at(self, pos: i64) -> Self requires 0 <= pos && pos < self.len() ensures result.len() == 1
+    fn first(self) -> i64 requires self.len() > 0 ensures result == 0
+}
+impl Index for Vec[T] {
+    fn at(self, i: i64) -> Self { var out = Vec[T].new(); out.push(self[i]); out }
+    fn first(self) -> i64 ensures result >= 0 { 0 }
+}
+fn main() {
+    var v = Vec[str].new()
+    v.push("prove")
+    let w = v.at(v.first())
+    println(w[0])
+}

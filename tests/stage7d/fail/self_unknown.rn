@@ -1,0 +1,4 @@
+// E0301 4:21 cannot infer type argument 'T'
+struct Box[T] {}
+impl Box[T] { fn wrap() -> Vec[Self] { Vec.new() } }
+fn main() { Box.wrap() }

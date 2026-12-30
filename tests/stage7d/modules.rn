@@ -1,0 +1,17 @@
+use mods.api
+use mods.bound
+struct Local { x: i64 }
+impl api.A for Local { fn tag(self) -> i64 { self.x } }
+trait B { fn tag(self) -> i64 }
+impl B for Local { fn tag(self) -> i64 { 5 } }
+trait Read { fn read(self) -> i64 }
+impl Read for api.Remote { fn read(self) -> i64 { self.x } }
+impl api.ReadRemote for Local { fn get(self, other: api.Remote) -> i64 { self.x + other.x } }
+fn main() {
+    let a = Local { x: 9 }
+    let remote = api.Remote { x: 3 }
+    assert(bound.f(8) == 8 && bound.f(a) == 9, "cross module")
+    assert(api.A.tag(a) == 9 && B.tag(a) == 5 && remote.read() == 3, "qualified")
+    assert(a.get(remote) == 12, "qualified signature")
+    println("modules")
+}

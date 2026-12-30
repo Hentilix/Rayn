@@ -73,7 +73,7 @@ pub fn classify_code(stage: i64, msg: str) -> str {
         msg == "invalid return arm bindings" || msg == "wrong handler arity" || msg == "return escapes handler" { return "E0503" }
     if starts(msg, "private member ") { return "E0304" }
     if starts(msg, "recursive value type ") || starts(msg, "cannot store ") || starts(msg, "soa struct ") ||
-        msg == "must field requires must struct" || msg == "nested ref type" || msg == "generic instantiation depth limit exceeded" { return "E0305" }
+        msg == "must field requires must struct" || msg == "nested ref type" || msg == "trait bound depth limit exceeded" || msg == "generic instantiation depth limit exceeded" { return "E0305" }
     if starts(msg, "become ") || starts(msg, "check else ") || msg == "break outside loop" ||
         msg == "continue outside loop" { return "E0306" }
     if starts(msg, "immutable ") || msg == "expected mut argument" || msg == "expected non-mut argument" ||
@@ -89,8 +89,8 @@ pub fn classify_code(stage: i64, msg: str) -> str {
         msg == "cannot consume outer must in repeated arm" || msg == "cannot overwrite live must" ||
         msg == "use of moved must" || msg == "cannot take ref" || msg == "unexpected take argument" ||
         msg == "expected take argument" { return "E0405" }
-    if starts(msg, "unknown ") || starts(msg, "expected fn main(") || msg == "expected module" ||
-        msg == "missing argument" || msg == "too many arguments" || starts(msg, "missing field ") { return "E0302" }
+    if starts(msg, "method '") || starts(msg, "unknown ") || starts(msg, "expected fn main(") || msg == "expected module" ||
+        msg == "missing argument" || msg == "too many arguments" || starts(msg, "missing trait method ") || starts(msg, "missing field ") { return "E0302" }
     if starts(msg, "duplicate ") && msg != "duplicate variant pattern" { return "E0303" }
     if starts(msg, "builtin '") { return "E0701" }
     "E0301"

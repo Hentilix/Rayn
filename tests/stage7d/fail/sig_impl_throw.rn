@@ -1,0 +1,5 @@
+// E0502 4:28 invalid error type
+trait Bad { fn f(self) throws Self }
+must struct Token[T] {}
+impl Bad for Token[T] { fn f(self) throws Self {} }
+fn main() {}

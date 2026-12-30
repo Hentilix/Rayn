@@ -1,0 +1,4 @@
+// E0302 3:23 unknown trait 'Absent'
+struct X {}
+impl X { fn unused[T: Absent](self) {} }
+fn main() {}

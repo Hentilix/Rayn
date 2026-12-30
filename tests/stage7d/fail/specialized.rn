@@ -1,0 +1,5 @@
+// E0301 4:16 invalid type parameter name
+trait A {}
+struct Box[T] { x: T }
+impl A for Box[i64] {}
+fn main() {}

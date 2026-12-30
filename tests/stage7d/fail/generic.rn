@@ -1,0 +1,5 @@
+// E0301 4:34 trait method parameter type mismatch
+trait Eq { fn eq(self, other: Self) -> bool }
+struct Box[T] { value: T }
+impl Eq for Box[T] { fn eq(self, rhs: Box[i64]) -> bool { true } }
+fn main() {}
