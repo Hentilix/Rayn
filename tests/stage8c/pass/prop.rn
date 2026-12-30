@@ -1,0 +1,52 @@
+use std.cmp.{Eq}
+use std.map.{Map}
+use std.set.{Set}
+use std.sort.{sort, is_sorted}
+
+soa struct Point { x: i64, y: i64 }
+must struct Ticket { value: i64 }
+impl Ticket { fn close(take self) { assert(self.value >= 0 && self.value < 32, "ticket") } }
+enum Err { Bad }
+
+fn countdown(n: i64) -> i64 {
+    if n == 0 { return 42 }
+    become countdown(n - 1)
+}
+
+test "pure" { assert(countdown(1000) == 42, "tail") }
+test "clock" with Clock {
+    Clock.sleep(7)
+    assert(Clock.now() == 7, "time")
+}
+test "containers" with Random {
+    var values = Vec[i64].new()
+    var seen = Set[i64].new()
+    var squares = Map[i64, i64].new()
+    var points: Vec[soa Point] = Vec.new()
+    for i in 0..64 {
+        let x = Random.range(0, 32)
+        values.push(x)
+        seen.insert(x)
+        squares.set(x, x * x)
+        points.push(Point { x: x, y: x * x })
+    }
+    let lanes = Simd[i64, 4].load(points.y, 0)
+    for i in 0..4 { assert(lanes.get(i) == values[i] * values[i], "lanes") }
+    assert(countdown(values[0]) == 42, "random tail depth")
+    assert(seen.len() == squares.len(), "distinct values")
+    sort(mut values)
+    let once = values
+    sort(mut values)
+    assert(is_sorted(values) && Eq.eq(once, values), "sort")
+    for x in values {
+        let f = f64.from_i64(x)
+        assert(seen.contains(x) && f64.from_i64(squares.get_or(x, -1)) == f * f, "lookup")
+    }
+    let t = Ticket { value: values[0] }
+    t.close()
+}
+test "both" throws Err with Clock, Random {
+    let delay = Random.range(1, 100)
+    Clock.sleep(delay)
+    if Clock.now() != delay { throw .Bad }
+}

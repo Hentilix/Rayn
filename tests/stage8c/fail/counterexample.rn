@@ -1,0 +1,13 @@
+test "before" { println("before") }
+test "counterexample" with Random {
+    let draw = Random.next_i64()
+    println(i64_to_str(draw))
+    eprintln("draw")
+    // The first draw at seed 3 or INT64_MIN.
+    assert(draw != 2092789425003139053 && draw != 5196802822362493915, "counterexample")
+}
+test "fixed" { panic("fixed failure") }
+test "after" with Clock, Random {
+    assert(Clock.now() == 0, "fresh clock")
+    println(i64_to_str(Random.next_i64()))
+}

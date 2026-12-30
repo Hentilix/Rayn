@@ -1187,6 +1187,20 @@ fn synth_call(mut p: Program, f: i64, arg: i64) -> i64 {
     synth_apply(mut p, name, arg)
 }
 
+fn synth_call2(mut p: Program, f: i64, first: i64, second: i64) -> i64 {
+    let x = synth_call(mut p, f, first)
+    let a = p.add(.Arg, 0, 1, 1, "")
+    p.nodes[a].a = second
+    p.nodes[p.nodes[x].list].next = a
+    x
+}
+
+fn synth_i64_param(mut p: Program, name: str) -> i64 {
+    let param = p.add(.Param, 0, 1, 1, name)
+    p.nodes[param].a = p.add(.Type, 0, 1, 1, "i64")
+    param
+}
+
 fn synth_apply(mut p: Program, callee: i64, arg: i64) -> i64 {
     let x = p.add(.Call, 0, 1, 1, "(")
     p.nodes[x].a = callee
@@ -1201,6 +1215,7 @@ fn synth_apply(mut p: Program, callee: i64, arg: i64) -> i64 {
 fn test_wrapper(mut p: Program, mut mono: Mono, j: i64) -> i64 {
     let t = p.nodes[p.test_selected[j]]
     let f = synth_fn(mut p, "__test_wrap_" + i64_to_str(j))
+    p.nodes[f].list = synth_i64_param(mut p, "__seed")
     var body = p.nodes[f].b
     var h = -1
     if t.throws >= 0 {
@@ -1213,7 +1228,7 @@ fn test_wrapper(mut p: Program, mut mono: Mono, j: i64) -> i64 {
     if t.effs >= 0 {
         let sim = p.add(.Sim, 0, 1, 1, "with")
         p.nodes[body].list = sim
-        p.nodes[sim].b = synth_i64(mut p, p.test_seed)
+        p.nodes[sim].b = p.add(.Name, 0, 1, 1, "__seed")
         inner = p.add(.Block, 0, 1, 1, "{")
         p.nodes[sim].a = inner
     }
@@ -1259,6 +1274,70 @@ fn synth_method(mut p: Program, var_name: str, method: str, arg: i64) -> i64 {
     synth_apply(mut p, dot, arg)
 }
 
+fn test_digits(mut p: Program, arg: str, dest: str, start: i64, op: str) -> i64 {
+    let loop = p.add(.For, 0, 1, 1, "__pos")
+    p.nodes[loop].a = start
+    p.nodes[loop].b = synth_method(mut p, arg, "len", -1)
+    let digits = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[loop].c = digits
+    let assign = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[digits].list = assign
+    p.nodes[assign].a = p.add(.Name, 0, 1, 1, dest)
+    let prev = synth_binary(mut p, "*", p.add(.Name, 0, 1, 1, dest), synth_i64(mut p, 10))
+    let byte = synth_method(mut p, arg, "byte_at", p.add(.Name, 0, 1, 1, "__pos"))
+    let value = synth_method(mut p, "i64", "from", byte)
+    let digit_value = synth_binary(mut p, "-", value, synth_i64(mut p, 48))
+    p.nodes[assign].b = synth_binary(mut p, op, prev, digit_value)
+    p.nodes[digits].index = p.nodes.len()
+    loop
+}
+
+// argv[2] is a signed decimal seed. Accumulate below zero for INT64_MIN.
+fn test_seed_arg(mut p: Program) -> i64 {
+    let branch = p.add(.If, 0, 1, 1, "if")
+    let argc = synth_call(mut p, primitive(mut p, -1, "args_len"), -1)
+    p.nodes[branch].a = synth_binary(mut p, ">", argc, synth_i64(mut p, 2))
+    let b = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[branch].b = b
+    let raw = p.add(.Let, 0, 1, 1, "__raw")
+    p.nodes[b].list = raw
+    p.nodes[raw].a = synth_call(mut p, primitive(mut p, -1, "args_get"), synth_i64(mut p, 2))
+    let first = p.add(.Let, 0, 1, 1, "__first")
+    p.nodes[raw].next = first
+    let byte = synth_method(mut p, "__raw", "byte_at", synth_i64(mut p, 0))
+    p.nodes[first].a = synth_method(mut p, "i64", "from", byte)
+    let reset = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[first].next = reset
+    p.nodes[reset].a = p.add(.Name, 0, 1, 1, "__seed")
+    p.nodes[reset].b = synth_i64(mut p, 0)
+    let start = p.add(.If, 0, 1, 1, "if")
+    let minus = synth_binary(mut p, "==", p.add(.Name, 0, 1, 1, "__first"), synth_i64(mut p, 45))
+    let plus = synth_binary(mut p, "==", p.add(.Name, 0, 1, 1, "__first"), synth_i64(mut p, 43))
+    p.nodes[start].a = synth_binary(mut p, "||", minus, plus)
+    let yes = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[start].b = yes
+    p.nodes[yes].list = synth_i64(mut p, 1)
+    p.nodes[yes].index = p.nodes.len()
+    let no = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[start].c = no
+    p.nodes[no].list = synth_i64(mut p, 0)
+    p.nodes[no].index = p.nodes.len()
+    let loop = test_digits(mut p, "__raw", "__seed", start, "-")
+    p.nodes[reset].next = loop
+    let positive = p.add(.If, 0, 1, 1, "if")
+    p.nodes[loop].next = positive
+    p.nodes[positive].a = synth_binary(mut p, "!=", p.add(.Name, 0, 1, 1, "__first"), synth_i64(mut p, 45))
+    let flip = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[positive].b = flip
+    let assign = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[flip].list = assign
+    p.nodes[assign].a = p.add(.Name, 0, 1, 1, "__seed")
+    p.nodes[assign].b = synth_binary(mut p, "-", synth_i64(mut p, 0), p.add(.Name, 0, 1, 1, "__seed"))
+    p.nodes[flip].index = p.nodes.len()
+    p.nodes[b].index = p.nodes.len()
+    branch
+}
+
 // Native children receive a decimal index in argv[1]. A direct invocation
 // without arguments runs the full suite, just like the WASI entry point.
 fn test_index_branch(mut p: Program) -> i64 {
@@ -1274,24 +1353,17 @@ fn test_index_branch(mut p: Program) -> i64 {
     p.nodes[s].next = idx
     p.nodes[idx].writable = true
     p.nodes[idx].a = synth_i64(mut p, 0)
-    let loop = p.add(.For, 0, 1, 1, "__pos")
+    let loop = test_digits(mut p, "__arg", "__idx", synth_i64(mut p, 0), "+")
     p.nodes[idx].next = loop
-    p.nodes[loop].a = synth_i64(mut p, 0)
-    p.nodes[loop].b = synth_method(mut p, "__arg", "len", -1)
-    let digits = p.add(.Block, 0, 1, 1, "{")
-    p.nodes[loop].c = digits
-    let assign = p.add(.Assign, 0, 1, 1, "=")
-    p.nodes[digits].list = assign
-    p.nodes[assign].a = p.add(.Name, 0, 1, 1, "__idx")
-    let prev = synth_binary(mut p, "*", p.add(.Name, 0, 1, 1, "__idx"), synth_i64(mut p, 10))
-    let byte = synth_method(mut p, "__arg", "byte_at", p.add(.Name, 0, 1, 1, "__pos"))
-    let value = synth_method(mut p, "i64", "from", byte)
-    let digit_value = synth_binary(mut p, "-", value, synth_i64(mut p, 48))
-    p.nodes[assign].b = synth_binary(mut p, "+", prev, digit_value)
-    p.nodes[digits].index = p.nodes.len()
+    let seed = p.add(.Let, 0, 1, 1, "__seed")
+    p.nodes[loop].next = seed
+    p.nodes[seed].writable = true
+    p.nodes[seed].a = synth_i64(mut p, p.test_seed)
+    let override = test_seed_arg(mut p)
+    p.nodes[seed].next = override
     let ret = p.add(.Return, 0, 1, 1, "return")
-    p.nodes[loop].next = ret
-    p.nodes[ret].a = synth_call(mut p, p.test_dispatch, p.add(.Name, 0, 1, 1, "__idx"))
+    p.nodes[override].next = ret
+    p.nodes[ret].a = synth_call2(mut p, p.test_dispatch, p.add(.Name, 0, 1, 1, "__idx"), p.add(.Name, 0, 1, 1, "__seed"))
     p.nodes[b].index = p.nodes.len()
     branch
 }
@@ -1302,9 +1374,9 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
     for j in 0..count { wrappers.push(test_wrapper(mut p, mut mono, j)) }
     let disp = synth_fn(mut p, "__rayn_test_dispatch")
     p.test_dispatch = disp
-    let param = p.add(.Param, 0, 1, 1, "__idx")
+    let param = synth_i64_param(mut p, "__idx")
     p.nodes[disp].list = param
-    p.nodes[param].a = p.add(.Type, 0, 1, 1, "i64")
+    p.nodes[param].next = synth_i64_param(mut p, "__seed")
     let select = p.add(.Match, 0, 1, 1, "match")
     p.nodes[p.nodes[disp].b].list = select
     p.nodes[select].a = p.add(.Name, 0, 1, 1, "__idx")
@@ -1318,7 +1390,7 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
             p.nodes[arm].b = synth_i64(mut p, 2)
         } else {
             p.nodes[arm].a = synth_i64(mut p, j)
-            p.nodes[arm].b = synth_call(mut p, wrappers[j], -1)
+            p.nodes[arm].b = synth_call(mut p, wrappers[j], p.add(.Name, 0, 1, 1, "__seed"))
         }
     }
     finish_fn(mut p, mut mono, disp)
@@ -1343,7 +1415,7 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
     p.nodes[loop].c = b
     let branch = p.add(.If, 0, 1, 1, "if")
     p.nodes[b].list = branch
-    let result = synth_call(mut p, disp, p.add(.Name, 0, 1, 1, "__i"))
+    let result = synth_call2(mut p, disp, p.add(.Name, 0, 1, 1, "__i"), synth_i64(mut p, p.test_seed))
     p.nodes[branch].a = synth_binary(mut p, "!=", result, synth_i64(mut p, 0))
     let fail = p.add(.Block, 0, 1, 1, "{")
     p.nodes[branch].b = fail

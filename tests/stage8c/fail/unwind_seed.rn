@@ -1,0 +1,11 @@
+use std.map.{Map}
+
+enum Payload { Bad(Vec[i64]) }
+test "unwind" throws Payload with Random {
+    var data = Vec[i64].new()
+    var cache = Map[i64, i64].new()
+    let x = Random.next_i64()
+    data.push(x)
+    cache.set(1, x)
+    if cache.get_or(1, 0) == 2092789425003139053 { throw .Bad(data) }
+}

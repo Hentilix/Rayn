@@ -1371,14 +1371,23 @@ impl Emitter {
             }
             if p.test_dispatch >= 0 {
                 let disp = p.nodes[p.test_dispatch]
-                args.clear()
-                slot = 0
-                wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
-                if args.len() > 0 { vec_push_str(mut args, ", ") }
-                vec_push_str(mut args, "i64 %idx")
-                wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "", mut args, " zeroinitializer")
-                vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test(i64 %idx) {\n")
-                vec_push_str(mut self.out, "  %rc = call i64 " + disp.ir + "(" + str_from_bytes(args) + ")\n  ret i64 %rc\n")
+                for variant in 0..2 {
+                    args.clear()
+                    slot = 0
+                    wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
+                    if args.len() > 0 { vec_push_str(mut args, ", ") }
+                    vec_push_str(mut args, "i64 %idx")
+                    wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
+                    if variant == 0 {
+                        vec_push_str(mut args, ", i64 " + i64_to_str(p.test_seed))
+                        vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test(i64 %idx) {\n")
+                    } else {
+                        vec_push_str(mut args, ", i64 %seed")
+                        vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test_seed(i64 %idx, i64 %seed) {\n")
+                    }
+                    wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "", mut args, " zeroinitializer")
+                    vec_push_str(mut self.out, "  %rc = call i64 " + disp.ir + "(" + str_from_bytes(args) + ")\n  ret i64 %rc\n")
+                }
             }
         } else {
             vec_push_str(mut self.out, "define i32 @main(i32 %argc, ptr %argv) {\n  call void @rn_rt_init(i32 %argc, ptr %argv)\n")

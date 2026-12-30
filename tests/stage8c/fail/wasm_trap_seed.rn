@@ -1,0 +1,15 @@
+fn descend(n: i64) -> i64 {
+    if n == 0 { return 1 }
+    let x = descend(n - 1)
+    (x * x + n) % 997
+}
+
+test "boundary" with Random {
+    let x = Random.next_i64()
+    assert(x == 3055647633038352039 || x == 5196802822362493915, "boundary seed")
+    if x == 3055647633038352039 { println("max") } else { println("min") }
+}
+test "overflow" with Random {
+    if Random.next_i64() == 5196802822362493915 { println(i64_to_str(descend(1000000))) }
+}
+test "after" with Random { println("after") }

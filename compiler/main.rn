@@ -3,7 +3,7 @@ use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use fmt.{run_fmt}
 use outline.{emit_outline}
-use test_runner.{TestOutcome, parse_seed, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
+use test_runner.{TestOutcome, parse_seed, parse_cases, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
 use checker.{check_program}
 use prover.{prove_program}
 use effects.{lower_effects}
@@ -16,7 +16,7 @@ fn usage(json: bool, cmd: str) -> i64 {
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
-    eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
+    eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
     eprintln("       rayn fmt [--check | --write] [--format=text|json] <input.rn>")
     2
 }
@@ -132,7 +132,10 @@ fn link_wasm(ir: str, rt: str, bin: str, json: bool, test_export: bool) -> i64 {
     args.push("-Wno-override-module")
     args.push("-Wl,--no-entry")
     args.push("-Wl,--export=_start")
-    if test_export { args.push("-Wl,--export=__rayn_run_test") }
+    if test_export {
+        args.push("-Wl,--export=__rayn_run_test")
+        args.push("-Wl,--export=__rayn_run_test_seed")
+    }
     // wasm-ld otherwise embeds the output basename in the name section.
     args.push("-Wl,--soname=rayn")
     args.push("-Wl,-z,stack-size=1048576")
@@ -253,8 +256,8 @@ fn run_test_suite(mut p: Program, emit: str, has_emit: bool, llvm: bool) -> i64 
     let file = p.modules[0].path
     let target = if p.wasm { "wasm32" } else { "native" }
     if p.json {
-        println(format_test_json(file, target, p.test_seed, p.test_filter, p.test_filtered, outcomes))
-    } else { println(format_test_text(file, target, p.test_seed, p.test_filtered, outcomes)) }
+        println(format_test_json(file, target, p.test_seed, p.test_cases, p.test_has_cases, p.test_filter, p.test_filtered, outcomes))
+    } else { println(format_test_text(file, target, p.test_seed, p.test_cases, p.test_has_cases, p.test_filtered, outcomes)) }
     if failures(outcomes) == 0 { 0 } else { 1 }
 }
 
@@ -295,6 +298,8 @@ fn main() -> i64 {
     var seed = 0
     var has_filter = false
     var has_seed = false
+    var cases = 1
+    var has_cases = false
     var arg = 1
     while arg < argc {
         let flag = args[arg]
@@ -333,6 +338,18 @@ fn main() -> i64 {
             let parsed = parse_seed(raw)
             if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid seed '" + raw + "'", 2) }
             seed = parsed.value
+        } else if flag == "--cases" || (flag.len() >= 8 && flag.slice(0, 8) == "--cases=") {
+            if !testing || has_cases { return usage(json, cmd) }
+            has_cases = true
+            var raw = ""
+            if flag == "--cases" {
+                if arg == argc { return usage(json, cmd) }
+                raw = args[arg]
+                arg += 1
+            } else { raw = flag.slice(8, flag.len()) }
+            let parsed = parse_cases(raw)
+            if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid cases '" + raw + "'", 2) }
+            cases = parsed.value
         } else if flag == "--tier0" || flag == "--release" {
             if tier != "" || cmd == "check" || cmd == "outline" || formatting { return usage(json, cmd) }
             tier = flag
@@ -357,6 +374,7 @@ fn main() -> i64 {
     if !has_path { return usage(json, cmd) }
     if target == "wasm32" {
         if run { return emit_cli_error(json, cmd, "E0001", "", "run is not supported with --target=wasm32", 2) }
+        if has_cases && tier == "--tier0" { return usage(json, cmd) }
         if tier == "--tier0" { return emit_cli_error(json, cmd, "E0001", "", "--tier0 is not supported with --target=wasm32", 2) }
         if format == "--emit-obj" { return emit_cli_error(json, cmd, "E0001", "", "--emit-obj is not supported with --target=wasm32", 2) }
         if cmd == "build" && !has_out { bin = default_wasm_out(path) }
@@ -372,6 +390,8 @@ fn main() -> i64 {
     p.cmd = cmd
     p.test_filter = filter
     p.test_seed = seed
+    p.test_cases = cases
+    p.test_has_cases = has_cases
     if testing && format != "" { p.entry = -2 }
     p.stage = 2
     if formatting || cmd == "outline" {
