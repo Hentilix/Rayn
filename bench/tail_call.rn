@@ -1,0 +1,34 @@
+// Pack the hit count into the low 22 bits (4,000,000 < 2^22).
+
+fn state_a(n: i64, acc: i64, hits: i64) -> i64 {
+    if n == 0 { return (acc << 22) | hits }
+    let next = (acc * 33 + n + (acc >> 7)) & 2147483647
+    if ((acc ^ n) & 3) == 0 { become state_b(n - 1, next, hits + 1) }
+    else { become state_c(n - 1, next, hits) }
+}
+
+fn state_b(n: i64, acc: i64, hits: i64) -> i64 {
+    if n == 0 { return (acc << 22) | hits }
+    let next = (acc * 65 + n + (acc >> 7)) & 2147483647
+    if ((acc ^ n) & 3) == 0 { become state_c(n - 1, next, hits + 1) }
+    else { become state_d(n - 1, next, hits) }
+}
+
+fn state_c(n: i64, acc: i64, hits: i64) -> i64 {
+    if n == 0 { return (acc << 22) | hits }
+    let next = (acc * 97 + n + (acc >> 7)) & 2147483647
+    if ((acc ^ n) & 3) == 0 { become state_d(n - 1, next, hits + 1) }
+    else { become state_a(n - 1, next, hits) }
+}
+
+fn state_d(n: i64, acc: i64, hits: i64) -> i64 {
+    if n == 0 { return (acc << 22) | hits }
+    let next = (acc * 129 + n + (acc >> 7)) & 2147483647
+    if ((acc ^ n) & 3) == 0 { become state_a(n - 1, next, hits + 1) }
+    else { become state_b(n - 1, next, hits) }
+}
+
+fn main() {
+    let result = state_a(4000000, 17, 0)
+    println(i64_to_str(result >> 22) + " " + i64_to_str(result & 4194303))
+}

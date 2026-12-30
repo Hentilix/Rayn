@@ -1,0 +1,63 @@
+use std.json.{Json, JsonObject, JsonErr, parse, stringify, as_bool, as_i64, as_str}
+
+fn payload() -> str {
+    var bytes = Vec[u8].new()
+    bytes.push(b'[')
+    for i in 0..128 {
+        if i > 0 { bytes.push(b',') }
+        vec_push_str(mut bytes, "{\"id\":")
+        vec_push_str(mut bytes, i64_to_str(i - 64))
+        vec_push_str(mut bytes, ",\"active\":")
+        vec_push_str(mut bytes, if i % 3 == 0 { "false" } else { "true" })
+        vec_push_str(mut bytes, ",\"note\":\"Sensor \\\"north\\\"\\nPath C:\\\\logs\\\\archive\\tTemperature reading recorded at the main station, batch ")
+        vec_push_str(mut bytes, i64_to_str(i))
+        vec_push_str(mut bytes, "\"}")
+    }
+    bytes.push(b']')
+    str_from_bytes(bytes)
+}
+
+fn fields(obj: ref JsonObject) -> i64 throws JsonErr {
+    let id = as_i64(obj.get("id")?)?
+    let active = as_bool(obj.get("active")?)?
+    let note = as_str(obj.get("note")?)?
+    note.len() + if active { id } else { -id }
+}
+
+fn read_fields(obj: ref JsonObject) -> i64 {
+    handle { fields(obj)? } with { throw(e) => panic("bad field") }
+}
+
+fn query(row: ref Json) -> i64 {
+    match row {
+        .Object(obj) => read_fields(obj)
+        _ => panic("expected object")
+    }
+}
+
+fn sum_rows(doc: ref Json) -> i64 {
+    var total = 0
+    match doc {
+        .Array(rows) => {
+            for i in 0..rows.len() { total += query(rows[i]) }
+        }
+        _ => panic("expected array")
+    }
+    total
+}
+
+fn main() {
+    let src = payload()
+    var acc = 0
+    var lengths = 0
+    var first = 0
+    for iter in 0..30 {
+        let doc = handle { parse(src)? } with { throw(e) => panic("parse failed") }
+        acc += sum_rows(doc)
+        let text = stringify(doc)
+        assert(text == src, "round trip")
+        if iter == 0 { first = text.len() }
+        lengths += text.len()
+    }
+    println(i64_to_str(acc) + " " + i64_to_str(lengths) + " " + i64_to_str(first))
+}

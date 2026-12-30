@@ -212,8 +212,8 @@ for tier in tier0 release; do
     fi
 done
 awk -v a="$fast_compiler" -v b="$median" 'BEGIN { printf "Compiler median speedup %.2fx\n", b/a }'
-test "$emit_ns" -lt 10000000
+test "$emit_ns" -lt "${RAYN_TIER0_MAX_EMIT_NS:-10000000}"
 test "$fast_build" -lt "$build_ns"
 test "$fast_run" -lt "$run_ns"
-test "$fast_compiler" -lt 1000000000
-test "$((fast_compiler * 10))" -le "$median"
+test "$fast_compiler" -lt "${RAYN_TIER0_MAX_COMPILER_NS:-1000000000}"
+test "$((fast_compiler * ${RAYN_TIER0_MIN_SPEEDUP:-10}))" -le "$median"

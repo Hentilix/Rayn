@@ -1,0 +1,23 @@
+use std.sort.{sort_i64, is_sorted_i64}
+
+// SplitMix64 with logical shifts expressed as masked arithmetic shifts.
+fn mix(x: i64) -> i64 {
+    var z = x + -7046029254386353131
+    z = (z ^ ((z >> 30) & 17179869183)) * -4658895280553007687
+    z = (z ^ ((z >> 27) & 137438953471)) * -7723592293110705685
+    z ^ ((z >> 31) & 8589934591)
+}
+
+fn main() {
+    var keys = Vec[i64].new()
+    for i in 0..200000 {
+        let x = mix(i * -7046029254386353131)
+        keys.push(if i % 4 == 0 { x & 255 } else { x })
+    }
+    sort_i64(mut keys)
+    assert(is_sorted_i64(keys), "unsorted")
+    var checksum = 0
+    for i in 0..keys.len() { checksum = checksum ^ (keys[i] + i) }
+    println(i64_to_str(keys[0]) + " " + i64_to_str(keys[100000]) + " " +
+        i64_to_str(keys[199999]) + " " + i64_to_str(checksum))
+}

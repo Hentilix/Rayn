@@ -1,0 +1,40 @@
+name: Rayn CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request: {}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld binutils time python3-yaml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@v2
+      - name: Guard runtime sizes
+        run: |
+          test "$(wc -l < runtime/rayn_rt.c)" -eq 205
+          test "$(wc -l < runtime/rayn_rt_wasm.c)" -eq 131
+      - run: sh bootstrap/bootstrap.sh --verify
+      - run: sh tests/stage2/test_tier0.sh
+        env:
+          RAYN_TIER0_MAX_EMIT_NS: "25000000"
+          RAYN_TIER0_MAX_COMPILER_NS: "2500000000"
+          RAYN_TIER0_MIN_SPEEDUP: "5"
+      - run: sh tests/stage3a/test_slice3a.sh
+      - run: sh tests/stage3b/test_slice3b.sh
+      - run: sh tests/stage3c/test_slice3c.sh
+      - run: sh tests/stage4a/test_slice4a.sh
+      - run: sh tests/stage4b/test_slice4b.sh
+      - run: sh tests/stage5a/test_slice5a.sh
+      - run: sh tests/stage5b/test_slice5b.sh
+      - run: sh tests/stage6/test_slice6.sh

@@ -1,0 +1,28 @@
+soa struct Particle { x: i64, y: i64, vx: i64, vy: i64 }
+
+fn advance(mut ps: Vec[soa Particle]) -> i64 {
+    var total = 0
+    var i = 0
+    while i + 4 <= ps.len() {
+        let vx = Simd[i64, 4].load(ps.vx, i)
+        let vy = Simd[i64, 4].load(ps.vy, i)
+        let x = Simd[i64, 4].load(ps.x, i) + vx
+        let y = Simd[i64, 4].load(ps.y, i) + vy
+        x.store(mut ps.x, i)
+        y.store(mut ps.y, i)
+        total += (x * vx + y * vy).sum()
+        i += 4
+    }
+    total
+}
+
+fn main() {
+    var ps: Vec[soa Particle] = Vec.new()
+    for i in 0..65536 {
+        ps.push(Particle { x: i % 101, y: i % 103, vx: i % 17 - 8, vy: i % 19 - 9 })
+    }
+    var total = 0
+    for step in 0..400 { total += advance(mut ps) }
+    check ps.len() == 65536 else panic("particle count")
+    println(i64_to_str(total) + " " + i64_to_str(ps.x[0]) + " " + i64_to_str(ps.y[65535]))
+}
