@@ -2,7 +2,79 @@ use ast.{Program, Node, NodeKind}
 
 struct Emitter {
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
+    wasm_sigs: Vec[Vec[str]],
     serial: i64, terminated: bool, stop: str, step: str, result: str, sret: str
+}
+
+fn param_type(mut p: Program, param: Node) -> str {
+    if param.writable || param.by_ptr { "ptr" } else { p.nodes[param.ty].ir }
+}
+
+// Wasm on LLVM 18 rejects tailcc. Under the C convention musttail requires
+// identical signatures, so group functions connected by become, in either direction.
+fn root(mut parents: Vec[i64], id: i64) -> i64 {
+    var i = id
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+fn tail_edges(mut p: Program, mut parents: Vec[i64], caller: i64, x: i64) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    if n.k == .Become {
+        let callee = p.nodes[n.a].sym
+        let a = root(mut parents, caller)
+        parents[a] = root(mut parents, p.nodes[callee].index)
+    } else if n.k == .Block || n.k == .Match {
+        var i = n.list
+        while i >= 0 {
+            tail_edges(mut p, mut parents, caller, if n.k == .Block { i } else { p.nodes[i].b })
+            i = p.nodes[i].next
+        }
+    } else if n.k == .If {
+        tail_edges(mut p, mut parents, caller, n.b)
+        tail_edges(mut p, mut parents, caller, n.c)
+    } else if n.k == .While {
+        // Effect lowering places tail calls inside a dispatch loop.
+        tail_edges(mut p, mut parents, caller, n.c)
+    }
+}
+
+fn wasm_signatures(mut p: Program, mut sigs: Vec[Vec[str]]) {
+    var parents = Vec[i64].new()
+    for f in p.functions {
+        p.nodes[f].index = parents.len()
+        parents.push(parents.len())
+        sigs.push(Vec[str].new())
+    }
+    for f in p.functions { tail_edges(mut p, mut parents, p.nodes[f].index, p.nodes[f].b) }
+    // Keep each original parameter list as a subsequence of its group's slots.
+    // The result type (including any leading sret pointer) already agrees.
+    for f in p.functions {
+        let group = root(mut parents, p.nodes[f].index)
+        p.nodes[f].index = group
+        var slot = 0
+        var i = p.nodes[f].list
+        while i >= 0 {
+            let ty = param_type(mut p, p.nodes[i])
+            while slot < sigs[group].len() && sigs[group][slot] != ty { slot += 1 }
+            if slot == sigs[group].len() { sigs[group].push(ty) }
+            slot += 1
+            i = p.nodes[i].next
+        }
+    }
+}
+
+fn wasm_pad(mut sig: Vec[str], mut slot: i64, ty: str, mut out: Vec[u8], suffix: str) {
+    while slot < sig.len() && sig[slot] != ty {
+        if out.len() > 0 { vec_push_str(mut out, ", ") }
+        vec_push_str(mut out, sig[slot] + suffix)
+        slot += 1
+    }
+    if ty != "" { slot += 1 }
 }
 
 fn is_sret(mut p: Program, t: i64) -> bool {
@@ -660,11 +732,13 @@ impl Emitter {
         }
         i = n.list
         j = f.list
+        var slot = 0
         while j >= 0 {
             let param = p.nodes[j]
             let e = if param.a < 0 { n.b } else { p.nodes[i].a }
             let ptr = param.writable || param.by_ptr
-            let ty = if ptr { "ptr" } else { p.nodes[param.ty].ir }
+            let ty = param_type(mut p, param)
+            if p.wasm { wasm_pad(mut self.wasm_sigs[f.index], mut slot, ty, mut args, " zeroinitializer") }
             let v = if ptr && p.nodes[e].base >= 0 && p.nodes[p.nodes[e].ty].k != .Ref {
                 self.address(mut p, e)
             } else if param.a < 0 { receiver } else { p.nodes[i].ir }
@@ -673,6 +747,7 @@ impl Emitter {
             if param.a >= 0 { i = p.nodes[i].next }
             j = param.next
         }
+        if p.wasm { wasm_pad(mut self.wasm_sigs[f.index], mut slot, "", mut args, " zeroinitializer") }
         let ty = if dest == "" { p.nodes[f.ty].ir } else { "void" }
         let prefix = if tail { "musttail " } else { "" }
         let cc = if p.wasm { "" } else { "tailcc " }
@@ -947,18 +1022,22 @@ impl Emitter {
         self.result = if self.sret == "" { p.nodes[f.ty].ir } else { "void" }
         let cc = if p.wasm { "" } else { "tailcc " }
         vec_push_str(mut self.allocas, "define " + cc + self.result + " " + f.ir + "(")
-        if self.sret != "" { vec_push_str(mut self.allocas, "ptr %sret") }
+        var args = Vec[u8].new()
+        var slot = 0
+        if self.sret != "" { vec_push_str(mut args, "ptr %sret") }
         var i = f.list
         while i >= 0 {
             let param = p.nodes[i]
             let r = self.fresh("%r")
             p.nodes[i].ir = r
-            let ty = if param.writable || param.by_ptr { "ptr" } else { p.nodes[param.ty].ir }
-            if i != f.list || self.sret != "" { vec_push_str(mut self.allocas, ", ") }
-            vec_push_str(mut self.allocas, ty + " " + r)
+            let ty = param_type(mut p, param)
+            if p.wasm { wasm_pad(mut self.wasm_sigs[f.index], mut slot, ty, mut args, "") }
+            if args.len() > 0 { vec_push_str(mut args, ", ") }
+            vec_push_str(mut args, ty + " " + r)
             i = param.next
         }
-        vec_push_str(mut self.allocas, ") {\nentry:\n")
+        if p.wasm { wasm_pad(mut self.wasm_sigs[f.index], mut slot, "", mut args, "") }
+        vec_push_str(mut self.allocas, str_from_bytes(args) + ") {\nentry:\n")
         i = f.list
         while i >= 0 {
             let param = p.nodes[i]
@@ -1039,13 +1118,18 @@ impl Emitter {
         }
         for t in p.vectors { self.gen_copy(mut p, t) }
         for t in p.types { self.gen_copy(mut p, t) }
+        if p.wasm { wasm_signatures(mut p, mut self.wasm_sigs) }
         for f in p.functions { self.gen_fn(mut p, p.nodes[f]) }
         let entry = p.nodes[p.entry]
         if p.wasm {
+            var args = Vec[u8].new()
+            var slot = 0
+            wasm_pad(mut self.wasm_sigs[entry.index], mut slot, "", mut args, " zeroinitializer")
+            let call = entry.ir + "(" + str_from_bytes(args) + ")"
             vec_push_str(mut self.out, "define void @_start() {\n")
-            if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + entry.ir + "()\n  ret void\n") }
+            if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + call + "\n  ret void\n") }
             else {
-                vec_push_str(mut self.out, "  %code = call i64 " + entry.ir + "()\n  call void @rn_exit(i64 %code)\n  unreachable\n")
+                vec_push_str(mut self.out, "  %code = call i64 " + call + "\n  call void @rn_exit(i64 %code)\n  unreachable\n")
             }
         } else {
             vec_push_str(mut self.out, "define i32 @main(i32 %argc, ptr %argv) {\n  call void @rn_rt_init(i32 %argc, ptr %argv)\n")
@@ -1060,7 +1144,7 @@ impl Emitter {
 }
 
 pub fn irgen(mut p: Program) -> str {
-    var emitter = Emitter { out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
+    var emitter = Emitter { wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
         serial: 0, terminated: false, stop: "", step: "", result: "", sret: "" }
     emitter.module(mut p)
 }

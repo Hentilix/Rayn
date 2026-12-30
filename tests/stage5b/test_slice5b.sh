@@ -137,6 +137,19 @@ assert 'target triple = "wasm32-unknown-unknown"' in ir
 assert 'target datalayout = "e-m:e-p:32:32-' in ir
 assert 'tailcc' not in ir and '@rn_rt_init' not in ir
 
+def verify_tail(path, count):
+    invoke('build', wasm, path, '--emit-ir', 'tail.ll', '-o', 'tail.wasm')
+    assert Path('tail.ll').read_text().count('musttail call ') == count
+    # Verify before -O2 can fold mutual recursion into loops and hide invalid IR.
+    run(['clang', '--target=wasm32-unknown-unknown', '-mtail-call', '-O0',
+         '-Xclang', '-llvm-verify-each', '-S', 'tail.ll', '-o', 'tail.s'], check=True)
+    asm = Path('tail.s').read_text().splitlines()
+    assert sum(line.split()[:1] == ['return_call'] for line in asm) == count
+
+verify_tail(tests / 'stage4a/pass/dispatch.rn', 3)
+verify_tail(tests / 'stage4a/pass/context.rn', 2)
+print('PASS verified Wasm musttail and return_call across different signatures')
+
 def execute(*args):
     p = run(args, check=False, capture_output=True, timeout=30)
     return p.stdout, p.stderr, p.returncode
@@ -156,6 +169,13 @@ def parity(path, status=0):
 expected = parity(src, 23)
 assert expected == (b'88\n-9223372036854775808\n', b'hello wasm\n', 23)
 assert execute('node', '--no-warnings', 'run.cjs', 'main.wasm', 'wasi') == expected
+Path('entry.rn').write_text('''
+fn main() -> i64 { become start(true) }
+fn start(ok: bool) -> i64 { if ok { become done(17, 25) } else { 0 } }
+fn done(x: i64, y: i64) -> i64 { x + y }
+''')
+verify_tail('entry.rn', 2)
+parity('entry.rn', 42)
 for code in (7, -1, 256):
     Path('exit.rn').write_text(f'fn main() {{ exit({code}) }}')
     parity('exit.rn', code & 255)
@@ -166,7 +186,7 @@ for folder, cases in [
     ('3a/pass', 'ref_multi_source ref_stride split_borrow_method must_lifecycle'),
     ('3b/pass', 'abort_and_throws sync_basic_and_state ctl_deep_recursion sim_determinism'),
     ('3c/pass', 'relations'),
-    ('4a/pass', 'dispatch layout value vectors mixed rows'),
+    ('4a/pass', 'dispatch context layout value vectors mixed rows'),
     ('4b/pass', 'str sort map json'),
     ('4b/ir', 'json_readonly std_proofs'),
     ('0/runtime_fail', 'assert_fail div_zero vec_oob'),
