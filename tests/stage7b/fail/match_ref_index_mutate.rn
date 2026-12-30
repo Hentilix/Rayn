@@ -1,0 +1,11 @@
+// EXPECT_ERROR: target is borrowed by argument
+enum Choice { Some(Vec[i64]), Empty }
+fn main() {
+    var v = Vec[Choice].new()
+    v.push(.Some(Vec[i64].new()))
+    let r = ref v
+    match r[0] {
+        .Some(data) => { v.clear(); assert(data.len() == 0, "uaf") }
+        _ => {}
+    }
+}

@@ -7,7 +7,7 @@ pub enum NodeKind {
     Use, Impl, Fn, Field, Variant, Param, Type, Name, Literal, Dot,
     Call, Index, Init, Arg, Binary, Unary, Block, Let, Assign, If, Match,
     Arm, While, For, Return, Break, Continue, Builtin, Ref, Borrow, Proj,
-    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd
+    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd, Drop
 }
 
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.
@@ -21,6 +21,7 @@ pub struct Node {
     pub eff_kind: i64, pub effs: i64, pub throws: i64, pub arms: i64,
     // proof bits: bounds 1, nonzero 2, safe signed division 4, no signed wrap 8.
     pub req: i64, pub ens: i64, pub proof: i64,
+    pub move_val: bool, pub has_drop: bool,
     pub ir: str, pub addr: str, pub copy_fn: str
 }
 
@@ -49,7 +50,7 @@ impl Program {
             is_soa: false, is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
             module: -1, ty: -1, sym: -1, owner: -1, base: -1, scope: -1,
             index: 0, state: 0, size: 0, align: 1,
-            eff_kind: 0, effs: -1, throws: -1, arms: -1, req: -1, ens: -1, proof: 0, ir: "", addr: "", copy_fn: "" })
+            eff_kind: 0, effs: -1, throws: -1, arms: -1, req: -1, ens: -1, proof: 0, move_val: false, has_drop: false, ir: "", addr: "", copy_fn: "" })
         self.nodes.len() - 1
     }
 
@@ -90,4 +91,27 @@ pub fn precedence(s: str) -> i64 {
         "|" => 4, "^" => 5, "&" => 6, "<<" => 7, ">>" => 7,
         "+" => 8, "-" => 8, "*" => 9, "/" => 9, "%" => 9, _ => 0
     }
+}
+
+pub fn fresh_value(mut p: Program, n: Node) -> bool {
+    if n.k == .Call {
+        let f = p.nodes[n.sym]
+        return f.k != .Builtin || f.s == "new" || f.s == "pop"
+    }
+    n.k == .Zero || n.k == .Init || n.k == .Block || n.k == .If || n.k == .Match ||
+        (n.k == .Dot && p.nodes[n.sym].k == .Variant)
+}
+
+pub fn mutable_base(mut p: Program, base: i64) -> bool {
+    if base < 0 { return true }
+    let n = p.nodes[base]
+    if n.writable { return true }
+    if n.k == .Param {
+        var i = n.list
+        while i >= 0 {
+            if p.nodes[i].k == .Proj && p.nodes[i].writable { return true }
+            i = p.nodes[i].next
+        }
+    }
+    false
 }

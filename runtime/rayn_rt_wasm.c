@@ -54,35 +54,101 @@ static void *alloc_bytes(uint64_t n) {
     return (void *)(uintptr_t)start;
 }
 
-// Only continuation frames have explicit lifetimes. Reserve a full alignment
-// unit for the header so SIMD fields remain aligned on reuse.
-typedef struct Frame { struct Frame *next; size_t size; } Frame;
-static Frame *available;
+// Sizes include the 32-byte header. Neighbour tags never span a string slab.
+enum { IN_USE = 1, HAS_NEXT = 2 };
+typedef struct Block {
+    uint32_t size, prev_size, flags;
+    struct Block *next, *prev;
+} Block;
+_Static_assert(sizeof(Block) <= 32, "block header");
+static Block *bins[27], *last_block;
 
-void *rn_alloc(int64_t size) {
-    if (size < 0 || size > UINT32_MAX - 32) FAIL("allocation failed");
-    size_t n = size ? (size_t)size : 1;
-    Frame **slot = &available;
-    while (*slot && (*slot)->size < n) slot = &(*slot)->next;
-    Frame *frame = *slot;
-    if (frame) {
-        *slot = frame->next;
-    } else {
-        frame = alloc_bytes(32 + n);
-        frame->size = n;
+static unsigned bucket(uint32_t size) { return 31 - __builtin_clz(size) - 5; }
+static Block *after(Block *b) { return (Block *)((uint8_t *)b + b->size); }
+static void unlink_block(Block *b) {
+    if (b->prev) b->prev->next = b->next;
+    else bins[bucket(b->size)] = b->next;
+    if (b->next) b->next->prev = b->prev;
+}
+static void insert_block(Block *b) {
+    unsigned i = bucket(b->size);
+    b->next = bins[i];
+    b->prev = NULL;
+    if (b->next) b->next->prev = b;
+    bins[i] = b;
+}
+static void *allocate(uint64_t n) {
+    if (n > UINT32_MAX - 63) FAIL("allocation failed");
+    uint32_t size = ((n ? n : 1) + 63) & ~31u;
+    for (unsigned i = bucket(size); i < 27; i++) {
+        Block *b = bins[i];
+        while (b && b->size < size) b = b->next;
+        if (!b) continue;
+        unlink_block(b);
+        if (b->size - size >= 64) {
+            Block *rest = (Block *)((uint8_t *)b + size);
+            *rest = (Block){b->size - size, size, b->flags, NULL, NULL};
+            if (rest->flags & HAS_NEXT) after(rest)->prev_size = rest->size;
+            else if (last_block == b) last_block = rest;
+            b->size = size;
+            b->flags = HAS_NEXT;
+            insert_block(rest);
+        }
+        b->flags |= IN_USE;
+        return (uint8_t *)b + 32;
     }
-    return __builtin_memset((uint8_t *)frame + 32, 0, n);
+    Block *b = alloc_bytes(size);
+    *b = (Block){size, last_block ? last_block->size : 0, IN_USE, NULL, NULL};
+    if (last_block) last_block->flags |= HAS_NEXT;
+    last_block = b;
+    return (uint8_t *)b + 32;
+}
+void *rn_alloc(int64_t size) {
+    return __builtin_memset(allocate(size), 0, size);
 }
 void rn_free(void *p) {
     if (!p) return;
-    Frame *frame = (Frame *)((uint8_t *)p - 32);
-    frame->next = available;
-    available = frame;
+    Block *b = (Block *)((uint8_t *)p - 32);
+    b->flags &= ~IN_USE;
+    if (b->prev_size) {
+        Block *prev = (Block *)((uint8_t *)b - b->prev_size);
+        if (!(prev->flags & IN_USE)) {
+            unlink_block(prev);
+            prev->size += b->size;
+            prev->flags = b->flags;
+            if (last_block == b) last_block = prev;
+            b = prev;
+        }
+    }
+    if ((b->flags & HAS_NEXT) && !(after(b)->flags & IN_USE)) {
+        Block *next = after(b);
+        unlink_block(next);
+        b->size += next->size;
+        b->flags = next->flags;
+        if (last_block == next) last_block = b;
+    }
+    if (b->flags & HAS_NEXT) after(b)->prev_size = b->size;
+    insert_block(b);
+}
+
+static uint8_t *alloc_str(uint32_t n) {
+    static uint8_t *cursor;
+    static uint32_t left;
+    if (!cursor || n > left) {
+        last_block = NULL;
+        if (n > 65536) return alloc_bytes(n);
+        cursor = alloc_bytes(65536);
+        left = 65536;
+    }
+    uint8_t *p = cursor;
+    cursor += n;
+    left -= n;
+    return p;
 }
 
 static void *grow(void *old, int64_t len, int64_t cap, int64_t size) {
     if (size > INT64_MAX / cap || cap * size > UINT32_MAX) FAIL("Vec size overflow");
-    void *p = alloc_bytes(cap * size);
+    void *p = allocate(cap * size);
     if (len && old) __builtin_memcpy(p, old, len * size);
     return p;
 }
@@ -98,7 +164,11 @@ void *rn_soa_col(void *old, int64_t len, int64_t cap, int64_t size) {
 }
 void rn_vec_push_str(RnVec *v, const uint8_t *s, int64_t len) {
     if (len > INT64_MAX - v->len) FAIL("Vec size overflow");
-    while (v->cap < v->len + len) rn_vec_grow(v, 1);
+    while (v->cap < v->len + len) {
+        void *old = v->data;
+        rn_vec_grow(v, 1);
+        rn_free(old);
+    }
     if (len) __builtin_memcpy(v->data + v->len, s, len);
     v->len += len;
 }
@@ -110,7 +180,7 @@ int64_t rn_str_eq(const uint8_t *a, int64_t al, const uint8_t *b, int64_t bl) {
 }
 void rn_str_concat(const uint8_t *a, int64_t al, const uint8_t *b, int64_t bl, RnStr *out) {
     if (bl > INT64_MAX - al || al + bl > UINT32_MAX) FAIL("str length overflow");
-    uint8_t *p = alloc_bytes(al + bl);
+    uint8_t *p = alloc_str(al + bl);
     if (al) __builtin_memcpy(p, a, al);
     if (bl) __builtin_memcpy(p + al, b, bl);
     *out = (RnStr){p, al + bl};
@@ -119,7 +189,7 @@ void rn_str_from_bytes(const RnVec *v, RnStr *out) {
     rn_str_concat(v->data, v->len, NULL, 0, out);
 }
 void rn_i64_to_str(int64_t n, RnStr *out) {
-    uint8_t *s = alloc_bytes(20);
+    uint8_t *s = alloc_str(20);
     uint64_t magnitude = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
     int i = 20;
     do {

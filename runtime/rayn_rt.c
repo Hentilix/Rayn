@@ -61,9 +61,14 @@ void *rn_soa_col(void *old, int64_t len, int64_t cap, int64_t size) {
     if (len && old) memcpy(p, old, (size_t)len * (size_t)size);
     return p;
 }
+static void grow_owned(RnVec *v) {
+    void *old = v->data;
+    rn_vec_grow(v, 1);
+    free(old);
+}
 void rn_vec_push_str(RnVec *v, const uint8_t *s, int64_t len) {
     if (len > INT64_MAX - v->len) FAIL("Vec size overflow");
-    while (v->cap < v->len + len) rn_vec_grow(v, 1);
+    while (v->cap < v->len + len) grow_owned(v);
     if (len) memcpy(v->data + v->len, s, len);
     v->len += len;
 }
@@ -139,7 +144,7 @@ void rn_read_link(const uint8_t *p, int64_t pl, RnStr *out) {
 static void read_all(FILE *file, RnStr *out) {
     RnVec v = {0};
     do {
-        if (v.len == v.cap) rn_vec_grow(&v, 1);
+        if (v.len == v.cap) grow_owned(&v);
         v.len += fread(v.data + v.len, 1, v.cap - v.len, file);
         if (ferror(file)) FAIL("read failed");
     } while (!feof(file));

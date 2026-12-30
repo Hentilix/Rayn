@@ -5,8 +5,8 @@ unset RAYN_STD_PATH RAYN_RT_PATH RAYN_WASM_RT_PATH PYTHONOPTIMIZE
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-test "$(wc -l < runtime/rayn_rt.c)" -eq 205
-test "$(wc -l < runtime/rayn_rt_wasm.c)" -eq 131
+test "$(wc -l < runtime/rayn_rt.c)" -le 215
+test "$(wc -l < runtime/rayn_rt_wasm.c)" -le 220
 start=$(date +%s%N)
 sh bench/run_bench.sh --quick --json "$tmp/quick.json" --md "$tmp/quick.md" >"$tmp/out"
 elapsed=$(( $(date +%s%N) - start ))

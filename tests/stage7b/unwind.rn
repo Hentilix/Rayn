@@ -1,0 +1,31 @@
+effect C { ctl ask(v: Vec[i64]) -> i64 }
+effect S { sync get() -> i64 }
+effect A { abort fail(v: Vec[i64]) }
+enum Err { Bad(Vec[i64]) }
+fn make() -> Vec[i64] {
+    var v = Vec[i64].new()
+    v.push(7)
+    v
+}
+fn suspend(v: Vec[i64]) -> i64 with C {
+    let keep = make()
+    let r = C.ask(v)
+    keep[0] + r
+}
+fn fail() -> i64 throws Err { throw .Bad(make()) }
+fn propagate() -> i64 throws Err {
+    let v = make()
+    fail()? + v[0]
+}
+fn main() {
+    let outer = make()
+    for i in 0..20 {
+        let a = handle { suspend(outer) } with { C.ask(v) => v[0] + outer[0] }
+        let b = handle { propagate()? } with { throw(e) => match e { .Bad(v) => v[0] } }
+        let c = handle { A.fail(outer); 0 } with { A.fail(v) => v[0] }
+        let d = handle { S.get() } with { S.get() => outer[0] }
+        assert(a == 14 && b == 7 && c == 7 && d == 7, "unwind")
+    }
+    assert(outer[0] == 7, "capture")
+    println("unwind")
+}

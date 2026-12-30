@@ -1,0 +1,158 @@
+struct Unit {}
+soa struct Row { x: i64, y: i64 }
+struct Tree { n: i64, children: Vec[Tree] }
+enum Choice { Some(Vec[i64]), Empty }
+struct Pair { a: Vec[i64], b: i64 }
+struct Holder { c: Choice, v: Vec[Choice], items: Vec[i64] }
+
+impl Holder {
+    fn match_proj_field(self.{mut c}) -> i64 {
+        match self.c {
+            .Some(data) => {
+                self.c = .Empty
+                var reuse = Vec[i64].new()
+                reuse.push(99)
+                assert(data[0] == 7 && reuse[0] == 99, "proj field match")
+                data[0]
+            }
+            _ => panic("tag")
+        }
+    }
+    fn match_proj_vec(self.{mut v}) -> i64 {
+        match self.v[0] {
+            .Some(data) => {
+                self.v.clear()
+                var other = Vec[i64].new()
+                other.push(99)
+                self.v.push(.Some(other))
+                assert(data[0] == 7 && self.v.len() == 1, "proj vec match")
+                data[0]
+            }
+            _ => panic("tag")
+        }
+    }
+    fn for_proj_vec(self.{mut items}) -> i64 {
+        var sum = 0
+        for x in self.items {
+            self.items.clear()
+            self.items.push(99)
+            sum += x
+        }
+        sum
+    }
+}
+
+fn eat(c: Choice) {}
+fn make() -> Vec[i64] {
+    var v = Vec[i64].new()
+    v.push(7)
+    v
+}
+fn change(mut v: Vec[i64]) -> i64 { v[0] = 8; 8 }
+fn both(a: Vec[i64], mut b: Vec[i64]) { b[0] = 1; assert(a[0] == 7, "args") }
+fn read(a: ref Vec[i64], b: Vec[i64]) { assert(a[0] == b[0], "ref args") }
+fn foo(v: Vec[i64], n: i64) -> i64 { v[0] + n }
+fn early() -> i64 { foo(make(), { return 0 }) }
+fn partial() -> i64 { let p = Pair { a: make(), b: { return 1 } }; p.b }
+fn replace(mut rows: Vec[Vec[i64]]) -> Vec[i64] {
+    for i in 0..32 { rows.push(make()) }
+    make()
+}
+fn tail(n: i64, v: Vec[i64], s: Vec[soa Row]) -> i64 {
+    let local = make()
+    if n == 0 { return v[0] + s[1].x }
+    become tail(n - 1, v, s)
+}
+fn main() {
+    var v = make()
+    v = v
+    let p = Pair { a: v, b: change(mut v) }
+    assert(p.a[0] == 7 && v[0] == 8, "fields")
+    v = make()
+    both(v, mut v)
+    let q = make()
+    read(ref q, q)
+    var a = make()
+    let r = ref a[0]
+    var b = a
+    for i in 0..32 { b.push(i) }
+    assert(r == 7, "loan")
+    var rows = Vec[Vec[i64]].new()
+    for i in 0..20 { rows.push(b) }
+    rows[0] = rows[0]
+    rows.set(0, rows[0])
+    rows[0] = replace(mut rows)
+    rows.pop()
+    rows.clear()
+    rows.push(make())
+    rows.pop()
+    var tree = Tree { n: 9, children: Vec.new() }
+    tree.children.push(tree)
+    tree = tree.children[0]
+    assert(tree.n == 9 && tree.children.len() == 0, "tree")
+    var c: Choice = .Some(make())
+    match c {
+        .Some(data) => { c = .Empty; assert(data[0] == 7, "match") }
+        _ => panic("tag")
+    }
+    let frozen: Choice = .Some(make())
+    match frozen {
+        .Some(data) => { eat(frozen); assert(data[0] == 7, "live pattern") }
+        _ => panic("tag")
+    }
+    var holder_v = Vec[Choice].new()
+    holder_v.push(.Some(make()))
+    var holder_items = Vec[i64].new()
+    holder_items.push(10)
+    holder_items.push(20)
+    holder_items.push(30)
+    var holder = Holder { c: .Some(make()), v: holder_v, items: holder_items }
+    assert(holder.match_proj_field() == 7, "proj field result")
+    assert(holder.match_proj_vec() == 7, "proj vec result")
+    assert(holder.for_proj_vec() == 60 && holder.items.len() == 1 && holder.items[0] == 99, "proj for result")
+    var s = Vec[soa Row].new()
+    for i in 0..33 { s.push(Row { x: i, y: 0 }) }
+    var t = s
+    t = s
+    t.clear()
+    assert(tail(10000, make(), s) == 8, "tail")
+    var units = Vec[Unit].new()
+    for i in 0..40 { units.push(Unit {}) }
+    assert(units.len() == 40, "units")
+    var bytes = Vec[u8].new()
+    vec_push_str(mut bytes, "12345678")
+    for x in bytes { vec_push_str(mut bytes, "a"); bytes.push(x) }
+    assert(bytes.len() == 24 && bytes[9] == b'1', "for snapshot")
+    for x in make() {
+        let y = make()
+        if y[0] == x { break }
+    }
+    for x in make() {
+        let y = make()
+        if x == 7 { continue }
+        break
+    }
+    for i in 0..3 {
+        let outer = make()
+        while { let tmp = make(); assert(tmp[0] == 7 && outer[0] == 7, "while break"); break; true } { break }
+    }
+    for i in 0..3 {
+        let outer = make()
+        while { let tmp = make(); assert(tmp[0] == 7 && outer[0] == 7, "while continue"); continue; true } { break }
+    }
+    for i in 0..3 {
+        let outer = make()
+        var k = 0
+        while {
+            let tmp = make()
+            if k == 1 { break }
+            k += 1
+            tmp[0] == 7
+        } {
+            let inner = make()
+            assert(inner[0] == 7 && outer[0] == 7, "nested while")
+        }
+    }
+    assert(early() == 0 && partial() == 1, "early")
+    println("owners")
+}

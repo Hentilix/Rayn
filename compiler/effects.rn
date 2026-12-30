@@ -1,5 +1,5 @@
 // Typed lowering. All generated names are arena symbols, never looked up in
-// user modules. Only Ptr, Deref and Zero require additional backend support.
+// user modules. Only Ptr, Deref, Drop and Zero require additional backend support.
 use ast.{Program, NodeKind, precedence}
 
 fn node(mut p: Program, k: NodeKind, t: i64, a: i64, b: i64) -> i64 {
@@ -26,6 +26,7 @@ fn record(mut p: Program, s: str) -> i64 {
 
 fn field(mut p: Program, t: i64, ty: i64, s: str) -> i64 {
     let f = node(mut p, .Field, ty, -1, -1)
+    if p.nodes[ty].copy_fn != "" || p.nodes[ty].has_drop { p.nodes[t].has_drop = true }
     p.nodes[f].s = s
     p.nodes[f].index = p.nodes[t].index
     p.nodes[t].index += 1
@@ -170,7 +171,10 @@ impl Lower {
     fn snapshot(mut self, mut p: Program, v: i64) -> i64 {
         if v < 0 { return -1 }
         let dest = self.slot(mut p, p.nodes[v].ty)
-        if dest >= 0 { self.put(mut p, dest, v) }
+        if dest >= 0 {
+            self.put(mut p, dest, v)
+            p.nodes[dest].move_val = true
+        }
         else { append(mut p, self.b, v) }
         dest
     }
@@ -231,7 +235,14 @@ impl Lower {
     // later arguments, so a Vec reallocation cannot leave a stale address.
     fn path(mut self, mut p: Program, x: i64) -> i64 {
         let n = p.nodes[x]
-        if n.k == .Name { return self.find(n.sym) }
+        if n.k == .Name {
+            // Each read has its own consumption flag, even for shared bindings.
+            let binding = p.nodes[self.find(n.sym)]
+            let id = p.nodes.len()
+            p.nodes.push(binding)
+            p.nodes[id].move_val = n.move_val
+            return id
+        }
         if !p.place(x) && n.k != .Index && p.nodes[n.ty].k != .SoaCol { return self.expr(mut p, x) }
         let a = self.path(mut p, n.a)
         if a < 0 { return -1 }
@@ -248,6 +259,13 @@ impl Lower {
         item
     }
     fn expr(mut self, mut p: Program, x: i64) -> i64 {
+        let v = self.lower_expr(mut p, x)
+        if v >= 0 && p.nodes[v].k == .Dot && p.nodes[p.nodes[v].sym].k == .Field {
+            p.nodes[v].move_val = true
+        }
+        v
+    }
+    fn lower_expr(mut self, mut p: Program, x: i64) -> i64 {
         let n = p.nodes[x]
         if n.coerce != 0 {
             p.nodes[x].coerce = 0
@@ -284,6 +302,16 @@ impl Lower {
                     v = self.expr(mut p, i)
                     if p.nodes[i].ty == p.never { break }
                     i = next
+                }
+                // The result is already a snapshot, independent of this scope.
+                i = n.list
+                while i >= 0 {
+                    let item = p.nodes[i]
+                    if item.k == .Let && p.nodes[item.ty].copy_fn != "" {
+                        self.put(mut p, self.find(i), zero(mut p, item.ty))
+                    }
+                    if item.ty == p.never { break }
+                    i = item.next
                 }
                 if valued(mut p, n.ty) { return v }
             }
@@ -366,6 +394,7 @@ impl Lower {
             .Match => {
                 let v = self.expr(mut p, n.a)
                 if v < 0 { return -1 }
+                p.nodes[v].move_val = false
                 let sel = node(mut p, .Match, p.unit, v, -1)
                 append(mut p, self.b, sel)
                 let end = self.label(mut p)
@@ -437,6 +466,7 @@ impl Lower {
         } else {
             let v = self.expr(mut p, n.a)
             if v < 0 { return }
+            p.nodes[v].move_val = false
             let index = self.snapshot(mut p, if n.b >= 0 { v } else { num(mut p, 0) })
             var limit = -1
             if n.b >= 0 { limit = self.expr(mut p, n.b) }
@@ -490,15 +520,19 @@ impl Lower {
             var v = if place { self.path(mut p, n.b) } else { self.expr(mut p, n.b) }
             if v < 0 { return -1 }
             if place && !p.place(v) { v = self.snapshot(mut p, v) }
+            if place { p.nodes[v].move_val = false }
             p.nodes[c].b = v
         }
         var i = n.list
         while i >= 0 {
             let a = p.nodes[i]
             let by_addr = a.writable || p.nodes[formal].by_ptr
-            var v = if by_addr { self.path(mut p, a.a) } else { self.expr(mut p, a.a) }
+            let direct = f.k == .Builtin && f.s == "str_from_bytes" && a.next < 0 &&
+                p.nodes[a.a].coerce == 0 && p.place(a.a)
+            var v = if by_addr || direct { self.path(mut p, a.a) } else { self.expr(mut p, a.a) }
             if v < 0 { return -1 }
             if by_addr && !p.place(v) && p.nodes[p.nodes[v].ty].k != .SoaCol { v = self.snapshot(mut p, v) }
+            if by_addr || direct { p.nodes[v].move_val = false }
             arg(mut p, c, v)
             p.nodes[p.nodes[c].scope].writable = a.writable
             formal = p.nodes[formal].next
@@ -644,7 +678,9 @@ impl Lower {
         while i >= 0 && p.nodes[i].eff_kind != 0 { i = p.nodes[i].next }
         if i >= 0 {
             if p.nodes[i].list >= 0 {
-                self.bind(p.nodes[i].list, if p.place(v) { v } else { self.snapshot(mut p, v) })
+                let binding = if p.place(v) { v } else { self.snapshot(mut p, v) }
+                p.nodes[binding].move_val = false
+                self.bind(p.nodes[i].list, binding)
             }
             self.put(mut p, dest, self.expr(mut p, p.nodes[i].b))
         } else { self.put(mut p, dest, v) }
@@ -670,6 +706,7 @@ impl Lower {
                 var j = a.list
                 while j >= 0 {
                     let val = dot(mut p, payload, p.nodes[p.nodes[j].sym].index)
+                    p.nodes[val].move_val = true
                     self.bind(j, self.snapshot(mut p, val))
                     j = p.nodes[j].next
                 }
@@ -740,7 +777,9 @@ impl Lower {
         } else { append(mut p, self.b, invoke(mut p, self.abi.drive, fp)) }
         var v = -1
         if valued(mut p, ty) {
-            v = self.snapshot(mut p, dot(mut p, obj, p.nodes[p.nodes[obj].ty].base))
+            let value = dot(mut p, obj, p.nodes[p.nodes[obj].ty].base)
+            p.nodes[value].move_val = true
+            v = self.snapshot(mut p, value)
         }
         append(mut p, self.b, invoke(mut p, self.abi.drop, fp))
         self.check_abort(mut p)
@@ -819,8 +858,10 @@ impl Lower {
         self.put(mut p, saved, fp)
         self.put(mut p, child, nil)
         let v = if p.nodes[thunk].base < 0 { -1 } else { dot(mut p, body, p.nodes[thunk].base) }
+        if v >= 0 { p.nodes[v].move_val = true }
         self.normal(mut p, x, v, dest, end)
         self.b = end
+        if dest >= 0 { p.nodes[dest].move_val = true }
         self.exit(mut p, dest)
     }
     fn resume_call(mut self, mut p: Program, x: i64) -> i64 {
@@ -963,6 +1004,7 @@ fn frame_type(mut p: Program, abi: ABI, t: i64, prefix: str) -> i64 {
     }
     let step = function(mut p, prefix, p.integer)
     p.nodes[frame].sym = step
+    p.nodes[step].owner = frame
     append(mut p, abi.steps, step)
     if valued(mut p, t) { p.nodes[frame].base = field(mut p, frame, t, "ret_val") }
     frame
@@ -1016,6 +1058,16 @@ fn trampoline(mut p: Program, abi: ABI) {
         append(mut p, hit, node(mut p, .Continue, p.never, -1, -1))
     }
     let prev = local(mut p, walk, up)
+    i = p.nodes[abi.steps].list
+    while i >= 0 {
+        let t = p.nodes[i].owner
+        if p.nodes[t].has_drop {
+            let test = binary(mut p, dot(mut p, frame, abi.child_fn), "==", num(mut p, i))
+            let hit = when(mut p, walk, test)
+            append(mut p, hit, node(mut p, .Drop, p.unit, load(mut p, cur, t), -1))
+        }
+        i = p.nodes[i].next
+    }
     append(mut p, walk, invoke(mut p, abi.free, cur))
     ret(mut p, when(mut p, walk, binary(mut p, prev, "==", nil)), -1)
     assign(mut p, walk, cur, prev)

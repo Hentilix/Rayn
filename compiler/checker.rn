@@ -2281,7 +2281,17 @@ impl Flow {
 
     fn branch(mut self, mut p: Program, x: i64) -> Vec[Origin] {
         let n = p.nodes[x]
-        self.walk(mut p, n.a, if n.k == .Match { .Move } else { .Read })
+        let saved = self.pending.len()
+        let scrutinee = self.walk(mut p, n.a, if n.k == .Match { .Move } else { .Read })
+        if n.k == .Match && self.state.reachable {
+            var base = n.a
+            while base >= 0 && ((p.nodes[base].k == .Dot && p.nodes[p.nodes[base].sym].k == .Field) || p.nodes[base].k == .Index) {
+                base = p.nodes[base].a
+            }
+            if p.nodes[n.a].coerce == 2 || (base >= 0 && p.nodes[base].ty >= 0 && p.nodes[p.nodes[base].ty].k == .Ref) {
+                extend(mut self.pending, scrutinee)
+            }
+        }
         let entry = self.state
         var joined = entry
         var result = Vec[Origin].new()
@@ -2313,6 +2323,7 @@ impl Flow {
             joined.merge(mut p, x, self.state, false)
             arm = if n.k == .Match { p.nodes[arm].next } else if arm == n.b { n.c } else { -1 }
         }
+        while self.pending.len() > saved { self.pending.pop() }
         self.state = joined
         result
     }
@@ -2562,6 +2573,168 @@ fn check_flow(mut p: Program, f: i64) {
     flow.returned(mut p, body, src)
 }
 
+// Reverse evaluation order. A use stays live through earlier statements.
+// Parser IDs increase inside loops and handlers, so a boundary excludes
+// every outer declaration, including across a back edge or suspension.
+struct Moves {
+    live: Vec[i64], uses: Vec[i64], borrowed: Vec[bool], captured: Vec[bool],
+    boundary: i64, live_start: i64, by_value: Vec[bool]
+}
+
+impl Moves {
+    fn candidate(mut self, mut p: Program, x: i64) -> bool {
+        let n = p.nodes[x]
+        let sym = n.sym
+        let decl = p.nodes[sym]
+        if sym < self.boundary || self.captured[sym] || n.coerce != 0 || p.nodes[n.ty].copy_fn == "" { return false }
+        if decl.k != .Let && !(decl.k == .Param && !decl.writable && !decl.by_ptr) { return false }
+        if p.nodes[decl.ty].k == .Ref { return false }
+        var any_ref_live = false
+        for i in self.live_start..self.live.len() {
+            let other = self.live[i]
+            if other == sym { return false }
+            if p.nodes[p.nodes[other].ty].k == .Ref { any_ref_live = true }
+        }
+        !self.borrowed[sym] || !any_ref_live
+    }
+    // Earlier operands can still have pending borrows, even if the name
+    // itself is dead after the call. Include nested argument expressions.
+    fn protect(mut self, mut p: Program, start: i64) {
+        for i in start..self.uses.len() {
+            let x = self.uses[i]
+            if p.nodes[x].move_val {
+                let sym = p.nodes[x].sym
+                for j in start..self.uses.len() {
+                    let other = p.nodes[self.uses[j]]
+                    if (i != j && other.sym == sym) ||
+                        (self.borrowed[sym] && p.nodes[p.nodes[other.sym].ty].k == .Ref) {
+                        p.nodes[x].move_val = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    fn walk(mut self, mut p: Program, x: i64, consume: bool) {
+        if x < 0 { return }
+        let n = p.nodes[x]
+        if n.k == .Name {
+            if n.sym < 0 { return }
+            if consume && self.candidate(mut p, x) { p.nodes[x].move_val = true }
+            self.live.push(n.sym)
+            self.uses.push(x)
+            return
+        }
+        if n.k == .Dot && p.nodes[n.sym].k != .Field { return }
+        let start = self.uses.len()
+        let outer = self.boundary
+        if n.k == .For || n.k == .While || n.k == .Handle || n.k == .Sim { self.boundary = x }
+        if n.k == .If {
+            let mark = self.live.len()
+            self.walk(mut p, n.b, consume)
+            var yes = Vec[i64].new()
+            while self.live.len() > mark { yes.push(self.live.pop()) }
+            self.walk(mut p, n.c, consume)
+            for i in 0..yes.len() { self.live.push(yes[i]) }
+            self.walk(mut p, n.a, false)
+        } else if n.k == .Block || n.k == .Init || n.k == .Call || n.k == .Resume {
+            var items = Vec[i64].new()
+            var i = n.list
+            while i >= 0 {
+                items.push(i)
+                i = p.nodes[i].next
+            }
+            while items.len() > 0 {
+                i = items.pop()
+                let item = p.nodes[i]
+                if n.k == .Block {
+                    self.walk(mut p, i, consume && item.next < 0 && !item.semi)
+                } else {
+                    self.walk(mut p, item.a, n.k == .Init || (n.k == .Call && self.by_value[i]))
+                }
+            }
+            if n.k == .Call {
+                self.walk(mut p, n.b, false)
+                self.protect(mut p, start)
+            }
+        } else if n.k == .Match {
+            var i = n.list
+            while i >= 0 {
+                self.walk(mut p, p.nodes[i].b, consume)
+                i = p.nodes[i].next
+            }
+            self.walk(mut p, n.a, false)
+            // A pattern can still read the scrutinee after an arm consumes it.
+            self.protect(mut p, start)
+        } else if n.k == .Handle || n.k == .Sim {
+            var i = n.arms
+            while i >= 0 {
+                self.walk(mut p, p.nodes[i].b, false)
+                i = p.nodes[i].next
+            }
+            self.walk(mut p, n.a, false)
+            self.walk(mut p, n.b, false)
+        } else if n.k == .Let || n.k == .Return {
+            let saved = self.live_start
+            if n.k == .Return { self.live_start = self.live.len() }
+            self.walk(mut p, n.a, true)
+            self.live_start = saved
+        } else {
+            self.walk(mut p, n.c, false)
+            self.walk(mut p, n.b, n.k == .Assign && n.s == "=")
+            self.walk(mut p, n.a, false)
+            if n.k == .Assign { self.protect(mut p, start) }
+        }
+        self.boundary = outer
+    }
+}
+
+fn mark_moves(mut p: Program) {
+    var m = Moves { live: Vec.new(), uses: Vec.new(), borrowed: Vec.new(), captured: Vec.new(),
+        boundary: 0, live_start: 0, by_value: Vec.new() }
+    for i in 0..p.nodes.len() {
+        m.borrowed.push(false)
+        m.captured.push(false)
+        m.by_value.push(false)
+    }
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i]
+        if n.k == .Borrow && p.nodes[n.a].base >= 0 { m.borrowed[p.nodes[n.a].base] = true }
+        if n.coerce == 1 && n.base >= 0 { m.borrowed[n.base] = true }
+        if n.k == .Handle && n.arms >= 0 {
+            for j in n.arms..n.index {
+                if p.nodes[j].k == .Name && p.nodes[j].sym >= 0 { m.captured[p.nodes[j].sym] = true }
+            }
+        }
+        if n.k == .Call && n.sym >= 0 {
+            let f = p.nodes[n.sym]
+            let returns_ref = p.nodes[f.ty].k == .Ref
+            var param = f.list
+            if n.b >= 0 && f.k == .Fn {
+                let base = p.nodes[n.b].base
+                if base >= 0 && (returns_ref || p.nodes[param].by_ptr) { m.borrowed[base] = true }
+                param = p.nodes[param].next
+            }
+            var arg = n.list
+            while arg >= 0 {
+                let a = p.nodes[arg]
+                let base = p.nodes[a.a].base
+                let formal = p.nodes[param]
+                if base >= 0 && (returns_ref || formal.by_ptr) { m.borrowed[base] = true }
+                m.by_value[arg] = !a.writable && !formal.by_ptr && p.nodes[formal.ty].k != .Ref &&
+                    (f.k != .Builtin || f.s == "push" || f.s == "set")
+                param = formal.next
+                arg = a.next
+            }
+        }
+    }
+    for f in p.functions {
+        m.live.clear()
+        m.uses.clear()
+        m.walk(mut p, p.nodes[f].b, true)
+    }
+}
+
 pub fn check_program(mut p: Program) {
     declare(mut p)
     primitives(mut p)
@@ -2601,4 +2774,5 @@ pub fn check_program(mut p: Program) {
     }
     let ptr_size = if p.wasm { 4 } else { 8 }
     p.raw_ptr = scalar(mut p, .Ptr, "RawPtr", "ptr", ptr_size)
+    mark_moves(mut p)
 }

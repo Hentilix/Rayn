@@ -1,6 +1,13 @@
-use ast.{Program, Node, NodeKind, precedence}
+use ast.{Program, Node, NodeKind, precedence, fresh_value, mutable_base}
+
+struct DropSlot { ty: i64, ptr: str }
+
+fn needs_drop(mut p: Program, t: i64) -> bool {
+    p.nodes[t].copy_fn != "" || p.nodes[t].has_drop
+}
 
 struct Emitter {
+    drops: Vec[DropSlot], loop_mark: i64,
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
     wasm_sigs: Vec[Vec[str]],
     serial: i64, terminated: bool, stop: str, step: str, result: str, sret: str
@@ -177,6 +184,99 @@ impl Emitter {
     fn extract(mut self, ty: str, v: str, i: i64) -> str {
         self.ins("extractvalue " + ty + " " + v + ", " + i64_to_str(i))
     }
+    fn drop_at(mut self, mut p: Program, t: i64, ptr: str) {
+        if needs_drop(mut p, t) {
+            self.emit("call void @drop" + i64_to_str(t) + "(ptr " + ptr + ")")
+        }
+    }
+    fn track(mut self, mut p: Program, t: i64, ptr: str) {
+        if needs_drop(mut p, t) { self.drops.push(DropSlot { ty: t, ptr: ptr }) }
+    }
+    // Emit edge cleanup without disturbing the stack for sibling branches.
+    fn unwind(mut self, mut p: Program, mark: i64) {
+        var i = self.drops.len()
+        while i > mark {
+            i -= 1
+            let d = self.drops[i]
+            if d.ptr != "" { self.drop_at(mut p, d.ty, d.ptr) }
+        }
+    }
+    fn close(mut self, mut p: Program, mark: i64) {
+        if !self.terminated { self.unwind(mut p, mark) }
+        while self.drops.len() > mark { self.drops.pop() }
+    }
+    fn drop_items(mut self, mut p: Program, elem: i64, data: str, len: str) {
+        if !needs_drop(mut p, elem) { return }
+        let index = self.spill(mut p, p.integer, "0")
+        let test = self.label()
+        let body = self.label()
+        let end = self.label()
+        self.jump(test)
+        self.begin(test)
+        let i = self.load(mut p, p.integer, index)
+        self.branch(self.ins("icmp ult i64 " + i + ", " + len), body, end)
+        self.begin(body)
+        let item = self.ins("getelementptr " + p.memtype(elem) + ", ptr " + data + ", i64 " + i)
+        self.drop_at(mut p, elem, item)
+        self.store(mut p, p.integer, self.ins("add i64 " + i + ", 1"), index)
+        self.jump(test)
+        self.begin(end)
+    }
+    fn drop_fields(mut self, mut p: Program, decl: Node, ptr: str) {
+        var i = 0
+        var f = decl.list
+        while f >= 0 {
+            let t = p.nodes[f].ty
+            if needs_drop(mut p, t) { self.drop_at(mut p, t, self.field(decl.ir, ptr, i)) }
+            f = p.nodes[f].next
+            i += 1
+        }
+    }
+    fn gen_drop(mut self, mut p: Program, t: i64) {
+        if !needs_drop(mut p, t) { return }
+        let ty = p.nodes[t]
+        vec_push_str(mut self.allocas, "define internal void @drop" + i64_to_str(t) + "(ptr %p) {\n")
+        if ty.k == .Vector || ty.k == .SoaVec {
+            let first = if ty.k == .Vector { "%p" } else { self.field(ty.ir, "%p", 2) }
+            let data = self.ins("load ptr, ptr " + first)
+            let release = self.label()
+            let done = self.label()
+            self.branch(self.ins("icmp ne ptr " + data + ", null"), release, done)
+            self.begin(release)
+            if ty.k == .Vector {
+                let len = self.load(mut p, p.integer, self.field(ty.ir, "%p", 1))
+                self.drop_items(mut p, ty.a, data, len)
+                self.emit("call void @rn_free(ptr " + data + ")")
+            } else {
+                for i in 0..ty.index {
+                    let col = self.ins("load ptr, ptr " + self.field(ty.ir, "%p", 2 + i))
+                    self.emit("call void @rn_free(ptr " + col + ")")
+                }
+            }
+            self.store(mut p, t, "zeroinitializer", "%p")
+            self.jump(done)
+            self.begin(done)
+        } else if ty.k == .Struct { self.drop_fields(mut p, ty, "%p") }
+        else {
+            let tag = self.load(mut p, p.integer, "%p")
+            var v = ty.list
+            while v >= 0 {
+                let variant = p.nodes[v]
+                if variant.list >= 0 {
+                    let hit = self.label()
+                    let next = self.label()
+                    self.branch(self.ins("icmp eq i64 " + tag + ", " + i64_to_str(variant.index)), hit, next)
+                    self.begin(hit)
+                    self.drop_fields(mut p, variant, self.field(ty.ir, "%p", 1))
+                    self.jump(next)
+                    self.begin(next)
+                }
+                v = variant.next
+            }
+        }
+        self.emit("ret void")
+        self.finish()
+    }
     fn owned(mut self, mut p: Program, t: i64, v: str) -> str {
         let copy = p.nodes[t].copy_fn
         if copy == "" { return v }
@@ -197,7 +297,7 @@ impl Emitter {
     fn gen_soa_grow(mut self, mut p: Program, t: i64) {
         let ty = p.nodes[t]
         let grow = "@grow" + i64_to_str(t)
-        vec_push_str(mut self.allocas, "define internal void " + grow + "(ptr %v) {\n")
+        vec_push_str(mut self.allocas, "define internal void " + grow + "(ptr %v, i1 %free_old) {\n")
         let len = self.load(mut p, p.integer, "%v")
         let twice = self.ins("shl i64 " + len + ", 1")
         let cap = self.ins("select i1 " + self.ins("icmp eq i64 " + len + ", 0") + ", i64 8, i64 " + twice)
@@ -209,6 +309,8 @@ impl Emitter {
             let size = i64_to_str(p.nodes[p.nodes[f].ty].size)
             let data = self.ins("call ptr @rn_soa_col(ptr " + old + ", i64 " + len + ", i64 " + cap + ", i64 " + size + ")")
             self.emit("store ptr " + data + ", ptr " + col)
+            let release = self.ins("select i1 %free_old, ptr " + old + ", ptr null")
+            self.emit("call void @rn_free(ptr " + release + ")")
             f = p.nodes[f].next
         }
         self.emit("ret void")
@@ -221,7 +323,7 @@ impl Emitter {
         self.store(mut p, t, "zeroinitializer", "%v")
         self.emit("ret void")
         self.begin(copy)
-        self.emit("call void " + grow + "(ptr %v)")
+        self.emit("call void " + grow + "(ptr %v, i1 false)")
         self.emit("ret void")
         self.finish()
     }
@@ -473,7 +575,9 @@ impl Emitter {
         let ptr = self.spill(mut p, p.boolean, a)
         if n.s == "&&" { self.branch(a, rhs, end) } else { self.branch(a, end, rhs) }
         self.begin(rhs)
+        let mark = self.drops.len()
         let v = self.generate(mut p, n.b)
+        self.close(mut p, mark)
         if !self.terminated {
             self.store(mut p, p.boolean, v, ptr)
             self.jump(end)
@@ -484,23 +588,26 @@ impl Emitter {
     fn make_enum(mut self, mut p: Program, n: Node) -> str {
         let variant = p.nodes[n.sym]
         let t = variant.ty
+        let mark = self.drops.len()
         let ptr = self.slot(mut p, t)
         self.store(mut p, t, "zeroinitializer", ptr)
         self.store(mut p, p.integer, i64_to_str(variant.index), ptr)
+        self.track(mut p, t, ptr)
         if variant.list >= 0 {
             let payload = self.field(p.nodes[t].ir, ptr, 1)
             var i = 0
             var arg = n.list
             while arg >= 0 {
                 let a = p.nodes[arg].a
-                let v = self.generate(mut p, a)
+                let v = self.gen_owned(mut p, a)
                 if self.terminated { return "poison" }
                 let u = p.nodes[a].ty
-                self.store(mut p, u, self.owned(mut p, u, v), self.field(variant.ir, payload, i))
+                self.store(mut p, u, v, self.field(variant.ir, payload, i))
                 i += 1
                 arg = p.nodes[arg].next
             }
         }
+        if needs_drop(mut p, t) { self.drops[mark].ptr = "" }
         self.load(mut p, t, ptr)
     }
     fn soa_method(mut self, mut p: Program, n: Node, s: str, t: i64, ptr: str, a: str, b: str) -> str {
@@ -514,7 +621,7 @@ impl Emitter {
             let cap = self.load(mut p, p.integer, self.field(p.nodes[t].ir, ptr, 1))
             self.branch(self.ins("icmp eq i64 " + len + ", " + cap), grow, append)
             self.begin(grow)
-            self.emit("call void @grow" + i64_to_str(t) + "(ptr " + ptr + ")")
+            self.emit("call void @grow" + i64_to_str(t) + "(ptr " + ptr + ", i1 true)")
             self.jump(append)
             self.begin(append)
             self.row(mut p, t, ptr, len, a, true)
@@ -541,8 +648,8 @@ impl Emitter {
         var b = ""
         if n.list >= 0 {
             let arg = p.nodes[n.list]
-            a = self.generate(mut p, arg.a)
-            if arg.next >= 0 { b = self.generate(mut p, p.nodes[arg.next].a) }
+            a = if s == "push" { self.gen_owned(mut p, arg.a) } else { self.generate(mut p, arg.a) }
+            if arg.next >= 0 { b = self.gen_owned(mut p, p.nodes[arg.next].a) }
         }
         if self.terminated { return "poison" }
         if t == receiver.ty && receiver.base >= 0 { ptr = self.address(mut p, n.b) }
@@ -552,12 +659,16 @@ impl Emitter {
         if s == "get" { return self.load(mut p, elem, self.element(mut p, t, v, a, (n.proof & 1) != 0)) }
         if s == "set" {
             let dest = self.element(mut p, t, v, a, (n.proof & 1) != 0)
-            self.store(mut p, elem, self.owned(mut p, elem, b), dest)
+            self.drop_at(mut p, elem, dest)
+            self.store(mut p, elem, b, dest)
             return "poison"
         }
         let len = self.extract("%rn.vec", v, 1)
         let lenptr = self.field("%rn.vec", ptr, 1)
-        if s == "clear" { self.store(mut p, p.integer, "0", lenptr) }
+        if s == "clear" {
+            self.drop_items(mut p, elem, self.extract("%rn.vec", v, 0), len)
+            self.store(mut p, p.integer, "0", lenptr)
+        }
         else if s == "pop" {
             let last = self.ins("sub i64 " + len + ", 1")
             let r = self.load(mut p, elem, self.element(mut p, t, v, last, (n.proof & 1) != 0))
@@ -570,11 +681,12 @@ impl Emitter {
             self.branch(self.ins("icmp eq i64 " + len + ", " + cap), grow, append)
             self.begin(grow)
             self.emit("call void @rn_vec_grow(ptr " + ptr + ", i64 " + i64_to_str(p.nodes[elem].size) + ")")
+            self.emit("call void @rn_free(ptr " + self.extract("%rn.vec", v, 0) + ")")
             self.jump(append)
             self.begin(append)
             let data = self.ins("load ptr, ptr " + ptr)
             let dest = self.ins("getelementptr " + p.memtype(elem) + ", ptr " + data + ", i64 " + len)
-            self.store(mut p, elem, self.owned(mut p, elem, a), dest)
+            self.store(mut p, elem, a, dest)
             self.store(mut p, p.integer, self.ins("add i64 " + len + ", 1"), lenptr)
         }
         "poison"
@@ -751,6 +863,7 @@ impl Emitter {
         let f = p.nodes[n.sym]
         if f.k == .Variant { return self.make_enum(mut p, n) }
         if f.k == .Builtin { return self.intrinsic(mut p, n) }
+        var pending = Vec[i64].new()
         var receiver = ""
         var i = n.list
         var j = f.list
@@ -762,9 +875,13 @@ impl Emitter {
             if ptr && p.nodes[e].base >= 0 && p.nodes[ty].k != .Ref {
                 self.indices(mut p, e)
             } else {
-                var v = if ptr && p.nodes[ty].k != .Ref { self.address(mut p, e) } else { self.generate(mut p, e) }
+                let v = if !ptr { self.gen_owned(mut p, e) }
+                    else if p.nodes[ty].k != .Ref { self.address(mut p, e) } else { self.generate(mut p, e) }
                 if self.terminated { return "poison" }
-                if !ptr { v = self.owned(mut p, ty, v) }
+                if !ptr && needs_drop(mut p, ty) {
+                    pending.push(self.drops.len())
+                    self.track(mut p, ty, self.spill(mut p, ty, v))
+                }
                 if param.a < 0 { receiver = v } else { p.nodes[i].ir = v }
             }
             if self.terminated { return "poison" }
@@ -800,6 +917,8 @@ impl Emitter {
         let cc = if p.wasm { "" } else { "tailcc " }
         let call = prefix + "call " + cc + ty + " " + f.ir + "(" + str_from_bytes(args) + ")"
         var v = "poison"
+        for d in pending { self.drops[d].ptr = "" }
+        if tail { self.unwind(mut p, 0) }
         if ty == "void" { self.emit(call) } else { v = self.ins(call) }
         if tail {
             if ty == "void" { self.emit("ret void") } else { self.emit("ret " + ty + " " + v) }
@@ -810,7 +929,9 @@ impl Emitter {
 
     fn arm(mut self, mut p: Program, x: i64, t: i64, dest: str, end: str) -> bool {
         if x >= 0 {
-            let v = self.generate(mut p, x)
+            let mark = self.drops.len()
+            let v = if needs_drop(mut p, t) { self.gen_owned(mut p, x) } else { self.generate(mut p, x) }
+            self.close(mut p, mark)
             if self.terminated { return false }
             self.store(mut p, t, v, dest)
         }
@@ -818,8 +939,14 @@ impl Emitter {
         true
     }
     fn selection(mut self, mut p: Program, n: Node) -> str {
-        let v = self.generate(mut p, n.a)
+        let source = p.nodes[n.a]
+        var v = self.generate(mut p, n.a)
         if self.terminated { return "poison" }
+        if n.k == .Match && source.coerce != 2 && needs_drop(mut p, source.ty) &&
+            !fresh_value(mut p, source) && mutable_base(mut p, source.base) {
+            v = self.owned(mut p, source.ty, v)
+            self.track(mut p, source.ty, self.spill(mut p, source.ty, v))
+        }
         let dest = self.slot(mut p, n.ty)
         let end = self.label()
         var reaches = false
@@ -870,6 +997,8 @@ impl Emitter {
 
     fn loop(mut self, mut p: Program, x: i64) {
         let n = p.nodes[x]
+        let oldmark = self.loop_mark
+        let mark = self.drops.len()
         let oldstep = self.step
         let oldstop = self.stop
         let cond = self.label()
@@ -882,6 +1011,11 @@ impl Emitter {
         if n.k == .For {
             v = self.generate(mut p, n.a)
             if self.terminated { return }
+            if n.b < 0 && p.nodes[n.a].coerce != 2 && !fresh_value(mut p, p.nodes[n.a]) {
+                let t = p.nodes[n.a].ty
+                v = self.owned(mut p, t, v)
+                self.track(mut p, t, self.spill(mut p, t, v))
+            }
             index = self.spill(mut p, p.integer, if n.b >= 0 { v } else { "0" })
             if n.b >= 0 { limit = self.generate(mut p, n.b) }
             else if p.nodes[p.nodes[n.a].ty].k == .SoaVec {
@@ -896,6 +1030,7 @@ impl Emitter {
         var i = ""
         if n.k == .While {
             let test = self.generate(mut p, n.a)
+            self.close(mut p, mark)
             if self.terminated { return }
             self.branch(test, run, done)
         } else {
@@ -911,9 +1046,11 @@ impl Emitter {
             } else if n.b < 0 { value = self.load(mut p, n.ty, self.element(mut p, p.nodes[n.a].ty, v, i, (n.proof & 1) != 0)) }
             self.store(mut p, n.ty, value, p.nodes[x].addr)
         }
+        self.loop_mark = self.drops.len()
         self.step = if n.k == .For { advance } else { cond }
         self.stop = done
         self.generate(mut p, n.c)
+        self.close(mut p, self.loop_mark)
         self.jump(self.step)
         if n.k == .For {
             self.begin(advance)
@@ -927,10 +1064,28 @@ impl Emitter {
             self.jump(cond)
         }
         self.begin(done)
+        self.close(mut p, mark)
+        self.loop_mark = oldmark
         self.step = oldstep
         self.stop = oldstop
     }
 
+    fn gen_owned(mut self, mut p: Program, x: i64) -> str {
+        if self.terminated { return "poison" }
+        let n = p.nodes[x]
+        if needs_drop(mut p, n.ty) && n.coerce == 0 {
+            if n.move_val {
+                let ptr = self.address(mut p, x)
+                let v = self.load(mut p, n.ty, ptr)
+                self.store(mut p, n.ty, "zeroinitializer", ptr)
+                return v
+            }
+            if fresh_value(mut p, n) { return self.raw(mut p, x, n) }
+        }
+        let v = self.generate(mut p, x)
+        if self.terminated { return "poison" }
+        self.owned(mut p, n.ty, v)
+    }
     fn generate(mut self, mut p: Program, x: i64) -> str {
         if self.terminated { return "poison" }
         var n = p.nodes[x]
@@ -939,14 +1094,20 @@ impl Emitter {
             n.ty = p.nodes[n.ty].a
             let value = self.raw(mut p, x, n)
             if self.terminated { return "poison" }
-            return self.spill(mut p, n.ty, value)
+            let ptr = self.spill(mut p, n.ty, value)
+            if fresh_value(mut p, n) { self.track(mut p, n.ty, ptr) }
+            return ptr
         }
         if n.coerce == 2 {
             n.ty = n.owner
             let ptr = self.raw(mut p, x, n)
             return self.load(mut p, p.nodes[x].ty, ptr)
         }
-        self.raw(mut p, x, n)
+        let v = self.raw(mut p, x, n)
+        if !self.terminated && needs_drop(mut p, n.ty) && fresh_value(mut p, n) {
+            self.track(mut p, n.ty, self.spill(mut p, n.ty, v))
+        }
+        v
     }
     fn raw(mut self, mut p: Program, x: i64, n: Node) -> str {
         let t = n.ty
@@ -954,19 +1115,28 @@ impl Emitter {
             .Deref => return self.load(mut p, t, self.address(mut p, x))
             .Zero => return "zeroinitializer"
             .Borrow => return self.address(mut p, n.a)
+            .Drop => self.drop_at(mut p, p.nodes[n.a].ty, self.address(mut p, n.a))
             .Block => {
+                let mark = self.drops.len()
                 var v = "poison"
                 var i = n.list
                 while i >= 0 && !self.terminated {
-                    v = self.generate(mut p, i)
+                    let start = self.drops.len()
+                    if p.nodes[i].next < 0 && needs_drop(mut p, t) { v = self.gen_owned(mut p, i) }
+                    else { v = self.generate(mut p, i) }
+                    if p.nodes[i].k != .Let { self.close(mut p, start) }
                     i = p.nodes[i].next
                 }
+                self.close(mut p, mark)
                 return v
             }
             .Let => {
-                let v = self.generate(mut p, n.a)
+                let mark = self.drops.len()
+                let v = self.gen_owned(mut p, n.a)
+                if p.nodes[t].k != .Ref { self.close(mut p, mark) }
                 if self.terminated { return "poison" }
-                p.nodes[x].addr = self.spill(mut p, t, self.owned(mut p, t, v))
+                p.nodes[x].addr = self.spill(mut p, t, v)
+                self.track(mut p, t, p.nodes[x].addr)
             }
             .Literal => {
                 if t == p.string { return "{ ptr " + self.constant(n.ir) + ", i64 " + i64_to_str(n.size) + " }" }
@@ -982,15 +1152,21 @@ impl Emitter {
             .Become => return self.invoke(mut p, p.nodes[n.a], true)
             .Init => {
                 let ptr = self.slot(mut p, t)
+                let mark = self.drops.len()
+                if needs_drop(mut p, t) {
+                    self.store(mut p, t, "zeroinitializer", ptr)
+                    self.track(mut p, t, ptr)
+                }
                 var i = n.list
                 while i >= 0 {
                     let arg = p.nodes[i]
                     let field = p.nodes[arg.sym]
-                    let v = self.generate(mut p, arg.a)
+                    let v = self.gen_owned(mut p, arg.a)
                     if self.terminated { return "poison" }
-                    self.store(mut p, field.ty, self.owned(mut p, field.ty, v), self.field(p.nodes[t].ir, ptr, field.index))
+                    self.store(mut p, field.ty, v, self.field(p.nodes[t].ir, ptr, field.index))
                     i = arg.next
                 }
+                if needs_drop(mut p, t) { self.drops[mark].ptr = "" }
                 return self.load(mut p, t, ptr)
             }
             .Unary => {
@@ -1018,12 +1194,13 @@ impl Emitter {
                 let u = p.nodes[n.a].ty
                 var old = ""
                 if n.s != "=" { old = self.load(mut p, u, self.address(mut p, n.a)) }
-                var v = self.generate(mut p, n.b)
+                var v = self.gen_owned(mut p, n.b)
                 if self.terminated { return "poison" }
                 if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof) }
                 if p.nodes[n.a].k == .Index && !p.place(n.a) { return self.soa_index(mut p, n.a, v) }
                 let ptr = self.address(mut p, n.a)
-                self.store(mut p, u, self.owned(mut p, u, v), ptr)
+                self.drop_at(mut p, u, ptr)
+                self.store(mut p, u, v, ptr)
             }
             .Check => {
                 let test = self.generate(mut p, n.a)
@@ -1032,7 +1209,9 @@ impl Emitter {
                 let fail = self.label()
                 self.branch(test, pass, fail)
                 self.begin(fail)
+                let mark = self.drops.len()
                 self.generate(mut p, n.b)
+                self.close(mut p, mark)
                 if !self.terminated { self.emit("unreachable") }
                 self.begin(pass)
             }
@@ -1040,12 +1219,12 @@ impl Emitter {
             .Match => return self.selection(mut p, n)
             .While => self.loop(mut p, x)
             .For => self.loop(mut p, x)
-            .Break => self.jump(self.stop)
-            .Continue => self.jump(self.step)
+            .Break => { self.unwind(mut p, self.loop_mark); self.jump(self.stop) }
+            .Continue => { self.unwind(mut p, self.loop_mark); self.jump(self.step) }
             .Return => {
-                if n.a < 0 { self.emit("ret void") }
+                if n.a < 0 { self.unwind(mut p, 0); self.emit("ret void") }
                 else {
-                    let v = self.generate(mut p, n.a)
+                    let v = self.gen_owned(mut p, n.a)
                     if !self.terminated {
                         self.return_value(mut p, p.nodes[n.a].ty, v)
                     }
@@ -1058,7 +1237,8 @@ impl Emitter {
     }
 
     fn return_value(mut self, mut p: Program, t: i64, value: str) {
-        let v = self.owned(mut p, t, value)
+        self.unwind(mut p, 0)
+        let v = value
         if self.sret == "" { self.emit("ret " + self.result + " " + v) }
         else {
             self.store(mut p, t, v, self.sret)
@@ -1090,11 +1270,13 @@ impl Emitter {
         while i >= 0 {
             let param = p.nodes[i]
             p.nodes[i].addr = if param.writable || param.by_ptr { param.ir } else { self.spill(mut p, param.ty, param.ir) }
+            if !param.writable && !param.by_ptr { self.track(mut p, param.ty, p.nodes[i].addr) }
             i = param.next
         }
-        let v = self.generate(mut p, f.b)
-        if f.ty == p.unit { self.emit("ret void") }
+        let v = self.gen_owned(mut p, f.b)
+        if f.ty == p.unit { self.unwind(mut p, 0); self.emit("ret void") }
         else if !self.terminated { self.return_value(mut p, f.ty, v) }
+        self.drops.clear()
         self.finish()
     }
 
@@ -1106,8 +1288,9 @@ impl Emitter {
         } else { vec_push_str(mut self.out, "target triple = \"x86_64-pc-linux-gnu\"\n") }
         vec_push_str(mut self.out, "%rn.str = type { ptr, i64 }\n%rn.vec = type { ptr, i64, i64 }\n")
         if p.nodes[p.raw_ptr].state != 0 {
-            vec_push_str(mut self.out, "declare ptr @rn_alloc(i64)\ndeclare void @rn_free(ptr)\n")
+            vec_push_str(mut self.out, "declare ptr @rn_alloc(i64)\n")
         }
+        vec_push_str(mut self.out, "declare void @rn_free(ptr)\n")
         if !p.wasm { vec_push_str(mut self.out, "declare void @rn_rt_init(i32, ptr)\n") }
         vec_push_str(mut self.out, "declare void @rn_panic(ptr, i64) noreturn\n")
         vec_push_str(mut self.out, "declare void @rn_exit(i64) noreturn\n")
@@ -1168,6 +1351,9 @@ impl Emitter {
             vec_push_str(mut self.out, " }\n")
             self.gen_soa_grow(mut p, t)
         }
+        for t in p.vectors { self.gen_drop(mut p, t) }
+        for t in p.soa_vecs { self.gen_drop(mut p, t) }
+        for t in p.types { self.gen_drop(mut p, t) }
         for t in p.vectors { self.gen_copy(mut p, t) }
         for t in p.types { self.gen_copy(mut p, t) }
         if p.wasm { wasm_signatures(mut p, mut self.wasm_sigs) }
@@ -1196,7 +1382,7 @@ impl Emitter {
 }
 
 pub fn irgen(mut p: Program) -> str {
-    var emitter = Emitter { wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
+    var emitter = Emitter { drops: Vec.new(), loop_mark: 0, wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
         serial: 0, terminated: false, stop: "", step: "", result: "", sret: "" }
     emitter.module(mut p)
 }
