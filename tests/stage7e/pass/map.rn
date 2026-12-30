@@ -1,0 +1,108 @@
+use std.map.{Map, MapErr, StrMap, I64Map}
+use std.option.{Option}
+use std.cmp.{Eq, Hash}
+
+struct Key { n: i64 }
+impl Key {
+    fn eq(self) -> i64 { 0 }
+    fn hash(self) -> i64 { 1 }
+}
+impl Eq for Key { fn eq(self, other: ref Self) -> bool { self.n == other.n } }
+impl Hash for Key { fn hash(self, seed: i64) -> i64 { -1 } }
+
+fn vec(x: i64) -> Vec[i64] {
+    var v = Vec[i64].new()
+    v.push(x)
+    v
+}
+
+fn exercise() throws MapErr {
+    var m = Map[i64, i64].new()
+    assert(m.is_empty() && m.capacity() == 0 && m.seed() == 0x243f6a8885a308d3, "empty")
+    m.clear()
+    assert(!m.contains(0) && m.get(0).is_none() && m.get_or(0, 17) == 17 && !m.remove(0), "missing")
+    let miss = handle { m.get_ref(1)?; false } with { throw(e: MapErr) => e == .NotFound }
+    assert(miss, "missing ref")
+    let low = -9223372036854775808
+    let high = 9223372036854775807
+    assert(m.set(low, high) && m.set(high, low) && m.get_ref(high)? == low && m.get_or(low, 0) == high, "extremes")
+    m.clear()
+    var expected = Map[i64, i64].with_seed(99)
+    for i in 0..5000 {
+        assert(m.set(i, i) && !m.set(i, -i), "overwrite")
+        expected.set(4999 - i, i - 4999)
+    }
+    assert(m.len() == 5000 && m.capacity() == 8192 && Eq.eq(m, expected), "growth")
+    for round in 0..3 {
+        for i in 0..5000 {
+            if i % 3 != round { assert(m.remove_value(i).unwrap() == -i, "delete") }
+        }
+        assert(!Eq.eq(m, expected), "size")
+        for i in 0..5000 {
+            if i % 3 == round { assert(m.get_ref(i)? == -i, "survivor") }
+            else { assert(!m.contains(i) && m.set(i, -i), "reinsert") }
+        }
+        assert(Eq.eq(expected, m), "restored")
+    }
+    let ks = m.keys()
+    let vs = m.values()
+    assert(ks.len() == m.len() && vs.len() == m.len(), "dense")
+    for i in 0..ks.len() { assert(m.get(ks[i]).unwrap() == vs[i], "pair") }
+    m.set(0, 77)
+    assert(!Eq.eq(m, expected), "values")
+    var collision = Map[Key, i64].new()
+    for i in 0..60 { collision.set(Key { n: i }, i) }
+    for i in 0..30 { assert(collision.remove(Key { n: 2 * i }), "wrap") }
+    for i in 0..30 { assert(collision.get_ref(Key { n: 2 * i + 1 })? == 2 * i + 1, "cluster") }
+    var vectors = Map[Vec[i64], Vec[i64]].new()
+    var key = vec(7)
+    vectors.set(key, vec(42))
+    let r = vectors.get_ref(key)?
+    key.clear()
+    assert(r[0] == 42 && key.len() == 0, "borrow only map")
+    var opts = Map[Option[Vec[i64]], Vec[i64]].new()
+    opts.set(.None, vec(10))
+    for round in 0..3 {
+        for i in 0..80 {
+            let k = Option.Some(vec(i))
+            assert(opts.set(k, vec(i)) && !opts.set(k, vec(-i)), "owner replace")
+        }
+        for i in 0..80 {
+            let k = Option.Some(vec(i))
+            let saved = opts.get(k)
+            assert(opts.remove_value(k).unwrap()[0] == -i && saved.unwrap()[0] == -i, "owner delete")
+        }
+    }
+    assert(opts.remove(.None) && opts.is_empty(), "none key")
+    opts.set(.None, vec(5))
+    opts.clear()
+    assert(opts.is_empty() && opts.set(.None, vec(1)), "reuse")
+    var nested = Map[str, Map[i64, Vec[str]]].new()
+    var inner = Map[i64, Vec[str]].new()
+    var words = Vec[str].new()
+    words.push("ok")
+    inner.set(2, words)
+    nested.set("", inner)
+    nested.set("a\0b", inner)
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..40 { nested.set(alphabet.slice(0, i + 1), inner) }
+    let snapshot = nested
+    assert(Eq.eq(nested, snapshot) && !nested.set("", inner), "nested")
+    for i in 0..40 {
+        let k = alphabet.slice(0, i + 1)
+        assert(nested.remove(k) && nested.set(k, inner), "nested delete")
+    }
+    nested.clear()
+    assert(snapshot.get_ref("a\0b")?.get_ref(2)?[0] == "ok" && snapshot.contains(""), "binary key")
+    assert(nested.set("", inner), "nested reuse")
+}
+
+fn main() {
+    with sim(42) {
+        let m = Map[str, i64].new_random()
+        assert(m.seed() == -4767286540954276203, "seed")
+    }
+    assert(StrMap.new().is_empty() && I64Map.new().is_empty(), "legacy")
+    handle { exercise()? } with { throw(e: MapErr) => panic("lookup") }
+    println("map")
+}

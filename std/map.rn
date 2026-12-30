@@ -1,3 +1,6 @@
+use std.cmp.{Eq, Hash}
+use std.option.{Option}
+
 pub enum MapErr { NotFound }
 
 // SplitMix64. Mask off sign extension after each arithmetic shift.
@@ -245,5 +248,131 @@ impl I64Map {
     pub fn clear(mut self) {
         for i in 0..self.cap { self.states[i] = b'\0' }
         self.count = 0
+    }
+}
+
+// Slots index dense key/value pairs. Only the index needs rebuilding on growth.
+pub struct Map[K: Eq + Hash, V] {
+    keys: Vec[K], vals: Vec[V], slots: Vec[i64], cap: i64, seed: i64
+}
+
+impl Map[K: Eq + Hash, V] {
+    pub fn new() -> Map[K, V] { Map[K, V].with_seed(0x243f6a8885a308d3) }
+    pub fn with_seed(seed: i64) -> Map[K, V] {
+        Map[K, V] { keys: Vec.new(), vals: Vec.new(), slots: Vec.new(), cap: 0, seed: seed }
+    }
+    pub fn new_random() -> Map[K, V] with Random { Map[K, V].with_seed(Random.next_i64()) }
+
+    pub fn len(self.{keys}) -> i64 { self.keys.len() }
+    pub fn is_empty(self.{keys}) -> bool { self.keys.len() == 0 }
+    pub fn capacity(self.{cap}) -> i64 { self.cap }
+    pub fn seed(self.{seed}) -> i64 { self.seed }
+
+    fn slot(self.{keys, slots, cap, seed}, key: ref K) -> i64 {
+        let mask = self.cap - 1
+        var i = Hash.hash(key, self.seed) & mask
+        while self.slots[i] != -1 && !Eq.eq(self.keys[self.slots[i]], key) {
+            i = (i + 1) & mask
+        }
+        i
+    }
+
+    fn lookup(self.{keys, slots, cap, seed}, key: ref K) -> i64 {
+        if self.cap == 0 { return -1 }
+        self.slots[self.slot(key)]
+    }
+
+    pub fn contains(self.{keys, slots, cap, seed}, key: ref K) -> bool {
+        self.lookup(key) >= 0
+    }
+    pub fn get(self.{keys, vals, slots, cap, seed}, key: ref K) -> Option[V] {
+        let i = self.lookup(key)
+        if i < 0 { .None } else { .Some(self.vals[i]) }
+    }
+    pub fn get_ref(self.{keys, vals, slots, cap, seed}, key: ref K) -> ref V of(self) throws MapErr {
+        let i = self.lookup(key)
+        if i < 0 { throw .NotFound }
+        self.vals[i]
+    }
+    pub fn get_or(self.{keys, vals, slots, cap, seed}, key: ref K, default: V) -> V {
+        let i = self.lookup(key)
+        if i < 0 { default } else { self.vals[i] }
+    }
+    pub fn keys(self.{keys}) -> Vec[K] { self.keys }
+    pub fn values(self.{vals}) -> Vec[V] { self.vals }
+
+    fn grow(mut self) {
+        self.cap = if self.cap == 0 { 16 } else { self.cap * 2 }
+        self.slots.clear()
+        for i in 0..self.cap { self.slots.push(-1) }
+        for i in 0..self.keys.len() {
+            let pos = self.slot(self.keys[i])
+            self.slots[pos] = i
+        }
+    }
+
+    pub fn set(mut self, key: K, value: V) -> bool {
+        if self.keys.len() * 10 >= self.cap * 7 { self.grow() }
+        let pos = self.slot(key)
+        let i = self.slots[pos]
+        if i >= 0 {
+            self.vals[i] = value
+            return false
+        }
+        self.slots[pos] = self.keys.len()
+        self.keys.push(key)
+        self.vals.push(value)
+        true
+    }
+
+    pub fn remove_value(mut self, key: ref K) -> Option[V] {
+        if self.cap == 0 { return .None }
+        var hole = self.slot(key)
+        let idx = self.slots[hole]
+        if idx < 0 { return .None }
+        let mask = self.cap - 1
+        var cur = (hole + 1) & mask
+        while self.slots[cur] != -1 {
+            let home = Hash.hash(self.keys[self.slots[cur]], self.seed) & mask
+            // Only shift entries whose probe path crosses the hole.
+            if ((cur - home) & mask) >= ((cur - hole) & mask) {
+                self.slots[hole] = self.slots[cur]
+                hole = cur
+            }
+            cur = (cur + 1) & mask
+        }
+        self.slots[hole] = -1
+        let last = self.keys.len() - 1
+        if idx == last {
+            self.keys.pop()
+            return .Some(self.vals.pop())
+        }
+        let last_slot = self.slot(self.keys[last])
+        self.slots[last_slot] = idx
+        let removed = self.vals[idx]
+        let k = self.keys.pop()
+        let v = self.vals.pop()
+        self.keys[idx] = k
+        self.vals[idx] = v
+        .Some(removed)
+    }
+
+    pub fn remove(mut self, key: ref K) -> bool { self.remove_value(key).is_some() }
+
+    pub fn clear(mut self) {
+        self.keys.clear()
+        self.vals.clear()
+        for i in 0..self.cap { self.slots[i] = -1 }
+    }
+}
+
+impl Eq for Map[K: Eq + Hash, V: Eq] {
+    fn eq(self, other: ref Self) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.keys.len() {
+            let j = other.lookup(self.keys[i])
+            if j < 0 || !Eq.eq(self.vals[i], other.vals[j]) { return false }
+        }
+        true
     }
 }

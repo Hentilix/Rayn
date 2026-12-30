@@ -199,10 +199,10 @@ def outline(file):
 strings, _ = outline('std/str.rn')
 assert named(strings['functions'], 'slice')['throws'] == 'StrErr'
 sort, _ = outline('std/sort.rn')
-assert sort['imports'] == [dict(path='std.str', alias='str', items=['cmp'], line=1, end_line=1)]
+assert sort['imports'] == [dict(path='std.str', alias='str', items=['cmp'], line=1, end_line=1), dict(path='std.cmp', alias='cmp', items=['Ord'], line=2, end_line=2)]
 insert = named(sort['functions'], 'insert_i64')
 assert insert['requires'] == ['lo >= 0 && lo <= hi && hi <= v.len()']
-assert (insert['line'], insert['end_line']) == (23, 34)
+assert (insert['line'], insert['end_line']) == (24, 35)
 assert insert['params'][0] == {'name':'v', 'mut':True, 'take':False, 'type':'Vec[i64]'}
 maps, _ = outline('std/map.rn')
 assert named(maps['impls'][0]['methods'], 'new_random')['effects'] == ['Random']

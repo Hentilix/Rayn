@@ -1,0 +1,6 @@
+// E0301 6:24 type 'NoHash' does not implement trait 'Hash'
+use std.map.{Map}
+use std.cmp.{Eq}
+struct NoHash {}
+impl Eq for NoHash { fn eq(self, other: ref Self) -> bool { true } }
+fn main() { let m = Map[NoHash, i64].new() }

@@ -1,4 +1,5 @@
 use std.str.{cmp}
+use std.cmp.{Ord}
 
 fn depth_limit(n: i64) -> i64 {
     var depth = 0
@@ -222,6 +223,128 @@ pub fn binary_search_i64(v: ref Vec[i64], target: i64) -> i64 {
         let mid = lo + (hi - lo) / 2
         if v[mid] < target { lo = mid + 1 }
         else if v[mid] > target { hi = mid }
+        else { return mid }
+    }
+    -1
+}
+
+fn median[T: Ord](a: ref T, b: ref T, c: ref T) -> T {
+    if Ord.cmp(a, b).is_lt() {
+        if Ord.cmp(b, c).is_lt() { return b }
+        if Ord.cmp(a, c).is_lt() { c } else { a }
+    } else {
+        if Ord.cmp(a, c).is_lt() { return a }
+        if Ord.cmp(b, c).is_lt() { c } else { b }
+    }
+}
+
+fn insert[T: Ord](mut v: Vec[T], lo: i64, hi: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    for i in lo + 1..hi {
+        let x = v[i]
+        var j = i
+        while j > lo && Ord.cmp(x, v[j - 1]).is_lt() {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+fn sift[T: Ord](mut v: Vec[T], lo: i64, hi: i64, start: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    var root = start
+    while root - lo < (hi - lo) / 2 {
+        var child = root + (root - lo) + 1
+        if child + 1 < hi && Ord.cmp(v[child], v[child + 1]).is_lt() { child += 1 }
+        if Ord.cmp(v[root], v[child]).is_ge() { break }
+        let x = v[root]
+        v[root] = v[child]
+        v[child] = x
+        root = child
+    }
+}
+
+fn heap[T: Ord](mut v: Vec[T], lo: i64, hi: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    var i = lo + (hi - lo) / 2
+    while i > lo {
+        i -= 1
+        check hi <= v.len() else panic("heap range")
+        sift[T](mut v, lo, hi, i)
+    }
+    var end = hi
+    while end > lo + 1 {
+        end -= 1
+        check lo <= end && end < v.len() else panic("heap end")
+        let x = v[lo]
+        v[lo] = v[end]
+        v[end] = x
+        sift[T](mut v, lo, end, lo)
+    }
+}
+
+fn intro[T: Ord](mut v: Vec[T], lo: i64, hi: i64, depth: i64)
+    requires lo >= 0 && lo <= hi && hi <= v.len() {
+    if hi - lo <= 16 { insert[T](mut v, lo, hi); return }
+    if depth <= 0 { heap[T](mut v, lo, hi); return }
+    let pivot = median[T](v[lo], v[lo + (hi - lo) / 2], v[hi - 1])
+    // [lo, left) < pivot, [left, i) == pivot, [right, hi) > pivot.
+    var left = lo
+    var right = hi
+    var i = lo
+    while i < right {
+        let x = v[i]
+        let order = Ord.cmp(x, pivot)
+        if order.is_lt() {
+            if i != left {
+                v[i] = v[left]
+                v[left] = x
+            }
+            left += 1
+            i += 1
+        } else if order.is_gt() {
+            right -= 1
+            if i != right {
+                v[i] = v[right]
+                v[right] = x
+            }
+        } else { i += 1 }
+    }
+    check lo <= left && left <= right && right <= hi else panic("partition range")
+    if left - lo < hi - right {
+        intro[T](mut v, lo, left, depth - 1)
+        check hi <= v.len() else panic("partition length")
+        become intro[T](mut v, right, hi, depth - 1)
+    } else {
+        intro[T](mut v, right, hi, depth - 1)
+        check left <= v.len() else panic("partition length")
+        become intro[T](mut v, lo, left, depth - 1)
+    }
+}
+
+pub fn sort[T: Ord](mut v: Vec[T]) {
+    let n = v.len()
+    intro[T](mut v, 0, n, depth_limit(n))
+}
+
+pub fn is_sorted[T: Ord](v: ref Vec[T]) -> bool {
+    for i in 1..v.len() {
+        let cur = v[i]
+        let order = Ord.cmp(cur, v[i - 1])
+        if order.is_lt() { return false }
+    }
+    true
+}
+
+pub fn binary_search[T: Ord](v: ref Vec[T], target: ref T) -> i64 {
+    var lo = 0
+    var hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let order = Ord.cmp(v[mid], target)
+        if order.is_lt() { lo = mid + 1 }
+        else if order.is_gt() { hi = mid }
         else { return mid }
     }
     -1

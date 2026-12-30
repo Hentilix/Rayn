@@ -1,0 +1,49 @@
+use std.map.{Map}
+use std.set.{Set}
+use std.option.{Option}
+use std.result.{Result}
+
+effect Ask { ctl ask(x: Option[Vec[i64]]) -> i64 }
+effect Fail { abort fail(x: Result[Vec[i64], Vec[str]]) }
+
+fn run(mode: i64) -> i64 throws Vec[str] with Ask, Fail {
+    var v = Vec[i64].new()
+    v.push(7)
+    var errors = Vec[str].new()
+    errors.push("missing")
+    let opt = Option.Some(v)
+    let result: Result[Vec[i64], Vec[str]] = .Ok(v)
+    var m = Map[Option[Vec[i64]], Vec[i64]].new()
+    m.set(opt, v)
+    var s = Set[Vec[i64]].new()
+    s.insert(v)
+    if mode == 1 { Fail.fail(result) }
+    if mode == 2 {
+        let err: Result[Vec[i64], Vec[str]] = .Err(errors)
+        return err.into_throws()?[0]
+    }
+    if mode == 3 {
+        let missing: Option[Vec[i64]] = .None
+        return missing.ok_or_throw(errors)?[0]
+    }
+    let n = Ask.ask(opt)
+    assert(s.contains(v) && m.get(opt).unwrap()[0] == 7, "resume owners")
+    n + opt.unwrap()[0] + result.into_throws()?[0]
+}
+
+fn exercise(mode: i64, abort: bool) -> i64 {
+    handle { run(mode)? } with {
+        Ask.ask(o) => if abort { o.unwrap()[0] } else { resume(o.unwrap()[0]) },
+        Fail.fail(r) => r.unwrap()[0],
+        throw(e: Vec[str]) => e[0].len() + 1
+    }
+}
+
+fn main() {
+    for i in 0..20 {
+        assert(exercise(0, false) == 21 && exercise(0, true) == 7, "ctl")
+        assert(exercise(1, false) == 7, "abort")
+        assert(exercise(2, false) == 8 && exercise(3, false) == 8, "throws")
+    }
+    println("unwind")
+}

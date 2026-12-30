@@ -1,0 +1,37 @@
+use std.cmp.{Ordering, Eq, Ord, Hash, min, max, clamp, hash_mix, hash_combine}
+
+fn laws[T: Eq + Ord + Hash](a: T, b: T, c: T) {
+    let same = a
+    assert(Eq.eq(a, a) && Eq.eq(a, same) && Eq.eq(same, a), "reflexive and symmetric")
+    assert(!Eq.eq(a, b) && !Eq.eq(b, a), "distinct")
+    for seed in 0..8 {
+        assert(Hash.hash(a, seed) == Hash.hash(same, seed), "equal hash")
+    }
+    let ab = Ord.cmp(a, b)
+    assert(ab.is_lt() && ab.is_le() && !ab.is_ge(), "less")
+    assert(ab.reverse().is_gt() && Eq.eq(ab.reverse(), Ord.cmp(b, a)), "reverse")
+    assert(Ord.cmp(a, same).is_eq() && Ord.cmp(a, same).is_ge(), "equal")
+    assert(Ord.cmp(b, c).is_le() && Ord.cmp(a, c).is_lt(), "transitive")
+    assert(Eq.eq(min(b, a), a) && Eq.eq(max(b, c), c), "min/max")
+    assert(Eq.eq(clamp(a, b, c), b) && Eq.eq(clamp(c, a, b), b) && Eq.eq(clamp(b, a, c), b), "clamp")
+}
+
+fn main() {
+    laws(Ordering.Less, Ordering.Equal, Ordering.Greater)
+    laws(-9223372036854775808, 0, 9223372036854775807)
+    laws(b'\0', b'\x7f', b'\xff')
+    laws(false, true, true)
+    laws("", "a\0", "a\0b")
+    laws("a", "z", "中")
+    let a = Vec[i64].new()
+    var b = a
+    b.push(1)
+    var c = b
+    c.push(0)
+    laws(a, b, c)
+    b.push(-1)
+    laws(b, c, c)
+    assert(hash_mix(0) == -2152535657050944081 && hash_combine(13, 8) == hash_mix(5), "SplitMix64")
+    assert(Hash.hash("a", 3) == hash_mix(hash_mix(2 ^ 97)), "str hash")
+    println("cmp")
+}

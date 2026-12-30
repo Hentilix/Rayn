@@ -1,0 +1,7 @@
+// E0405 6:19 discarded must payload
+use std.result.{Result}
+must struct Token {}
+fn main() {
+    let r: Result[Token, str] = .Ok(Token {})
+    match r { .Ok(_) => {}, .Err(_) => {} }
+}

@@ -1,0 +1,72 @@
+use std.set.{Set}
+use std.cmp.{Eq, Hash}
+
+struct Key { n: i64 }
+impl Key {
+    fn eq(self) -> i64 { 0 }
+    fn hash(self) -> i64 { 1 }
+}
+impl Eq for Key { fn eq(self, other: ref Self) -> bool { self.n == other.n } }
+impl Hash for Key { fn hash(self, seed: i64) -> i64 { -1 } }
+
+fn vec(n: i64) -> Vec[i64] {
+    var v = Vec[i64].new()
+    v.push(n)
+    v
+}
+
+fn main() {
+    with sim(42) {
+        let r = Set[i64].new_random()
+        assert(r.seed() == -4767286540954276203, "random")
+    }
+    var s = Set[i64].new()
+    var other = Set[i64].with_seed(12)
+    s.clear()
+    assert(s.is_empty() && s.capacity() == 0 && !s.contains(9) && !s.remove(9), "empty")
+    assert(s.seed() == 0x243f6a8885a308d3 && Eq.eq(s, other), "empty eq")
+    for i in 0..5000 {
+        assert(s.insert(i) && !s.insert(i), "unique")
+        other.insert(4999 - i)
+    }
+    assert(s.capacity() == 8192 && s.len() == 5000 && Eq.eq(s, other), "growth")
+    for round in 0..3 {
+        for i in 0..5000 {
+            if i % 3 != round { assert(s.remove(i) && !s.remove(i), "delete") }
+        }
+        assert(s.is_subset(other) && !other.is_subset(s) && !Eq.eq(s, other), "subset")
+        for i in 0..5000 {
+            assert(s.contains(i) == (i % 3 == round), "survivor")
+            if i % 3 != round { assert(s.insert(i), "restore") }
+        }
+        assert(Eq.eq(s, other), "eq")
+    }
+    var keys = Set[Key].new()
+    for i in 0..50 { keys.insert(Key { n: i }) }
+    for i in 0..25 { assert(keys.remove(Key { n: i * 2 }), "wrap") }
+    for i in 0..25 { assert(keys.contains(Key { n: i * 2 + 1 }), "cluster") }
+    var a = Set[Vec[i64]].with_seed(42)
+    var b = Set[Vec[i64]].new()
+    for i in 0..100 {
+        a.insert(vec(i))
+        b.insert(vec(i + 50))
+    }
+    let both = a.intersection(b)
+    let all = a.union(b)
+    let only = a.difference(b)
+    assert(both.len() == 50 && all.len() == 150 && only.len() == 50, "sizes")
+    assert(both.seed() == 42 && all.seed() == 42 && only.seed() == 42, "seed")
+    assert(Eq.eq(all, b.union(a)) && Eq.eq(both, b.intersection(a)) && Eq.eq(only.union(both), a), "algebra")
+    for i in 0..150 {
+        assert(all.contains(vec(i)) && only.contains(vec(i)) == (i < 50), "difference")
+        assert(both.contains(vec(i)) == (i >= 50 && i < 100), "intersection")
+    }
+    for round in 0..3 {
+        for i in 0..100 { assert(a.remove(vec(i)) && a.insert(vec(i)), "swap-remove") }
+    }
+    let items = a.items()
+    a.clear()
+    assert(items.len() == 100 && a.is_empty() && a.insert(vec(200)), "reuse")
+    for v in items { assert(all.contains(v), "snapshot") }
+    println("set")
+}

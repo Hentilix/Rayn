@@ -1,0 +1,118 @@
+use std.cmp.{Eq, Hash}
+
+pub struct Set[T: Eq + Hash] {
+    items: Vec[T], slots: Vec[i64], cap: i64, seed: i64
+}
+
+impl Set[T: Eq + Hash] {
+    pub fn new() -> Set[T] { Set[T].with_seed(0x243f6a8885a308d3) }
+    pub fn with_seed(seed: i64) -> Set[T] {
+        Set[T] { items: Vec.new(), slots: Vec.new(), cap: 0, seed: seed }
+    }
+    pub fn new_random() -> Set[T] with Random { Set[T].with_seed(Random.next_i64()) }
+
+    pub fn len(self.{items}) -> i64 { self.items.len() }
+    pub fn is_empty(self.{items}) -> bool { self.items.len() == 0 }
+    pub fn capacity(self.{cap}) -> i64 { self.cap }
+    pub fn seed(self.{seed}) -> i64 { self.seed }
+
+    fn slot(self.{items, slots, cap, seed}, item: ref T) -> i64 {
+        let mask = self.cap - 1
+        var i = Hash.hash(item, self.seed) & mask
+        while self.slots[i] != -1 && !Eq.eq(self.items[self.slots[i]], item) {
+            i = (i + 1) & mask
+        }
+        i
+    }
+
+    pub fn contains(self.{items, slots, cap, seed}, item: ref T) -> bool {
+        self.cap != 0 && self.slots[self.slot(item)] != -1
+    }
+    pub fn items(self.{items}) -> Vec[T] { self.items }
+
+    fn grow(mut self) {
+        self.cap = if self.cap == 0 { 16 } else { self.cap * 2 }
+        self.slots.clear()
+        for i in 0..self.cap { self.slots.push(-1) }
+        for i in 0..self.items.len() {
+            let pos = self.slot(self.items[i])
+            self.slots[pos] = i
+        }
+    }
+
+    pub fn insert(mut self, item: T) -> bool {
+        if self.items.len() * 10 >= self.cap * 7 { self.grow() }
+        let pos = self.slot(item)
+        if self.slots[pos] != -1 { return false }
+        self.slots[pos] = self.items.len()
+        self.items.push(item)
+        true
+    }
+
+    pub fn remove(mut self, item: ref T) -> bool {
+        if self.cap == 0 { return false }
+        var hole = self.slot(item)
+        let idx = self.slots[hole]
+        if idx < 0 { return false }
+        let mask = self.cap - 1
+        var cur = (hole + 1) & mask
+        while self.slots[cur] != -1 {
+            let home = Hash.hash(self.items[self.slots[cur]], self.seed) & mask
+            // Only shift entries whose probe path crosses the hole.
+            if ((cur - home) & mask) >= ((cur - hole) & mask) {
+                self.slots[hole] = self.slots[cur]
+                hole = cur
+            }
+            cur = (cur + 1) & mask
+        }
+        self.slots[hole] = -1
+        let last = self.items.len() - 1
+        if idx != last {
+            let last_slot = self.slot(self.items[last])
+            self.slots[last_slot] = idx
+            let k = self.items.pop()
+            self.items[idx] = k
+        } else { self.items.pop() }
+        true
+    }
+
+    pub fn clear(mut self) {
+        self.items.clear()
+        for i in 0..self.cap { self.slots[i] = -1 }
+    }
+
+    pub fn is_subset(self.{items}, other: ref Set[T]) -> bool {
+        if self.len() > other.len() { return false }
+        for i in 0..self.len() {
+            if !other.contains(self.items[i]) { return false }
+        }
+        true
+    }
+
+    pub fn union(self.{items, seed}, other: ref Set[T]) -> Set[T] {
+        var out = Set[T].with_seed(self.seed)
+        for i in 0..self.len() { out.insert(self.items[i]) }
+        for i in 0..other.len() { out.insert(other.items[i]) }
+        out
+    }
+
+    pub fn intersection(self.{items, seed}, other: ref Set[T]) -> Set[T] {
+        var out = Set[T].with_seed(self.seed)
+        for i in 0..self.len() {
+            if other.contains(self.items[i]) { out.insert(self.items[i]) }
+        }
+        out
+    }
+
+    pub fn difference(self.{items, seed}, other: ref Set[T]) -> Set[T] {
+        var out = Set[T].with_seed(self.seed)
+        for i in 0..self.len() {
+            if !other.contains(self.items[i]) { out.insert(self.items[i]) }
+        }
+        out
+    }
+}
+
+impl Eq for Set[T: Eq + Hash] {
+    fn eq(self, other: ref Self) -> bool { self.len() == other.len() && self.is_subset(other) }
+}

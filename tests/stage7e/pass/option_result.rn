@@ -1,0 +1,58 @@
+use std.cmp.{Eq, Ord, Hash}
+use std.option.{Option}
+use std.result.{Result}
+
+must struct Token { id: i64 }
+impl Token { fn finish(take self) -> i64 { self.id } }
+struct Unit {}
+
+fn tokens() -> i64 throws str {
+    let empty: Option[Token] = .None
+    assert(empty.is_none() && !empty.is_some(), "empty token")
+    match empty { .Some(t) => { t.finish(); panic("unexpected token") }, .None => {} }
+    let a = Option.Some(Token { id: 1 })
+    assert(a.is_some() && !a.is_none(), "inspect")
+    let b = Option.Some(Token { id: 2 })
+    let c = Option.Some(Token { id: 3 })
+    let d: Result[Token, str] = .Ok(Token { id: 4 })
+    let e: Result[Token, str] = .Ok(Token { id: 5 })
+    let f: Result[Token, str] = .Ok(Token { id: 6 })
+    let x = a.unwrap().finish() + b.expect("token").finish()
+    let y = d.unwrap().finish() + e.expect("ok").finish() + f.ok().unwrap().finish()
+    let z = c.ok_or_throw("missing")?.finish()
+    let g: Result[Token, str] = .Ok(Token { id: 7 })
+    x + y + z + g.into_throws()?.finish()
+}
+
+fn main() {
+    let sum = handle { tokens()? } with { throw(e: str) => panic(e) }
+    assert(sum == 28, "linear")
+    let unit = Option.Some(Unit {})
+    assert(unit.is_some(), "unit")
+    let u = unit.unwrap()
+    let none: Option[i64] = .None
+    let some = Option.Some(5)
+    assert(none.is_none() && none.unwrap_or(9) == 9 && some.unwrap_or(9) == 5, "or")
+    let miss = handle { none.ok_or_throw(42)? } with { throw(e: i64) => e }
+    assert(miss == 42 && Ord.cmp(none, some).is_lt() && Ord.cmp(some, none).is_gt(), "none")
+    assert(Eq.eq(none, none) && !Eq.eq(none, some) && Eq.eq(some, some), "option eq")
+    assert(Ord.cmp(some, Option.Some(7)).is_lt() && Hash.hash(none, 0) != Hash.hash(some, 0), "option")
+    let ok: Result[i64, str] = .Ok(5)
+    let err: Result[i64, str] = .Err("bad")
+    assert(ok.is_ok() && !ok.is_err() && err.is_err() && !err.is_ok(), "tags")
+    assert(ok.unwrap_or(2) == 5 && err.unwrap_or(2) == 2, "fallback")
+    assert(err.unwrap_err() == "bad" && err.expect_err("err") == "bad", "error")
+    assert(err.ok().is_none() && ok.err().is_none() && err.err().unwrap() == "bad", "convert")
+    let failure = handle { err.into_throws()? } with { throw(e: str) => e.len() }
+    assert(failure == 3 && Ord.cmp(ok, err).is_lt() && Ord.cmp(err, ok).is_gt(), "order")
+    assert(Eq.eq(ok, ok) && Eq.eq(err, err) && !Eq.eq(ok, err), "eq")
+    assert(Ord.cmp(ok, ok).is_eq() && Ord.cmp(err, err).is_eq() && Hash.hash(ok, 7) != Hash.hash(err, 7), "result")
+    var v = Vec[i64].new()
+    v.push(42)
+    let nested: Result[Option[Vec[i64]], Vec[str]] = .Ok(Option.Some(v))
+    v.clear()
+    let copy = nested
+    assert(Eq.eq(nested, copy) && Ord.cmp(nested, copy).is_eq() && Hash.hash(nested, 1) == Hash.hash(copy, 1), "nested")
+    assert(nested.unwrap().unwrap()[0] == 42, "snapshot")
+    println("option_result")
+}

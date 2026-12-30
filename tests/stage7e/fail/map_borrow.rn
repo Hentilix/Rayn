@@ -1,0 +1,10 @@
+// E0402 7:10 target is still borrowed by r
+use std.map.{Map, MapErr}
+fn change() throws MapErr {
+    var m = Map[i64, i64].new()
+    m.set(1, 2)
+    let r = m.get_ref(1)?
+    m.set(1, 3)
+    assert(r == 2, "borrow")
+}
+fn main() { handle { change()? } with { throw(e: MapErr) => panic("missing") } }

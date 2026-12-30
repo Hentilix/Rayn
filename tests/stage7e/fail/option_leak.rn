@@ -1,0 +1,4 @@
+// E0405 4:11 unconsumed must x
+use std.option.{Option}
+must struct Token {}
+fn main() { let x = Option.Some(Token {}); assert(x.is_some(), "some") }

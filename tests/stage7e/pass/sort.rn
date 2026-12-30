@@ -1,0 +1,72 @@
+use std.sort.{sort, is_sorted, binary_search, sort_i64, sort_str}
+use std.cmp.{Ord, Ordering, Eq}
+use std.option.{Option}
+
+struct Key { n: i64 }
+impl Key {
+    fn eq(self) -> i64 { 0 }
+    fn cmp(self) -> i64 { 0 }
+}
+impl Ord for Key {
+    fn cmp(self, other: ref Self) -> Ordering { Ord.cmp(self.n, other.n) }
+}
+
+fn stress(mode: i64) with Random {
+    var v = Vec[i64].new()
+    for i in 0..10000 {
+        let x = match mode {
+            0 => 9, 1 => i, 2 => 9999 - i, 3 => i % 33,
+            4 => if i < 5000 { i } else { 9999 - i },
+            _ => Random.next_i64()
+        }
+        v.push(x)
+    }
+    var expected = v
+    sort_i64(mut expected)
+    sort(mut v)
+    assert(is_sorted(v) && Eq.eq(v, expected), "permutation")
+    for i in 1..v.len() { assert(v[i - 1] <= v[i], "inversion") }
+}
+
+fn main() {
+    with sim(42) { for i in 0..6 { stress(i) } }
+    var v = Vec[i64].new()
+    sort(mut v)
+    assert(is_sorted(v) && binary_search(v, 0) == -1, "empty")
+    v.push(9223372036854775807)
+    sort(mut v)
+    assert(is_sorted(v) && binary_search(v, 9223372036854775807) == 0, "one")
+    v.push(-9223372036854775808)
+    assert(!is_sorted(v), "unsorted")
+    sort(mut v)
+    assert(binary_search(v, -9223372036854775808) == 0 && binary_search(v, 42) == -1, "search")
+    var words = Vec[str].new()
+    words.push("ab")
+    words.push("")
+    words.push("a\0")
+    var legacy = words
+    sort_str(mut legacy)
+    sort(mut words)
+    assert(Eq.eq(words, legacy) && binary_search(words, "a\0") == 1, "words")
+    var keys = Vec[Key].new()
+    var opts = Vec[Option[i64]].new()
+    var vecs = Vec[Vec[i64]].new()
+    for i in 0..256 {
+        let n = 255 - i
+        keys.push(Key { n: n })
+        opts.push(.Some(n))
+        var inner = Vec[i64].new()
+        inner.push(n)
+        vecs.push(inner)
+    }
+    opts.push(.None)
+    sort(mut keys)
+    sort(mut opts)
+    sort(mut vecs)
+    assert(opts[0].is_none() && binary_search(opts, Option.Some(10)) == 11, "options")
+    assert(binary_search(keys, Key { n: 19 }) == 19 && binary_search(vecs, vecs[45]) == 45, "generic")
+    for i in 0..256 {
+        assert(keys[i].n == i && opts[i + 1].unwrap() == i && vecs[i][0] == i, "payload")
+    }
+    println("sort")
+}

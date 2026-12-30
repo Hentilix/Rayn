@@ -3507,7 +3507,7 @@ impl Flow {
         }
         if n.ty == p.never { self.state.reachable = false }
         if self.state.reachable && n.k != .Let && n.k != .For {
-            if p.nodes[n.ty].is_must && (mode == .Discard || (mode != .Move && n.coerce != 2 && !p.place(x))) {
+            if p.nodes[n.ty].is_must && (mode == .Discard || (mode != .Move && n.coerce != 2 && !p.place(x) && !unit_variant(mut p, n.sym))) {
                 panic(p.error(x, "discarded must value"))
             }
             if p.nodes[n.ty].is_must && mode == .Move && n.coerce == 2 { panic(p.error(x, "cannot move borrowed must")) }

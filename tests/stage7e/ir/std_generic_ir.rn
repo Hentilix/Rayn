@@ -1,0 +1,14 @@
+use std.cmp.{Eq, Ord, Hash}
+use std.sort.{sort, is_sorted}
+
+fn main() {
+    var v = Vec[i64].new()
+    for i in 0..50 { v.push(50 - i) }
+    sort(mut v)
+    let w = v
+    assert(is_sorted(v), "order")
+    assert(Eq.eq(v, w), "eq")
+    assert(Ord.cmp(v, w).is_eq(), "cmp")
+    assert(Hash.hash(v, 42) == Hash.hash(w, 42), "hash")
+    println("std_generic_ir")
+}

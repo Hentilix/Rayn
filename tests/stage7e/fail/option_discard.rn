@@ -1,0 +1,4 @@
+// E0405 4:27 discarded must value
+use std.option.{Option}
+must struct Token {}
+fn main() { Option[Token].None; }

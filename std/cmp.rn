@@ -1,0 +1,127 @@
+pub enum Ordering { Less, Equal, Greater }
+
+impl Ordering {
+    pub fn is_lt(self) -> bool { self == .Less }
+    pub fn is_eq(self) -> bool { self == .Equal }
+    pub fn is_gt(self) -> bool { self == .Greater }
+    pub fn is_le(self) -> bool { self != .Greater }
+    pub fn is_ge(self) -> bool { self != .Less }
+    pub fn reverse(self) -> Ordering {
+        match self { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+    }
+}
+
+pub trait Eq { fn eq(self, other: ref Self) -> bool }
+pub trait Ord { fn cmp(self, other: ref Self) -> Ordering }
+pub trait Hash { fn hash(self, seed: i64) -> i64 }
+
+// SplitMix64, masking sign extension after each shift.
+pub fn hash_mix(x: i64) -> i64 {
+    var z = x + -7046029254386353131
+    z = (z ^ ((z >> 30) & 17179869183)) * -4658895280553007687
+    z = (z ^ ((z >> 27) & 137438953471)) * -7723592293110705685
+    z ^ ((z >> 31) & 8589934591)
+}
+
+pub fn hash_combine(h: i64, x: i64) -> i64 { hash_mix(h ^ x) }
+
+pub fn min[T: Ord](a: T, b: T) -> T { if Ord.cmp(a, b).is_le() { a } else { b } }
+pub fn max[T: Ord](a: T, b: T) -> T { if Ord.cmp(a, b).is_ge() { a } else { b } }
+pub fn clamp[T: Ord](x: T, lo: T, hi: T) -> T {
+    if Ord.cmp(lo, hi).is_gt() { panic("cmp.clamp: lo > hi") }
+    if Ord.cmp(x, lo).is_lt() { return lo }
+    if Ord.cmp(x, hi).is_gt() { hi } else { x }
+}
+
+impl Eq for Ordering { fn eq(self, other: ref Self) -> bool { self == other } }
+impl Ord for Ordering {
+    fn cmp(self, other: ref Self) -> Ordering {
+        if self == other { return .Equal }
+        if self == .Less || other == .Greater { .Less } else { .Greater }
+    }
+}
+impl Hash for Ordering {
+    fn hash(self, seed: i64) -> i64 {
+        hash_combine(seed, match self { .Less => 0, .Equal => 1, .Greater => 2 })
+    }
+}
+
+impl Eq for i64 { fn eq(self, other: ref Self) -> bool { self == other } }
+impl Ord for i64 {
+    fn cmp(self, other: ref Self) -> Ordering {
+        if self < other { return .Less }
+        if self > other { .Greater } else { .Equal }
+    }
+}
+impl Hash for i64 { fn hash(self, seed: i64) -> i64 { hash_combine(seed, self) } }
+
+impl Eq for u8 { fn eq(self, other: ref Self) -> bool { self == other } }
+impl Ord for u8 {
+    fn cmp(self, other: ref Self) -> Ordering {
+        if self < other { return .Less }
+        if self > other { .Greater } else { .Equal }
+    }
+}
+impl Hash for u8 { fn hash(self, seed: i64) -> i64 { hash_combine(seed, i64.from(self)) } }
+
+impl Eq for bool { fn eq(self, other: ref Self) -> bool { self == other } }
+impl Ord for bool {
+    fn cmp(self, other: ref Self) -> Ordering {
+        if self == other { return .Equal }
+        if self { .Greater } else { .Less }
+    }
+}
+impl Hash for bool { fn hash(self, seed: i64) -> i64 { hash_combine(seed, if self { 1 } else { 0 }) } }
+
+impl Eq for str { fn eq(self, other: ref Self) -> bool { self == other } }
+impl Ord for str {
+    fn cmp(self, other: ref Self) -> Ordering {
+        for i in 0..self.len() {
+            if i >= other.len() { return .Greater }
+            let a = self.byte_at(i)
+            let b = other.byte_at(i)
+            if a < b { return .Less }
+            if a > b { return .Greater }
+        }
+        if self.len() < other.len() { .Less } else { .Equal }
+    }
+}
+impl Hash for str {
+    fn hash(self, seed: i64) -> i64 {
+        var h = seed ^ self.len()
+        for i in 0..self.len() { h = hash_combine(h, i64.from(self.byte_at(i))) }
+        hash_mix(h)
+    }
+}
+
+impl Eq for Vec[T: Eq] {
+    fn eq(self, other: ref Self) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            let cur = self[i]
+            if !Eq.eq(cur, other[i]) { return false }
+        }
+        true
+    }
+}
+impl Ord for Vec[T: Ord] {
+    fn cmp(self, other: ref Self) -> Ordering {
+        for i in 0..self.len() {
+            if i >= other.len() { return .Greater }
+            let cur = self[i]
+            let order = Ord.cmp(cur, other[i])
+            if !order.is_eq() { return order }
+        }
+        Ord.cmp(self.len(), other.len())
+    }
+}
+impl Hash for Vec[T: Hash] {
+    fn hash(self, seed: i64) -> i64 {
+        var h = hash_combine(seed, self.len())
+        for i in 0..self.len() {
+            let cur = self[i]
+            h = Hash.hash(cur, h)
+        }
+        hash_mix(h)
+    }
+}

@@ -1,0 +1,43 @@
+use std.cmp.{Eq, Ord, Ordering, Hash, hash_mix}
+
+pub enum Option[T] { None, Some(T) }
+
+impl Option[T] {
+    pub fn is_some(self) -> bool { self != .None }
+    pub fn is_none(self) -> bool { self == .None }
+
+    pub fn unwrap(take self) -> T { self.expect("Option.unwrap: None") }
+    pub fn expect(take self, msg: str) -> T {
+        match self { .Some(v) => v, .None => panic(msg) }
+    }
+    pub fn unwrap_or(take self, default: T) -> T {
+        match self { .Some(v) => v, .None => default }
+    }
+    pub fn ok_or_throw[E](take self, err: E) -> T throws E {
+        match self { .Some(v) => v, .None => throw err }
+    }
+}
+
+impl Eq for Option[T: Eq] {
+    fn eq(self, other: ref Self) -> bool {
+        match self {
+            .None => other == .None,
+            .Some(a) => match other { .None => false, .Some(b) => Eq.eq(a, b) }
+        }
+    }
+}
+
+impl Ord for Option[T: Ord] {
+    fn cmp(self, other: ref Self) -> Ordering {
+        match self {
+            .None => if other == .None { .Equal } else { .Less },
+            .Some(a) => match other { .None => .Greater, .Some(b) => Ord.cmp(a, b) }
+        }
+    }
+}
+
+impl Hash for Option[T: Hash] {
+    fn hash(self, seed: i64) -> i64 {
+        match self { .None => hash_mix(seed), .Some(v) => Hash.hash(v, hash_mix(seed ^ 1)) }
+    }
+}

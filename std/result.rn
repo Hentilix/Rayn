@@ -1,0 +1,57 @@
+use std.cmp.{Eq, Ord, Ordering, Hash, hash_mix}
+use std.option.{Option}
+
+pub enum Result[T, E] { Ok(T), Err(E) }
+
+impl Result[T, E] {
+    pub fn is_ok(self) -> bool { match self { .Ok(_) => true, .Err(_) => false } }
+    pub fn is_err(self) -> bool { !self.is_ok() }
+
+    pub fn unwrap(take self) -> T { self.expect("Result.unwrap: Err") }
+    pub fn expect(take self, msg: str) -> T {
+        match self { .Ok(v) => v, .Err(_) => panic(msg) }
+    }
+    pub fn unwrap_or(take self, default: T) -> T {
+        match self { .Ok(v) => v, .Err(_) => default }
+    }
+    pub fn unwrap_err(take self) -> E { self.expect_err("Result.unwrap_err: Ok") }
+    pub fn expect_err(take self, msg: str) -> E {
+        match self { .Ok(_) => panic(msg), .Err(e) => e }
+    }
+    pub fn ok(take self) -> Option[T] {
+        match self { .Ok(v) => .Some(v), .Err(_) => .None }
+    }
+    pub fn err(take self) -> Option[E] {
+        match self { .Ok(_) => .None, .Err(e) => .Some(e) }
+    }
+    pub fn into_throws(take self) -> T throws E {
+        match self { .Ok(v) => v, .Err(e) => throw e }
+    }
+}
+
+impl Eq for Result[T: Eq, E: Eq] {
+    fn eq(self, other: ref Self) -> bool {
+        match self {
+            .Ok(a) => match other { .Ok(b) => Eq.eq(a, b), .Err(_) => false },
+            .Err(a) => match other { .Ok(_) => false, .Err(b) => Eq.eq(a, b) }
+        }
+    }
+}
+
+impl Ord for Result[T: Ord, E: Ord] {
+    fn cmp(self, other: ref Self) -> Ordering {
+        match self {
+            .Ok(a) => match other { .Ok(b) => Ord.cmp(a, b), .Err(_) => .Less },
+            .Err(a) => match other { .Ok(_) => .Greater, .Err(b) => Ord.cmp(a, b) }
+        }
+    }
+}
+
+impl Hash for Result[T: Hash, E: Hash] {
+    fn hash(self, seed: i64) -> i64 {
+        match self {
+            .Ok(v) => Hash.hash(v, hash_mix(seed)),
+            .Err(e) => Hash.hash(e, hash_mix(seed ^ 1))
+        }
+    }
+}
