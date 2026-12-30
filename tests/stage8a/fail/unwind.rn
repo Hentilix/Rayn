@@ -1,0 +1,8 @@
+enum Payload { Bad(Vec[i64]) }
+test "unwind" throws Payload with Clock, Random {
+    var data = Vec[i64].new()
+    data.push(Random.next_i64())
+    Clock.sleep(2)
+    throw .Bad(data)
+}
+test "after" { println("after") }

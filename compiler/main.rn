@@ -2,6 +2,7 @@ use diag.{emit_cli_error, format_ok_json}
 use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use outline.{emit_outline}
+use test_runner.{TestOutcome, parse_seed, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
 use checker.{check_program}
 use prover.{prove_program}
 use effects.{lower_effects}
@@ -14,6 +15,7 @@ fn usage(json: bool, cmd: str) -> i64 {
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
+    eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
     2
 }
 
@@ -117,7 +119,7 @@ fn link(ir: str, rt: str, bin: str, json: bool) -> i64 {
     invoke_linker("clang", args, json)
 }
 
-fn link_wasm(ir: str, rt: str, bin: str, json: bool) -> i64 {
+fn link_wasm(ir: str, rt: str, bin: str, json: bool, test_export: bool) -> i64 {
     var args = Vec[str].new()
     args.push("--target=wasm32-unknown-unknown")
     args.push("-O2")
@@ -128,6 +130,7 @@ fn link_wasm(ir: str, rt: str, bin: str, json: bool) -> i64 {
     args.push("-Wno-override-module")
     args.push("-Wl,--no-entry")
     args.push("-Wl,--export=_start")
+    if test_export { args.push("-Wl,--export=__rayn_run_test") }
     // wasm-ld otherwise embeds the output basename in the name section.
     args.push("-Wl,--soname=rayn")
     args.push("-Wl,-z,stack-size=1048576")
@@ -168,7 +171,8 @@ fn link_tier0(obj: str, rt: str, bin: str, json: bool) -> i64 {
     invoke_linker("ld.lld", args, json)
 }
 
-fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm: bool, first: i64) -> i64 {
+fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm: bool, first: i64, mut outcomes: Vec[TestOutcome]) -> i64 {
+    let testing = p.cmd == "test"
     if (!run && output == "") || (has_emit && emit == "") {
         panic(p.error(p.entry, "cannot write output: empty path"))
     }
@@ -177,7 +181,7 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
     let temporary = !has_emit
     let bin_path = if run { "" } else { link_target(output, p.json, p.cmd) }
     var artifact_path = if temporary { "" } else { link_target(emit, p.json, p.cmd) }
-    if !temporary && same_file(artifact_path, bin_path) { return usage(p.json, p.cmd) }
+    if !run && !temporary && same_file(artifact_path, bin_path) { return usage(p.json, p.cmd) }
     for m in p.modules {
         if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(artifact_path, m.path)) {
             if m.items >= 0 { panic(p.error(m.items, "output would overwrite input")) }
@@ -190,7 +194,7 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
     let created = !temporary && !file_exists(artifact_path)
     let code = if llvm { irgen(mut p) } else { objgen(mut p) }
     // Finish validation and emission before acquiring any temporary resources.
-    let dir = if temporary { mktemp_dir("/tmp/rayn_XXXXXX") } else { "" }
+    let dir = if temporary || run { mktemp_dir("/tmp/rayn_XXXXXX") } else { "" }
     if temporary { artifact_path = dir + if llvm { "/program.ll" } else { "/program.o" } }
     let artifact = if temporary { artifact_path } else { emit }
     let bin = if run { dir + "/program" } else { output }
@@ -201,7 +205,7 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
         if created { remove_file(artifact_path) }
         status = emit_cli_error(p.json, p.cmd, "E0004", bin, "conflicting output or runtime paths", 2)
     } else {
-        let linked = if p.wasm { link_wasm(artifact, rt, bin, p.json) }
+        let linked = if p.wasm { link_wasm(artifact, rt, bin, p.json, testing) }
             else if llvm { link(artifact, rt, bin, p.json) } else { link_tier0(artifact, rt, bin, p.json) }
         if linked != 0 {
             status = 1
@@ -209,6 +213,14 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
                 let msg = if linked < 0 { "cannot locate Scrt1.o" } else { "linker failed" }
                 status = emit_cli_error(p.json, p.cmd, "E0005", p.modules[0].path, msg, 1)
             }
+        } else if testing {
+            if p.wasm {
+                let rc = run_wasm_tests(mut p, bin, dir, mut outcomes)
+                if rc != 0 {
+                    status = emit_cli_error(p.json, p.cmd, "E0005", p.modules[0].path,
+                        "wasm32 test runner failed (exit " + i64_to_str(rc) + ")", 1)
+                }
+            } else { run_native_tests(mut p, bin, dir, mut outcomes) }
         } else if run {
             var args = Vec[str].new()
             for i in first..args_len() { args.push(args_get(i)) }
@@ -217,16 +229,31 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
     }
     if temporary { remove_file(artifact) }
     if run { remove_file(bin) }
-    if temporary && !remove_dir(dir) {
+    if (temporary || run) && !remove_dir(dir) {
         let msg = "cannot remove temporary directory: " + dir
         if p.json {
-            if run || status != 0 { return status }
+            if (run && !testing) || status != 0 { return status }
             return emit_cli_error(true, p.cmd, "E0004", dir, msg, 1)
         }
         if !run { panic(msg) }
         eprintln("warning: " + msg)
     }
     status
+}
+
+fn run_test_suite(mut p: Program, emit: str, has_emit: bool, llvm: bool) -> i64 {
+    var outcomes = Vec[TestOutcome].new()
+    if p.test_selected.len() > 0 || has_emit {
+        lower_effects(mut p)
+        let rc = build(mut p, "", emit, true, has_emit, llvm, 0, mut outcomes)
+        if rc != 0 { return rc }
+    }
+    let file = p.modules[0].path
+    let target = if p.wasm { "wasm32" } else { "native" }
+    if p.json {
+        println(format_test_json(file, target, p.test_seed, p.test_filter, p.test_filtered, outcomes))
+    } else { println(format_test_text(file, target, p.test_seed, p.test_filtered, outcomes)) }
+    if failures(outcomes) == 0 { 0 } else { 1 }
 }
 
 fn main() -> i64 {
@@ -249,7 +276,8 @@ fn main() -> i64 {
     let run = cmd == "run"
     if formats > 1 || (first != 0 && !run) { return usage(json, cmd) }
     if first == 0 { first = args_len() }
-    if cmd != "build" && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
+    let testing = cmd == "test"
+    if cmd != "build" && !testing && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
     var path = ""
     var has_path = false
     var bin = ""
@@ -258,6 +286,10 @@ fn main() -> i64 {
     var format = ""
     var tier = ""
     var target = ""
+    var filter = ""
+    var seed = 0
+    var has_filter = false
+    var has_seed = false
     var arg = 1
     while arg < argc {
         let flag = args[arg]
@@ -272,6 +304,26 @@ fn main() -> i64 {
             if target != "native" && target != "wasm32" {
                 return emit_cli_error(json, cmd, "E0001", "", "unsupported target '" + target + "' (expected 'native' or 'wasm32')", 2)
             }
+        } else if flag == "--filter" || (flag.len() >= 9 && flag.slice(0, 9) == "--filter=") {
+            if !testing || has_filter { return usage(json, cmd) }
+            has_filter = true
+            if flag == "--filter" {
+                if arg == argc { return usage(json, cmd) }
+                filter = args[arg]
+                arg += 1
+            } else { filter = flag.slice(9, flag.len()) }
+        } else if flag == "--seed" || (flag.len() >= 7 && flag.slice(0, 7) == "--seed=") {
+            if !testing || has_seed { return usage(json, cmd) }
+            has_seed = true
+            var raw = ""
+            if flag == "--seed" {
+                if arg == argc { return usage(json, cmd) }
+                raw = args[arg]
+                arg += 1
+            } else { raw = flag.slice(7, flag.len()) }
+            let parsed = parse_seed(raw)
+            if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid seed '" + raw + "'", 2) }
+            seed = parsed.value
         } else if flag == "--tier0" || flag == "--release" {
             if tier != "" || cmd == "check" || cmd == "outline" { return usage(json, cmd) }
             tier = flag
@@ -280,13 +332,13 @@ fn main() -> i64 {
             path = flag
             has_path = true
         } else {
-            if cmd != "build" || arg == argc { return usage(json, cmd) }
+            if (cmd != "build" && !testing) || arg == argc { return usage(json, cmd) }
             let value = args[arg]
             if value != "" && value.byte_at(0) == b'-' { return usage(json, cmd) }
-            if flag == "-o" && !has_out {
+            if flag == "-o" && !testing && !has_out {
                 has_out = true
                 bin = value
-            } else if (flag == "--emit-llvm" || flag == "--emit-ir" || flag == "--emit-obj") && format == "" {
+            } else if (flag == "--emit-llvm" || flag == "--emit-ir" || (!testing && flag == "--emit-obj")) && format == "" {
                 format = flag
                 emit = value
             } else { return usage(json, cmd) }
@@ -309,6 +361,9 @@ fn main() -> i64 {
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
     p.cmd = cmd
+    p.test_filter = filter
+    p.test_seed = seed
+    if testing && format != "" { p.entry = -2 }
     p.stage = 2
     if cmd == "outline" {
         parse_single_module(mut p, path)
@@ -325,8 +380,10 @@ fn main() -> i64 {
         return 0
     }
     p.stage = 5
+    if testing { return run_test_suite(mut p, emit, format != "", llvm) }
+    var outcomes = Vec[TestOutcome].new()
     lower_effects(mut p)
-    let status = build(mut p, bin, emit, run, format != "", llvm, first)
+    let status = build(mut p, bin, emit, run, format != "", llvm, first, mut outcomes)
     if json && !run && status == 0 { println(format_ok_json(cmd, path, bin)) }
     status
 }

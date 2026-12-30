@@ -1,0 +1,11 @@
+enum Err { Bad }
+test "clock" with Clock {
+    assert(Clock.now() == 0, "initial time")
+    Clock.sleep(7)
+    assert(Clock.now() == 7, "simulated time")
+}
+test "random" with Random { println(i64_to_str(Random.next_i64())) }
+test "both \"sim\"\n" throws Err with Clock, Random {
+    assert(Clock.now() == 0, "fresh clock")
+    println(i64_to_str(Random.next_i64()))
+}

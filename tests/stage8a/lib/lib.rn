@@ -1,0 +1,7 @@
+fn secret() -> i64 { 42 }
+pub fn answer() -> i64 { secret() }
+test "answer" with Clock {
+    assert(Clock.now() == 0 && args_len() == 2, "host")
+    assert(secret() == 42, "private")
+    println("library only")
+}

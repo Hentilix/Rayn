@@ -1,0 +1,7 @@
+enum Oops { Bad }
+test "pass_first" { println("first") }
+test "assert_fail" { assert(false, "boom") }
+test "throws_fail" throws Oops { throw .Bad }
+test "trap_div_zero" { let x = 1 / 0 }
+test "panic_with_stdout" { println("diag"); panic("stop") }
+test "pass_last" { println("last") }

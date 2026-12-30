@@ -1,0 +1,3 @@
+use lib.{answer}
+test "answer" { assert(answer() == 42, "import"); println("app only") }
+fn main() { println("main only") }

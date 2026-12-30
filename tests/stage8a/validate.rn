@@ -1,0 +1,7 @@
+use std.json.{parse, stringify, JsonErr}
+
+fn main() {
+    handle { println(stringify(parse(read_stdin())?)) } with {
+        throw(e: JsonErr) => panic("invalid JSON")
+    }
+}

@@ -1369,6 +1369,17 @@ impl Emitter {
             else {
                 vec_push_str(mut self.out, "  %code = call i64 " + call + "\n  call void @rn_exit(i64 %code)\n  unreachable\n")
             }
+            if p.test_dispatch >= 0 {
+                let disp = p.nodes[p.test_dispatch]
+                args.clear()
+                slot = 0
+                wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
+                if args.len() > 0 { vec_push_str(mut args, ", ") }
+                vec_push_str(mut args, "i64 %idx")
+                wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "", mut args, " zeroinitializer")
+                vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test(i64 %idx) {\n")
+                vec_push_str(mut self.out, "  %rc = call i64 " + disp.ir + "(" + str_from_bytes(args) + ")\n  ret i64 %rc\n")
+            }
         } else {
             vec_push_str(mut self.out, "define i32 @main(i32 %argc, ptr %argv) {\n  call void @rn_rt_init(i32 %argc, ptr %argv)\n")
             if entry.ty == p.unit { vec_push_str(mut self.out, "  call tailcc void " + entry.ir + "()\n  ret i32 0\n") }

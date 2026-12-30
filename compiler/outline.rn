@@ -31,13 +31,19 @@ fn typename(mut p: Program, x: i64) -> str {
 // Reconstruct Rayn escapes first. JSON quoting is a separate outer layer.
 fn literal(n: Node) -> str {
     if n.s != "\"" && n.s != "'" { return n.s }
+    if n.s == "\"" { return quote_rayn(n.ir) }
+    escaped(n.ir, b'\'')
+}
+
+fn quote_rayn(s: str) -> str { escaped(s, b'"') }
+
+fn escaped(s: str, quote: u8) -> str {
     let hex = "0123456789abcdef"
     var out = Vec[u8].new()
-    if n.s == "'" { out.push(b'b') }
-    let quote = n.s.byte_at(0)
+    if quote == b'\'' { out.push(b'b') }
     out.push(quote)
-    for i in 0..n.ir.len() {
-        let c = n.ir.byte_at(i)
+    for i in 0..s.len() {
+        let c = s.byte_at(i)
         let v = i64.from(c)
         if c == quote || c == b'\\' { out.push(b'\\'); out.push(c) }
         else if c == b'\n' { vec_push_str(mut out, "\\n") }
@@ -210,6 +216,18 @@ fn member(mut p: Program, n: Node, json: bool) -> str {
 
 fn declaration(mut p: Program, n: Node, json: bool) -> str {
     if n.k == .Fn { return signature(mut p, n, json) }
+    if n.k == .Test {
+        let err = if n.throws < 0 { "" } else { typename(mut p, n.throws) }
+        let effects = values(mut p, n.effs, json)
+        if json {
+            return "{\"name\":" + json_quote(n.s) + ",\"throws\":" + json_quote(err) +
+                ",\"effects\":" + effects + lines(n, true) + "}"
+        }
+        var title = "test " + quote_rayn(n.s)
+        if err != "" { title += " throws " + err }
+        if effects != "" { title += " with " + effects }
+        return title + lines(n, false)
+    }
     if n.k == .Use {
         let items = values(mut p, n.list, json)
         if json {
@@ -254,14 +272,14 @@ pub fn emit_outline(mut p: Program, json: bool) -> str {
     if json {
         vec_push_str(mut out, "{\"version\":1,\"command\":\"outline\",\"ok\":true,\"file\":")
         push_json_str(mut out, m.path)
-        for group in 0..6 {
-            let key = match group { 0 => "imports", 1 => "types", 2 => "effects", 3 => "functions", 4 => "impls", _ => "traits" }
+        for group in 0..7 {
+            let key = match group { 0 => "imports", 1 => "types", 2 => "effects", 3 => "functions", 4 => "impls", 5 => "traits", _ => "tests" }
             vec_push_str(mut out, "," + json_quote(key) + ":[")
             var first = true
             var i = m.items
             while i >= 0 {
                 let n = p.nodes[i]
-                let category = match n.k { .Use => 0, .Effect => 2, .Fn => 3, .Impl => 4, .Trait => 5, _ => 1 }
+                let category = match n.k { .Use => 0, .Effect => 2, .Fn => 3, .Impl => 4, .Trait => 5, .Test => 6, _ => 1 }
                 if group == category {
                     if !first { out.push(b',') }
                     vec_push_str(mut out, declaration(mut p, n, true))

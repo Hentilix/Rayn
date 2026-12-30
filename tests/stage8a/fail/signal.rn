@@ -1,0 +1,8 @@
+test "one" { println("one") }
+test "signal" {
+    var args = Vec[str].new()
+    args.push("-TERM")
+    args.push(i64_to_str(get_pid()))
+    exec("/bin/kill", args)
+}
+test "after" { println("alive") }

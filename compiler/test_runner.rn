@@ -1,0 +1,174 @@
+use ast.{Program}
+use diag.{json_quote, push_json_str}
+
+pub struct SeedParse { pub ok: bool, pub value: i64 }
+
+// Accumulate below zero so INT64_MIN never needs a positive magnitude.
+pub fn parse_seed(s: str) -> SeedParse {
+    let bad = SeedParse { ok: false, value: 0 }
+    if s == "" { return bad }
+    let negative = s.byte_at(0) == b'-'
+    let start = if negative || s.byte_at(0) == b'+' { 1 } else { 0 }
+    if start == s.len() { return bad }
+    let limit = if negative { -9223372036854775808 } else { -9223372036854775807 }
+    var value = 0
+    for i in start..s.len() {
+        let d = i64.from(s.byte_at(i)) - 48
+        if d < 0 || d > 9 || value < (limit + d) / 10 { return bad }
+        value = value * 10 - d
+    }
+    SeedParse { ok: true, value: if negative { value } else { -value } }
+}
+
+pub struct TestOutcome {
+    pub name: str, pub line: i64, pub end_line: i64, pub status: i64, pub stdout: str, pub stderr: str
+}
+
+fn outcome(mut p: Program, j: i64, status: i64, stdout: str, stderr: str) -> TestOutcome {
+    let t = p.nodes[p.test_selected[j]]
+    TestOutcome { name: t.s, line: t.line, end_line: t.end_line, status: status, stdout: stdout, stderr: stderr }
+}
+
+pub fn run_native_tests(mut p: Program, bin: str, dir: str, mut out: Vec[TestOutcome]) {
+    let stdout = dir + "/out"
+    let stderr = dir + "/err"
+    for j in 0..p.test_selected.len() {
+        var args = Vec[str].new()
+        args.push("-c")
+        args.push("exec \"$1\" \"$2\" >\"$3\" 2>\"$4\"")
+        args.push("_")
+        args.push(bin)
+        args.push(i64_to_str(j))
+        args.push(stdout)
+        args.push(stderr)
+        let status = exec("/bin/sh", args)
+        out.push(outcome(mut p, j, status, read_file(stdout), read_file(stderr)))
+        remove_file(stdout)
+        remove_file(stderr)
+    }
+}
+
+// Compile once. Each case gets fresh linear memory, globals and WASI streams.
+// Only guest exits and Wasm traps are test outcomes. Host errors fail the batch.
+fn wasm_script() -> str {
+    "const fs = require('node:fs');\n" +
+    "const [path, count, dir] = process.argv.slice(1);\n" +
+    "const mod = new WebAssembly.Module(fs.readFileSync(path));\n" +
+    "for (let i = 0; i < Number(count); ++i) {\n" +
+    "  const streams = {1: [], 2: []}, exit = Symbol();\n" +
+    "  let status;\n" +
+    "  const {memory, __rayn_run_test} = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: {\n" +
+    "    fd_write(fd, iov, n, written) {\n" +
+    "      const view = new DataView(memory.buffer);\n" +
+    "      let total = 0;\n" +
+    "      for (let j = 0; j < n; ++j, iov += 8) {\n" +
+    "        const ptr = view.getUint32(iov, true), len = view.getUint32(iov + 4, true);\n" +
+    "        streams[fd].push(Buffer.from(new Uint8Array(memory.buffer, ptr, len)));\n" +
+    "        total += len;\n" +
+    "      }\n" +
+    "      view.setUint32(written, total, true); return 0;\n" +
+    "    },\n" +
+    "    proc_exit(code) { status = code; throw exit; }\n" +
+    "  }}).exports;\n" +
+    "  try { status = Number(__rayn_run_test(BigInt(i))); } catch (e) {\n" +
+    "    if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) status = 1;\n" +
+    "    else if (e !== exit) throw e;\n" +
+    "  }\n" +
+    "  fs.writeFileSync(dir + '/o_' + i, Buffer.concat(streams[1]));\n" +
+    "  fs.writeFileSync(dir + '/e_' + i, Buffer.concat(streams[2]));\n" +
+    "  fs.writeFileSync(dir + '/s_' + i, String(status));\n" +
+    "}\n"
+}
+
+pub fn run_wasm_tests(mut p: Program, wasm_bin: str, dir: str, mut out: Vec[TestOutcome]) -> i64 {
+    var args = Vec[str].new()
+    if p.json {
+        args.push("-c")
+        args.push("exec \"$0\" \"$@\" >/dev/null 2>&1")
+        args.push("node")
+    }
+    args.push("-e")
+    args.push(wasm_script())
+    args.push(wasm_bin)
+    args.push(i64_to_str(p.test_selected.len()))
+    args.push(dir)
+    var status = exec(if p.json { "/bin/sh" } else { "node" }, args)
+    // A failed batch may already have written a prefix of the files.
+    for j in 0..p.test_selected.len() {
+        let suffix = i64_to_str(j)
+        let code = dir + "/s_" + suffix
+        let stdout = dir + "/o_" + suffix
+        let stderr = dir + "/e_" + suffix
+        if status == 0 {
+            if !file_exists(code) || !file_exists(stdout) || !file_exists(stderr) { status = 1 }
+            else {
+                let parsed = parse_seed(read_file(code))
+                if !parsed.ok { status = 1 }
+                else { out.push(outcome(mut p, j, parsed.value, read_file(stdout), read_file(stderr))) }
+            }
+        }
+        remove_file(code)
+        remove_file(stdout)
+        remove_file(stderr)
+    }
+    status
+}
+
+pub fn failures(outcomes: Vec[TestOutcome]) -> i64 {
+    var n = 0
+    for t in outcomes { if t.status != 0 { n += 1 } }
+    n
+}
+
+fn indent(mut out: Vec[u8], s: str) {
+    for i in 0..s.len() {
+        if i == 0 || s.byte_at(i - 1) == b'\n' { vec_push_str(mut out, "  ") }
+        out.push(s.byte_at(i))
+    }
+    if s != "" && s.byte_at(s.len() - 1) != b'\n' { out.push(b'\n') }
+}
+
+pub fn format_test_text(file: str, target: str, seed: i64, filtered: i64, outcomes: Vec[TestOutcome]) -> str {
+    var out = Vec[u8].new()
+    let failed = failures(outcomes)
+    vec_push_str(mut out, "running " + i64_to_str(outcomes.len()) + " tests from " + file +
+        " (target=" + target + ", seed=" + i64_to_str(seed) + ")\n")
+    for t in outcomes {
+        vec_push_str(mut out, "test " + json_quote(t.name) + " ... ")
+        if t.status == 0 { vec_push_str(mut out, "ok\n") }
+        else {
+            vec_push_str(mut out, "FAILED (exit " + i64_to_str(t.status) + ")\n")
+            indent(mut out, t.stdout)
+            indent(mut out, t.stderr)
+        }
+    }
+    let result = if failed == 0 { "ok" } else { "FAILED" }
+    vec_push_str(mut out, "\ntest result: " + result + ". " + i64_to_str(outcomes.len() - failed) +
+        " passed; " + i64_to_str(failed) + " failed; " + i64_to_str(filtered) + " filtered")
+    str_from_bytes(out)
+}
+
+fn boolean(b: bool) -> str { if b { "true" } else { "false" } }
+
+pub fn format_test_json(file: str, target: str, seed: i64, filter: str, filtered: i64, outcomes: Vec[TestOutcome]) -> str {
+    var out = Vec[u8].new()
+    let failed = failures(outcomes)
+    vec_push_str(mut out, "{\"version\":1,\"command\":\"test\",\"ok\":" + boolean(failed == 0) +
+        ",\"file\":" + json_quote(file) + ",\"target\":" + json_quote(target) + ",\"seed\":" + i64_to_str(seed) +
+        ",\"filter\":" + json_quote(filter) + ",\"total\":" + i64_to_str(outcomes.len()) +
+        ",\"passed\":" + i64_to_str(outcomes.len() - failed) + ",\"failed\":" + i64_to_str(failed) +
+        ",\"filtered\":" + i64_to_str(filtered) + ",\"tests\":[")
+    for j in 0..outcomes.len() {
+        let t = outcomes[j]
+        if j > 0 { out.push(b',') }
+        vec_push_str(mut out, "{\"name\":" + json_quote(t.name) + ",\"line\":" + i64_to_str(t.line) +
+            ",\"end_line\":" + i64_to_str(t.end_line) + ",\"ok\":" + boolean(t.status == 0) +
+            ",\"status\":" + i64_to_str(t.status) + ",\"stdout\":")
+        push_json_str(mut out, t.stdout)
+        vec_push_str(mut out, ",\"stderr\":")
+        push_json_str(mut out, t.stderr)
+        out.push(b'}')
+    }
+    vec_push_str(mut out, "],\"diagnostics\":[]}")
+    str_from_bytes(out)
+}

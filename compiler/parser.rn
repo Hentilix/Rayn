@@ -38,10 +38,25 @@ fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_import
     lex_with_mode(path, mut parser.tokens, p.json, p.cmd)
     parser.lines()
     var tail = -1
+    var ignored = Vec[str].new()
     while !parser.at("") {
         let d = parser.declaration(mut p)
-        if tail < 0 { p.modules[id].items = d } else { p.nodes[tail].next = d }
-        tail = d
+        if p.nodes[d].k == .Test && (id != 0 || (p.cmd != "test" && p.cmd != "check" && p.cmd != "outline")) {
+            // Even unused arena slots change production symbol numbers. Keep
+            // just the names for duplicate diagnostics in this module.
+            let t = p.nodes[d]
+            for name in ignored {
+                if name == t.s {
+                    panic(emit_error(p.json, p.cmd, 3, path, t.line, t.col, "duplicate test '" + name + "'"))
+                }
+            }
+            ignored.push(t.s)
+            p.tests.pop()
+            while p.nodes.len() > d { p.nodes.pop() }
+        } else {
+            if tail < 0 { p.modules[id].items = d } else { p.nodes[tail].next = d }
+            tail = d
+        }
         if !parser.at("") && !parser.at("\n") && !parser.eat(";") { parser.fail("expected newline") }
         parser.lines()
     }
@@ -553,6 +568,21 @@ impl Parser {
         p.nodes[x].index = p.nodes.len()
         x
     }
+    fn effect_clause(mut self, mut p: Program, f: i64) {
+        if self.eat("throws") { p.nodes[f].throws = self.typename(mut p) }
+        if self.eat("with") {
+            if self.eat("{") { self.need("}") }
+            else {
+                var last = -1
+                while true {
+                    let e = self.typename(mut p)
+                    if last < 0 { p.nodes[f].effs = e } else { p.nodes[last].next = e }
+                    last = e
+                    if !self.eat(",") { break }
+                }
+            }
+        }
+    }
     fn function(mut self, mut p: Program, method: bool, has_body: bool) -> i64 {
         self.need("fn")
         let f = self.name(mut p, .Fn)
@@ -604,19 +634,7 @@ impl Parser {
                 if self.eat(")") { break }
             }
         }
-        if self.eat("throws") { p.nodes[f].throws = self.typename(mut p) }
-        if self.eat("with") {
-            if self.eat("{") { self.need("}") }
-            else {
-                var last = -1
-                while true {
-                    let e = self.typename(mut p)
-                    if last < 0 { p.nodes[f].effs = e } else { p.nodes[last].next = e }
-                    last = e
-                    if !self.eat(",") { break }
-                }
-            }
-        }
+        self.effect_clause(mut p, f)
         var saved = self.pos
         self.lines()
         var req = -1
@@ -696,6 +714,18 @@ impl Parser {
         if required { self.pos += 1 }
         var x = -1
         if self.at("fn") { x = self.function(mut p, false, true) }
+        else if self.at("test") {
+            if visible { self.fail("test cannot be pub") }
+            self.pos += 1
+            if !self.at("\"") { self.fail("expected test name string") }
+            let tok = self.tokens[self.pos]
+            if tok.bytes == "" { self.fail("test name cannot be empty") }
+            self.pos += 1
+            x = p.add(.Test, self.file, tok.line, tok.col, tok.bytes)
+            self.effect_clause(mut p, x)
+            p.nodes[x].b = self.block(mut p)
+            p.tests.push(x)
+        }
         else if self.at("trait") && identifier(self.tokens[self.pos + 1].s) {
             self.pos += 1
             x = self.name(mut p, .Trait)

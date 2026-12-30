@@ -1,0 +1,78 @@
+use std.cmp.{Eq}
+use std.option.{Option}
+use std.result.{Result}
+use std.map.{Map}
+use std.set.{Set}
+use std.sort.{sort, is_sorted}
+use std.str.{trim}
+use std.json.{JsonErr, parse, as_i64}
+
+struct Private { value: i64 }
+impl Private { fn test(mut self) { self.value += 1 } }
+fn helper() -> Private { Private { value: 41 } }
+fn __test_0() { panic("wrong symbol") }
+fn __rayn_test_dispatch() { panic("wrong dispatcher") }
+
+test "helper" with {} {
+    var test = helper()
+    test.test()
+    assert(test.value == 42, "private")
+}
+
+test "containers" throws JsonErr {
+    var v = Vec[i64].new()
+    v.push(8)
+    v.push(7)
+    sort(mut v)
+    var items = Map[str, Vec[i64]].new()
+    items.set("x", v)
+    let opt: Option[Vec[i64]] = items.get("x")
+    let result: Result[Vec[i64], JsonErr] = .Ok(opt.unwrap())
+    let values = result.into_throws()?
+    var seen = Set[i64].new()
+    for n in values { seen.insert(n) }
+    assert(seen.contains(7) && Eq.eq(values, v) && is_sorted(values), "generic")
+    let doc = parse(trim("  [1,2]  "))?
+    match doc {
+        .Array(a) => assert(a.len() == 2 && as_i64(a[0])? == 1 && as_i64(a[1])? == 2, "json"),
+        _ => panic("expected array")
+    }
+}
+
+enum Problem[T] { Bad(T) }
+fn positive(x: i64) -> i64 throws Problem[i64] {
+    if x < 0 { throw .Bad(x) }
+    x
+}
+test "generic throws" throws Problem[i64] { assert(positive(2)? == 2, "positive") }
+
+must struct Ticket { number: i64 }
+impl Ticket { fn close(take self) { assert(self.number == 5, "ticket") } }
+effect Ask { ctl ask() -> i64 }
+test "resources" {
+    let n = handle { Ask.ask() + 1 } with { Ask.ask() => resume(4) }
+    let ticket = Ticket { number: n }
+    ticket.close()
+}
+
+soa struct Point { x: i64, y: i64 }
+test "columns" {
+    var points: Vec[soa Point] = Vec.new()
+    for i in 0..4 { points.push(Point { x: i, y: i + 1 }) }
+    let lanes = Simd[i64, 4].load(points.y, 0)
+    assert(lanes.get(3) == 4 && 1.5 * 2.0 == 3.0, "lanes")
+}
+
+fn countdown(n: i64) -> i64 {
+    if n == 0 { return 42 }
+    become countdown(n - 1)
+}
+test "tail" { assert(countdown(1000000) == 42, "tail") }
+
+test "bounds" {
+    var v = Vec[i64].new()
+    for i in 0..8 { v.push(i) }
+    var sum = 0
+    for i in 0..v.len() { sum += v[i] }
+    assert(sum == 28, "sum")
+}

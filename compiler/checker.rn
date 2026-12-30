@@ -116,7 +116,7 @@ fn exported(mut p: Program, m: i64, ref: i64) -> i64 {
     var d = p.modules[m].items
     while d >= 0 {
         let n = p.nodes[d]
-        if n.k != .Use && n.k != .Impl && n.s == p.nodes[ref].s { return visible(mut p, ref, d) }
+        if n.k != .Use && n.k != .Impl && n.k != .Test && n.s == p.nodes[ref].s { return visible(mut p, ref, d) }
         d = n.next
     }
     panic(p.error(ref, "unknown export '" + p.nodes[ref].s + "'"))
@@ -129,7 +129,7 @@ fn global(mut p: Program, m: i64, s: str) -> i64 {
         if n.k == .Use && n.list >= 0 {
             let i = lookup(mut p, n.list, s)
             if i >= 0 { return p.nodes[i].sym }
-        } else if n.k != .Impl && n.s == s { return d }
+        } else if n.k != .Impl && n.k != .Test && n.s == s { return d }
         d = n.next
     }
     if s == "Clock" || s == "Random" { simulation_effects(mut p) }
@@ -1120,6 +1120,243 @@ fn trait_signature(mut p: Program, mut m: Mono, d: i64, f: i64) {
     p.nodes[f].ens = inherit_contract(mut p, spec.ens, tf, f, n.ens)
 }
 
+fn matches_test(name: str, filter: str) -> bool {
+    if filter == "" { return true }
+    for i in 0..=name.len() - filter.len() {
+        if name.slice(i, i + filter.len()) == filter { return true }
+    }
+    false
+}
+
+fn declare_tests(mut p: Program, mut mono: Mono) -> i64 {
+    var count = 0
+    for t in p.tests {
+        let n = p.nodes[t]
+        if n.file != 0 { continue }
+        let f = p.add(.Fn, 0, n.line, n.col, "__test_" + i64_to_str(count))
+        count += 1
+        p.nodes[t].sym = f
+        p.nodes[f].b = n.b
+        p.nodes[f].end_line = n.end_line
+        p.nodes[f].throws = n.throws
+        p.nodes[f].effs = n.effs
+        signature(mut p, mut mono, f, -1)
+        var i = n.effs
+        while i >= 0 {
+            let e = p.nodes[i].sym
+            if e != p.eff_clock && e != p.eff_random {
+                panic(p.error(i, "test effect '" + p.nodes[i].s + "' is not supported (only Clock and Random)"))
+            }
+            i = p.nodes[i].next
+        }
+        p.functions.push(f)
+        if p.cmd == "test" {
+            if matches_test(n.s, p.test_filter) { p.test_selected.push(t) }
+            else { p.test_filtered += 1 }
+        }
+    }
+    count
+}
+
+// Build ordinary, untyped syntax. Block and handler ranges must enclose
+// their children for proof, closure capture and move analysis.
+fn synth_i64(mut p: Program, value: i64) -> i64 {
+    let s = i64_to_str(value)
+    if value >= 0 { return p.add(.Literal, 0, 1, 1, s) }
+    let x = p.add(.Unary, 0, 1, 1, "-")
+    p.nodes[x].a = p.add(.Literal, 0, 1, 1, s.slice(1, s.len()))
+    x
+}
+
+fn synth_fn(mut p: Program, name: str) -> i64 {
+    let f = p.add(.Fn, 0, 1, 1, name)
+    p.nodes[f].a = p.add(.Type, 0, 1, 1, "i64")
+    p.nodes[f].b = p.add(.Block, 0, 1, 1, "{")
+    f
+}
+
+fn finish_fn(mut p: Program, mut mono: Mono, f: i64) {
+    p.nodes[p.nodes[f].b].index = p.nodes.len()
+    signature(mut p, mut mono, f, -1)
+    p.functions.push(f)
+}
+
+fn synth_call(mut p: Program, f: i64, arg: i64) -> i64 {
+    let name = p.add(.Name, 0, 1, 1, p.nodes[f].s)
+    p.nodes[name].sym = f
+    synth_apply(mut p, name, arg)
+}
+
+fn synth_apply(mut p: Program, callee: i64, arg: i64) -> i64 {
+    let x = p.add(.Call, 0, 1, 1, "(")
+    p.nodes[x].a = callee
+    if arg >= 0 {
+        let a = p.add(.Arg, 0, 1, 1, "")
+        p.nodes[a].a = arg
+        p.nodes[x].list = a
+    }
+    x
+}
+
+fn test_wrapper(mut p: Program, mut mono: Mono, j: i64) -> i64 {
+    let t = p.nodes[p.test_selected[j]]
+    let f = synth_fn(mut p, "__test_wrap_" + i64_to_str(j))
+    var body = p.nodes[f].b
+    var h = -1
+    if t.throws >= 0 {
+        h = p.add(.Handle, 0, 1, 1, "handle")
+        p.nodes[body].list = h
+        body = p.add(.Block, 0, 1, 1, "{")
+        p.nodes[h].a = body
+    }
+    var inner = body
+    if t.effs >= 0 {
+        let sim = p.add(.Sim, 0, 1, 1, "with")
+        p.nodes[body].list = sim
+        p.nodes[sim].b = synth_i64(mut p, p.test_seed)
+        inner = p.add(.Block, 0, 1, 1, "{")
+        p.nodes[sim].a = inner
+    }
+    var call = synth_call(mut p, t.sym, -1)
+    if h >= 0 {
+        let propagate = p.add(.Try, 0, 1, 1, "?")
+        p.nodes[propagate].a = call
+        call = propagate
+    }
+    p.nodes[inner].list = call
+    if inner != body { p.nodes[inner].index = p.nodes.len() }
+    p.nodes[p.nodes[body].list].next = synth_i64(mut p, 0)
+    p.nodes[body].index = p.nodes.len()
+    if h >= 0 {
+        let arm = p.add(.HandlerArm, 0, 1, 1, "throw")
+        p.nodes[h].arms = arm
+        p.nodes[arm].list = p.add(.Param, 0, 1, 1, "__err")
+        let fail = p.add(.Block, 0, 1, 1, "{")
+        p.nodes[arm].b = fail
+        let msg = p.add(.Literal, 0, 1, 1, "\"")
+        p.nodes[msg].ir = "unhandled throw: " + p.nodes[t.throws].s
+        p.nodes[msg].size = p.nodes[msg].ir.len()
+        let log = synth_call(mut p, primitive(mut p, -1, "eprintln"), msg)
+        p.nodes[fail].list = log
+        p.nodes[log].next = synth_i64(mut p, 1)
+        p.nodes[fail].index = p.nodes.len()
+        p.nodes[h].index = p.nodes.len()
+    }
+    finish_fn(mut p, mut mono, f)
+    f
+}
+
+fn synth_binary(mut p: Program, op: str, a: i64, b: i64) -> i64 {
+    let x = p.add(.Binary, 0, 1, 1, op)
+    p.nodes[x].a = a
+    p.nodes[x].b = b
+    x
+}
+
+fn synth_method(mut p: Program, var_name: str, method: str, arg: i64) -> i64 {
+    let dot = p.add(.Dot, 0, 1, 1, method)
+    p.nodes[dot].a = p.add(.Name, 0, 1, 1, var_name)
+    synth_apply(mut p, dot, arg)
+}
+
+// Native children receive a decimal index in argv[1]. A direct invocation
+// without arguments runs the full suite, just like the WASI entry point.
+fn test_index_branch(mut p: Program) -> i64 {
+    let branch = p.add(.If, 0, 1, 1, "if")
+    let argc = synth_call(mut p, primitive(mut p, -1, "args_len"), -1)
+    p.nodes[branch].a = synth_binary(mut p, ">", argc, synth_i64(mut p, 1))
+    let b = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[branch].b = b
+    let s = p.add(.Let, 0, 1, 1, "__arg")
+    p.nodes[b].list = s
+    p.nodes[s].a = synth_call(mut p, primitive(mut p, -1, "args_get"), synth_i64(mut p, 1))
+    let idx = p.add(.Let, 0, 1, 1, "__idx")
+    p.nodes[s].next = idx
+    p.nodes[idx].writable = true
+    p.nodes[idx].a = synth_i64(mut p, 0)
+    let loop = p.add(.For, 0, 1, 1, "__pos")
+    p.nodes[idx].next = loop
+    p.nodes[loop].a = synth_i64(mut p, 0)
+    p.nodes[loop].b = synth_method(mut p, "__arg", "len", -1)
+    let digits = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[loop].c = digits
+    let assign = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[digits].list = assign
+    p.nodes[assign].a = p.add(.Name, 0, 1, 1, "__idx")
+    let prev = synth_binary(mut p, "*", p.add(.Name, 0, 1, 1, "__idx"), synth_i64(mut p, 10))
+    let byte = synth_method(mut p, "__arg", "byte_at", p.add(.Name, 0, 1, 1, "__pos"))
+    let value = synth_method(mut p, "i64", "from", byte)
+    let digit_value = synth_binary(mut p, "-", value, synth_i64(mut p, 48))
+    p.nodes[assign].b = synth_binary(mut p, "+", prev, digit_value)
+    p.nodes[digits].index = p.nodes.len()
+    let ret = p.add(.Return, 0, 1, 1, "return")
+    p.nodes[loop].next = ret
+    p.nodes[ret].a = synth_call(mut p, p.test_dispatch, p.add(.Name, 0, 1, 1, "__idx"))
+    p.nodes[b].index = p.nodes.len()
+    branch
+}
+
+fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
+    let count = p.test_selected.len()
+    var wrappers = Vec[i64].new()
+    for j in 0..count { wrappers.push(test_wrapper(mut p, mut mono, j)) }
+    let disp = synth_fn(mut p, "__rayn_test_dispatch")
+    p.test_dispatch = disp
+    let param = p.add(.Param, 0, 1, 1, "__idx")
+    p.nodes[disp].list = param
+    p.nodes[param].a = p.add(.Type, 0, 1, 1, "i64")
+    let select = p.add(.Match, 0, 1, 1, "match")
+    p.nodes[p.nodes[disp].b].list = select
+    p.nodes[select].a = p.add(.Name, 0, 1, 1, "__idx")
+    var tail = -1
+    for j in 0..=count {
+        let arm = p.add(.Arm, 0, 1, 1, "")
+        if tail < 0 { p.nodes[select].list = arm } else { p.nodes[tail].next = arm }
+        tail = arm
+        if j == count {
+            p.nodes[arm].a = p.add(.Name, 0, 1, 1, "_")
+            p.nodes[arm].b = synth_i64(mut p, 2)
+        } else {
+            p.nodes[arm].a = synth_i64(mut p, j)
+            p.nodes[arm].b = synth_call(mut p, wrappers[j], -1)
+        }
+    }
+    finish_fn(mut p, mut mono, disp)
+
+    let entry = synth_fn(mut p, "__rayn_test_main")
+    p.entry = entry
+    let body = p.nodes[entry].b
+    let rc = p.add(.Let, 0, 1, 1, "__rc")
+    p.nodes[rc].writable = true
+    p.nodes[rc].a = synth_i64(mut p, 0)
+    p.nodes[body].list = rc
+    if !p.wasm {
+        let branch = test_index_branch(mut p)
+        p.nodes[body].list = branch
+        p.nodes[branch].next = rc
+    }
+    let loop = p.add(.For, 0, 1, 1, "__i")
+    p.nodes[rc].next = loop
+    p.nodes[loop].a = synth_i64(mut p, 0)
+    p.nodes[loop].b = synth_i64(mut p, count)
+    let b = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[loop].c = b
+    let branch = p.add(.If, 0, 1, 1, "if")
+    p.nodes[b].list = branch
+    let result = synth_call(mut p, disp, p.add(.Name, 0, 1, 1, "__i"))
+    p.nodes[branch].a = synth_binary(mut p, "!=", result, synth_i64(mut p, 0))
+    let fail = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[branch].b = fail
+    let assign = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[fail].list = assign
+    p.nodes[assign].a = p.add(.Name, 0, 1, 1, "__rc")
+    p.nodes[assign].b = synth_i64(mut p, 1)
+    p.nodes[fail].index = p.nodes.len()
+    p.nodes[b].index = p.nodes.len()
+    p.nodes[loop].next = p.add(.Name, 0, 1, 1, "__rc")
+    finish_fn(mut p, mut mono, entry)
+}
+
 fn declare(mut p: Program, mut mono: Mono) {
     p.vec_tmpl = p.add(.Vector, 0, 1, 1, "Vec")
     p.integer = scalar(mut p, .Int, "i64", "i64", 8)
@@ -1133,6 +1370,17 @@ fn declare(mut p: Program, mut mono: Mono) {
         var d = p.modules[m].items
         while d >= 0 {
             let n = p.nodes[d]
+            if n.k == .Test {
+                var prev = p.modules[m].items
+                while prev != d {
+                    if p.nodes[prev].k == .Test && p.nodes[prev].s == n.s {
+                        panic(p.error(d, "duplicate test '" + n.s + "'"))
+                    }
+                    prev = p.nodes[prev].next
+                }
+                d = n.next
+                continue
+            }
             if n.s == "Self" && n.k != .Impl { panic(p.error(d, "invalid declaration name 'Self'")) }
             if n.k == .Use && n.list >= 0 {
                 var i = n.list
@@ -1245,7 +1493,15 @@ fn declare(mut p: Program, mut mono: Mono) {
         }
     }
     while p.functions.len() > count { p.functions.pop() }
+    var tests = 0
+    if p.cmd == "check" || p.cmd == "test" { tests = declare_tests(mut p, mut mono) }
+    primitives(mut p)
+    if p.cmd == "test" {
+        if p.test_selected.len() > 0 || p.entry == -2 { synthesize_test_harness(mut p, mut mono) }
+        return
+    }
     let f = global(mut p, 0, "main")
+    if tests > 0 && (f < 0 || p.nodes[f].file != 0 || p.nodes[f].k != .Fn) { return }
     if f >= 0 && p.nodes[f].k == .Fn && p.nodes[f].ty == p.float64 {
         panic(p.error(f, "invalid main return type: expected void or i64, got f64"))
     }
@@ -2048,7 +2304,9 @@ impl Checker {
                 }
                 return arm.ty
             }
-            f = global(mut p, n.file, s)
+            f = if callee.sym >= 0 { callee.sym } else { global(mut p, n.file, s) }
+            // Closure capture treats bound names as locals. Calls keep the target on the Call node.
+            if callee.sym >= 0 { p.nodes[key].sym = -1 }
             if f < 0 { f = primitive(mut p, -1, s) }
         } else if callee.k == .Dot {
             let left = callee.a
@@ -3714,7 +3972,6 @@ pub fn check_program(mut p: Program) {
         handler: -1, arm: -1, sync: false, boundary: false
     }
     declare(mut p, mut checker.mono)
-    primitives(mut p)
     let ordinary = p.functions.len()
     var fi = 0
     while fi < p.functions.len() {

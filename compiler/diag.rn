@@ -44,7 +44,7 @@ pub fn classify_code(stage: i64, msg: str) -> str {
     if starts(msg, "output would overwrite") { return "E0003" }
     if starts(msg, "cannot write") || starts(msg, "cannot remove temporary directory") ||
         msg == "conflicting output or runtime paths" { return "E0004" }
-    if msg == "cannot locate Scrt1.o" || msg == "linker failed" { return "E0005" }
+    if msg == "cannot locate Scrt1.o" || msg == "linker failed" || starts(msg, "wasm32 test runner ") { return "E0005" }
     if stage == 0 { return "E0001" }
     if stage == 1 {
         if msg == "NUL in source" || msg == "unexpected character" { return "E0101" }
@@ -64,7 +64,7 @@ pub fn classify_code(stage: i64, msg: str) -> str {
         msg == "parameter 'result' conflicts with ensures" || msg == "cannot use consumed must parameter in ensures" { return "E0601" }
     if starts(msg, "unhandled effect ") || msg == "main cannot declare effects" ||
         msg == "throwing call requires ?" || msg == "? requires throwing call" { return "E0501" }
-    if starts(msg, "unknown effect ") || msg == "invalid error type" || msg == "empty effect" ||
+    if starts(msg, "test effect ") || starts(msg, "unknown effect ") || msg == "invalid error type" || msg == "empty effect" ||
         starts(msg, "ref in effect ") || msg == "abort cannot return" || msg == "cannot pass must to effect" ||
         msg == "duplicate effect" || msg == "unknown operation" { return "E0502" }
     if starts(msg, "resume ") || starts(msg, "wrong resume ") || starts(msg, "sync arm ") ||
