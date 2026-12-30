@@ -92,6 +92,7 @@ pub fn classify_code(stage: i64, msg: str) -> str {
     if starts(msg, "unknown ") || starts(msg, "expected fn main(") || msg == "expected module" ||
         msg == "missing argument" || msg == "too many arguments" || starts(msg, "missing field ") { return "E0302" }
     if starts(msg, "duplicate ") && msg != "duplicate variant pattern" { return "E0303" }
+    if starts(msg, "builtin '") { return "E0701" }
     "E0301"
 }
 
@@ -125,6 +126,7 @@ pub fn hint_for(code: str, msg: str) -> str {
         "E0601" => "Use pure expressions and valid bindings in contracts.",
         "E0602" => "Establish the callee's requires clauses before the call.",
         "E0603" => "Establish the ensures clauses on every return path.",
+        "E0701" => "Remove host OS calls or build for --target=native.",
         _ => "Report this compiler error with a minimal reproducer."
     }
 }

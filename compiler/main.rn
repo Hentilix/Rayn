@@ -10,10 +10,17 @@ use x64_backend.{objgen}
 
 fn usage(json: bool, cmd: str) -> i64 {
     if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
-    eprintln("usage: rayn check <input.rn>")
-    eprintln("       rayn build <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll>] [--emit-obj <out.o>]")
+    eprintln("usage: rayn check [--target=native|wasm32] <input.rn>")
+    eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
+    eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
     2
+}
+
+fn default_wasm_out(path: str) -> str {
+    let n = path.len()
+    if n > 3 && path.slice(n - 3, n) == ".rn" { return path.slice(0, n - 3) + ".wasm" }
+    path + ".wasm"
 }
 
 fn split(path: str) -> i64 {
@@ -50,9 +57,12 @@ fn std_root() -> str {
 }
 
 fn runtime(mut p: Program) -> str {
-    if has_env("RAYN_RT_PATH") { return get_env("RAYN_RT_PATH") }
+    if p.wasm {
+        if has_env("RAYN_WASM_RT_PATH") { return get_env("RAYN_WASM_RT_PATH") }
+    } else if has_env("RAYN_RT_PATH") { return get_env("RAYN_RT_PATH") }
     let exe = read_link("/proc/self/exe")
     if exe == "" || exe == "\0" { panic(p.error(p.entry, "cannot locate executable")) }
+    if p.wasm { return parent(exe) + "rayn_rt_wasm.o" }
     parent(exe) + "rayn_rt.o"
 }
 
@@ -100,6 +110,27 @@ fn link(ir: str, rt: str, bin: str, json: bool) -> i64 {
     args.push("-O2")
     args.push("-fuse-ld=lld")
     args.push("-Wno-override-module")
+    args.push(safe_path(ir))
+    args.push(safe_path(rt))
+    args.push("-o")
+    args.push(safe_path(bin))
+    invoke_linker("clang", args, json)
+}
+
+fn link_wasm(ir: str, rt: str, bin: str, json: bool) -> i64 {
+    var args = Vec[str].new()
+    args.push("--target=wasm32-unknown-unknown")
+    args.push("-O2")
+    args.push("-mtail-call")
+    args.push("-msimd128")
+    args.push("-mbulk-memory")
+    args.push("-nostdlib")
+    args.push("-Wno-override-module")
+    args.push("-Wl,--no-entry")
+    args.push("-Wl,--export=_start")
+    // wasm-ld otherwise embeds the output basename in the name section.
+    args.push("-Wl,--soname=rayn")
+    args.push("-Wl,-z,stack-size=1048576")
     args.push(safe_path(ir))
     args.push(safe_path(rt))
     args.push("-o")
@@ -170,7 +201,8 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
         if created { remove_file(artifact_path) }
         status = emit_cli_error(p.json, p.cmd, "E0004", bin, "conflicting output or runtime paths", 2)
     } else {
-        let linked = if llvm { link(artifact, rt, bin, p.json) } else { link_tier0(artifact, rt, bin, p.json) }
+        let linked = if p.wasm { link_wasm(artifact, rt, bin, p.json) }
+            else if llvm { link(artifact, rt, bin, p.json) } else { link_tier0(artifact, rt, bin, p.json) }
         if linked != 0 {
             status = 1
             if linked < 0 || p.json {
@@ -225,11 +257,22 @@ fn main() -> i64 {
     var has_out = false
     var format = ""
     var tier = ""
+    var target = ""
     var arg = 1
     while arg < argc {
         let flag = args[arg]
         arg += 1
-        if flag == "--tier0" || flag == "--release" {
+        if flag == "--target" || (flag.len() >= 9 && flag.slice(0, 9) == "--target=") {
+            if target != "" || cmd == "outline" { return usage(json, cmd) }
+            if flag == "--target" {
+                if arg == argc { return usage(json, cmd) }
+                target = args[arg]
+                arg += 1
+            } else { target = flag.slice(9, flag.len()) }
+            if target != "native" && target != "wasm32" {
+                return emit_cli_error(json, cmd, "E0001", "", "unsupported target '" + target + "' (expected 'native' or 'wasm32')", 2)
+            }
+        } else if flag == "--tier0" || flag == "--release" {
             if tier != "" || cmd == "check" || cmd == "outline" { return usage(json, cmd) }
             tier = flag
         } else if flag == "" || flag.byte_at(0) != b'-' {
@@ -237,26 +280,33 @@ fn main() -> i64 {
             path = flag
             has_path = true
         } else {
-            if cmd != "build" || !has_path || arg == argc { return usage(json, cmd) }
+            if cmd != "build" || arg == argc { return usage(json, cmd) }
             let value = args[arg]
             if value != "" && value.byte_at(0) == b'-' { return usage(json, cmd) }
             if flag == "-o" && !has_out {
                 has_out = true
                 bin = value
-            } else if (flag == "--emit-llvm" || flag == "--emit-obj") && format == "" {
+            } else if (flag == "--emit-llvm" || flag == "--emit-ir" || flag == "--emit-obj") && format == "" {
                 format = flag
                 emit = value
             } else { return usage(json, cmd) }
             arg += 1
         }
     }
-    if !has_path || (cmd == "build" && !has_out) { return usage(json, cmd) }
-    if (tier == "--tier0" && format == "--emit-llvm") ||
+    if !has_path { return usage(json, cmd) }
+    if target == "wasm32" {
+        if run { return emit_cli_error(json, cmd, "E0001", "", "run is not supported with --target=wasm32", 2) }
+        if tier == "--tier0" { return emit_cli_error(json, cmd, "E0001", "", "--tier0 is not supported with --target=wasm32", 2) }
+        if format == "--emit-obj" { return emit_cli_error(json, cmd, "E0001", "", "--emit-obj is not supported with --target=wasm32", 2) }
+        if cmd == "build" && !has_out { bin = default_wasm_out(path) }
+    } else if cmd == "build" && !has_out { return usage(json, cmd) }
+    if (tier == "--tier0" && (format == "--emit-llvm" || format == "--emit-ir")) ||
         (tier == "--release" && format == "--emit-obj") { return usage(json, cmd) }
-    let llvm = tier == "--release" || format == "--emit-llvm"
     let i = split(path)
     let dir = if i == 0 { "." } else { path.slice(0, i - 1) }
     var p = Program.new()
+    p.wasm = target == "wasm32"
+    let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
     p.cmd = cmd
     p.stage = 2

@@ -16,7 +16,8 @@ fn ref_type(mut p: Program, x: i64, elem: i64) -> i64 {
     for t in p.refs {
         if p.nodes[t].a == elem { return t }
     }
-    let t = scalar(mut p, .Ref, "ref " + p.nodes[elem].s, "ptr", 8)
+    let ptr_size = if p.wasm { 4 } else { 8 }
+    let t = scalar(mut p, .Ref, "ref " + p.nodes[elem].s, "ptr", ptr_size)
     p.nodes[t].a = elem
     p.refs.push(t)
     t
@@ -42,7 +43,8 @@ fn soa_vector(mut p: Program, x: i64, elem: i64) -> i64 {
     var count = 0
     var field = p.nodes[elem].list
     while field >= 0 { count += 1; field = p.nodes[field].next }
-    let t = scalar(mut p, .SoaVec, "Vec[soa " + p.nodes[elem].s + "]", "", 16 + count * 8)
+    let ptr_size = if p.wasm { 4 } else { 8 }
+    let t = scalar(mut p, .SoaVec, "Vec[soa " + p.nodes[elem].s + "]", "", (16 + count * ptr_size + 7) / 8 * 8)
     p.nodes[t].a = elem
     p.nodes[t].index = count
     p.nodes[t].ir = "%rn.soa" + i64_to_str(t)
@@ -503,6 +505,13 @@ fn builtin(mut p: Program, owner: i64, s: str, ret: i64, a: i64, b: i64, writabl
         }
     }
     f
+}
+
+fn wasm_host_only(s: str) -> bool {
+    s == "read_stdin" || s == "args_len" || s == "args_get" || s == "get_env" || s == "has_env" ||
+        s == "mktemp_dir" || s == "get_pid" || s == "read_link" || s == "same_inode" ||
+        s == "file_exists" || s == "read_file" || s == "write_file" || s == "remove_file" ||
+        s == "remove_dir" || s == "exec"
 }
 
 fn primitives(mut p: Program) {
@@ -1022,6 +1031,9 @@ impl Checker {
             panic(p.error(n.a, "unknown function '" + s + "'"))
         }
         let fn_node = p.nodes[f]
+        if p.wasm && fn_node.k == .Builtin && fn_node.owner < 0 && wasm_host_only(s) {
+            panic(p.error(n.a, "builtin '" + s + "' is not supported on target wasm32"))
+        }
         if tail_site >= 0 {
             if fn_node.k != .Fn { panic(p.error(tail_site, "become requires direct function call")) }
             if ((fn_node.eff_kind | p.nodes[self.current].eff_kind) & 4) != 0 {
@@ -2418,5 +2430,6 @@ pub fn check_program(mut p: Program) {
         checker.check(mut p, fn_node.b, fn_node.ty)
         check_flow(mut p, f)
     }
-    p.raw_ptr = scalar(mut p, .Ptr, "RawPtr", "ptr", 8)
+    let ptr_size = if p.wasm { 4 } else { 8 }
+    p.raw_ptr = scalar(mut p, .Ptr, "RawPtr", "ptr", ptr_size)
 }

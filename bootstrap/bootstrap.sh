@@ -11,6 +11,7 @@ flags="-std=c11 -O2 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L"
 test "$(wc -l < runtime/rayn_rt.c)" -le 250
 clang $flags bootstrap/rayn0.c -o build/rayn0
 clang $flags -c runtime/rayn_rt.c -o build/rayn_rt.o
+clang --target=wasm32-unknown-unknown -std=c11 -O2 -ffreestanding -mbulk-memory -Wall -Wextra -Werror -c runtime/rayn_rt_wasm.c -o build/rayn_rt_wasm.o
 unset RAYN_RT_PATH
 build/rayn0 build compiler/main.rn -o build/rayn1
 build/rayn1 build compiler/main.rn -o build/rayn2 --emit-llvm build/rayn2.ll
