@@ -1,0 +1,23 @@
+soa struct Vec2[T] { x: T, y: T }
+fn add[T](a: T, b: T) -> T { a + b }
+fn convert[T](x: i64) -> T { T.from_i64(x) }
+fn sum[T](v: Simd[T, 4]) -> T { v.sum() }
+fn scale[T](mut rows: Vec[soa Vec2[T]]) -> T {
+    let v = Simd[T, 4].load(rows.x, 0)
+    let w = add(v, v)
+    w.store(mut rows.y, 0)
+    sum(Simd[T, 4].load(rows.y, 0))
+}
+fn main() {
+    assert(add(2, 3) == 5 && add(1.0, 1.5) == 2.5, "numbers")
+    assert(add(b'A', b' ') == b'a' && add("a", "b") == "ab", "byte and string")
+    var rows = Vec[soa Vec2[f64]].new()
+    var ints = Vec[soa Vec2[i64]].new()
+    for i in 0..4 {
+        rows.push(Vec2 { x: convert(i), y: 0.0 })
+        ints.push(Vec2[i64] { x: i, y: 0 })
+    }
+    assert(scale(mut rows) == 12.0 && rows.y[3] == 6.0, "float columns")
+    assert(scale(mut ints) == 12 && ints.y[2] == 4, "integer columns")
+    println("simd")
+}

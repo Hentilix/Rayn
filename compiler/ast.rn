@@ -7,13 +7,13 @@ pub enum NodeKind {
     Use, Impl, Fn, Field, Variant, Param, Type, Name, Literal, Dot,
     Call, Index, Init, Arg, Binary, Unary, Block, Let, Assign, If, Match,
     Arm, While, For, Return, Break, Continue, Builtin, Ref, Borrow, Proj,
-    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd, Drop
+    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd, Drop, TypeParam, Inst
 }
 
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.
 pub struct Node {
     pub k: NodeKind, pub file: i64, pub line: i64, pub end_line: i64, pub col: i64, pub s: str,
-    pub a: i64, pub b: i64, pub c: i64, pub list: i64, pub next: i64,
+    pub a: i64, pub b: i64, pub c: i64, pub list: i64, pub tparams: i64, pub next: i64,
     pub writable: bool, pub visible: bool, pub semi: bool, pub inclusive: bool, pub payload: bool,
     pub is_soa: bool, pub is_must: bool, pub take: bool, pub by_ptr: bool, pub coerce: i64, pub prov: i64,
     pub module: i64, pub ty: i64, pub sym: i64, pub owner: i64, pub base: i64, pub scope: i64,
@@ -45,7 +45,7 @@ impl Program {
 
     pub fn add(mut self, k: NodeKind, file: i64, line: i64, col: i64, s: str) -> i64 {
         self.nodes.push(Node { k: k, file: file, line: line, end_line: line, col: col, s: s,
-            a: -1, b: -1, c: -1, list: -1, next: -1,
+            a: -1, b: -1, c: -1, list: -1, tparams: -1, next: -1,
             writable: false, visible: false, semi: false, inclusive: false, payload: false,
             is_soa: false, is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
             module: -1, ty: -1, sym: -1, owner: -1, base: -1, scope: -1,

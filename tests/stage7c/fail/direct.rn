@@ -1,0 +1,4 @@
+// E0305 recursive value type 'Bad[i64]'
+struct Bad[T] { x: Bad[T] }
+fn f(x: Bad[i64]) {}
+fn main() {}

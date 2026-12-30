@@ -24,7 +24,7 @@ fn typename(mut p: Program, x: i64) -> str {
         s += typename(mut p, n.b)
         if n.c >= 0 { s += ", " + p.nodes[n.c].s }
         s += "]"
-    }
+    } else if n.list >= 0 { s += "[" + values(mut p, n.list, false) + "]" }
     s
 }
 
@@ -85,6 +85,8 @@ fn expression(mut p: Program, x: i64, min: i64) -> str {
             }
             s + ")"
         }
+        .Type => typename(mut p, x),
+        .Inst => expression(mut p, n.a, 11) + "[" + values(mut p, n.list, false) + "]",
         .Index => expression(mut p, n.a, 11) + "[" + expression(mut p, n.b, 1) + "]",
         _ => "..."
     }
@@ -137,6 +139,13 @@ fn params(mut p: Program, head: i64, op: bool, json: bool) -> str {
     s
 }
 
+fn type_params(mut p: Program, n: Node, json: bool) -> str {
+    if n.k == .Effect || n.k == .EffectOp { return "" }
+    if json { return ",\"type_params\":" + values(mut p, n.tparams, true) }
+    if n.tparams < 0 { return "" }
+    "[" + values(mut p, n.tparams, false) + "]"
+}
+
 fn signature(mut p: Program, n: Node, json: bool) -> str {
     var recv = ""
     var head = n.list
@@ -158,12 +167,12 @@ fn signature(mut p: Program, n: Node, json: bool) -> str {
     if json {
         let base = "\"name\":" + json_quote(n.s) + ",\"params\":[" + args + "],\"ret\":" + json_quote(ret)
         if op { return "{\"kind\":" + json_quote(kind) + "," + base + "}" }
-        return "{\"pub\":" + boolean(n.visible) + "," + base + ",\"receiver\":" + json_quote(recv) +
+        return "{\"pub\":" + boolean(n.visible) + "," + base + type_params(mut p, n, true) + ",\"receiver\":" + json_quote(recv) +
             ",\"provenance\":" + sources + ",\"throws\":" + json_quote(err) + ",\"effects\":" + effects +
             ",\"requires\":" + pre + ",\"ensures\":" + post + lines(n, true) + "}"
     }
     if recv != "" && args != "" { recv += ", " }
-    var s = visibility(n) + kind + " " + n.s + "(" + recv + args + ")"
+    var s = visibility(n) + kind + " " + n.s + type_params(mut p, n, false) + "(" + recv + args + ")"
     if n.a >= 0 { s += " -> " + ret }
     if sources != "" { s += " of(" + sources + ")" }
     if err != "" { s += " throws " + err }
@@ -219,10 +228,10 @@ fn declaration(mut p: Program, n: Node, json: bool) -> str {
             if n.k == .Struct { s += "\"soa\":" + boolean(n.is_soa) + ",\"must\":" + boolean(n.is_must) + "," }
             s += "\"pub\":" + boolean(n.visible) + ",\"name\":" + json_quote(n.s)
         }
-        return s + lines(n, true) + "," + json_quote(key) + ":[" + body + "]}"
+        return s + type_params(mut p, n, true) + lines(n, true) + "," + json_quote(key) + ":[" + body + "]}"
     }
     let prefix = if n.is_soa { "soa " } else if n.is_must { "must " } else { "" }
-    let title = visibility(n) + prefix + kind + " " + n.s
+    let title = visibility(n) + prefix + kind + " " + n.s + type_params(mut p, n, false)
     if n.k == .Impl { return title + " {" + lines(n, false) + body + "\n}" }
     title + " { " + body + " }" + lines(n, false)
 }

@@ -1,0 +1,4 @@
+// E0303 duplicate 'X'
+struct Box[T] { val: T }
+impl Box[X] { fn f[X]() {} }
+fn main() {}

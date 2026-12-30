@@ -1,0 +1,51 @@
+struct Box[T] { val: T }
+enum Option[T] { Some(T), None }
+struct Pair[A, B] { a: A, b: B }
+impl Pair[X, Y] {
+    fn new(x: X, y: Y) -> Pair[X, Y] { Pair { a: x, b: y } }
+    fn swap(x: X, y: Y) -> Pair[Y, X] { Pair { a: y, b: x } }
+    fn replace[Z](self, other: Z) -> Pair[X, Z] { Pair.new(self.a, other) }
+}
+impl Box[T] {
+    fn new(x: T) -> Box[T] { Box { val: x } }
+    fn wrap_vec(x: T) -> Box[Vec[T]] {
+        var v = Vec[T].new()
+        v.push(x)
+        Box { val: v }
+    }
+    fn select[U](x: T, y: U) -> U { y }
+}
+fn second[T](x: T, y: T) -> T { y }
+fn first[T, U](a: T, b: U) -> T { a }
+fn idx(i: i64, j: i64) -> i64 { i + j }
+fn id[T](x: T) -> T { x }
+fn main() {
+    let x = second(Option.Some(1), .None)
+    let y: Option[i64] = id(Option.None)
+    assert(x == .None && y == .None, "context")
+    assert(Option.None == x && x == Option.None, "symmetric")
+    let swapped: Pair[str, i64] = Pair.swap(1, "x")
+    let wrapped: Box[Vec[i64]] = Box.wrap_vec(1)
+    assert(swapped.a == "x" && swapped.b == 1 && wrapped.val[0] == 1, "owner")
+    let b = Box[Pair[i64, str]].new(Pair.new(1, "b"))
+    let old = Pair[i64, str].new(3, "a")
+    let r = old.replace[bool](true)
+    assert(r.a == 3 && r.b && b.val.b == "b", "nested")
+    let n = Box.select[str](2.0, "x")
+    assert(n == "x" && Box[i64].select(2, true), "static")
+    let nested = Box[Box[i64]].new(Box.new(1))
+    var v = Vec[Box[i64]].new()
+    v.push(nested.val)
+    var flags = Vec[bool].new()
+    flags.push(true)
+    if flags[0] { assert(v[idx(0, 0)].val == 1, "index") }
+    assert(v[Simd[i64, 4].splat(0).get(0)].val == 1, "simd index")
+    assert(v[first[i64, str](0, "hi")].val == 1, "call index")
+    assert(v[Pair[i64, str] { a: 0, b: "hi" }.a].val == 1, "init index")
+    assert(v[Pair[i64, str].new(0, "hi").a].val == 1, "static index")
+    let Box = v
+    let nested_option = Option[Box[i64]].Some(nested.val)
+    match nested_option { .Some(inner) => assert(inner.val == 1, "type scope"), .None => panic("none") }
+    assert(Box[0].val == 1, "shadow")
+    println("infer")
+}

@@ -1,0 +1,4 @@
+// E0301 missing type arguments for 'Box'
+struct Box[T] { val: T }
+impl Box {}
+fn main() {}

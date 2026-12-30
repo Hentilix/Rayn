@@ -1,0 +1,43 @@
+struct Box[T] { val: T }
+enum Result[T, E] { Ok(T), Err(E) }
+effect Ask { ctl ask(x: Box[Vec[i64]]) -> i64 }
+effect Fail { abort fail(x: Box[Vec[i64]]) }
+fn make() -> Box[Vec[i64]] {
+    var v = Vec[i64].new()
+    v.push(7)
+    Box { val: v }
+}
+fn unwrap[T, E](r: Result[T, E]) -> T throws E {
+    match r { .Ok(t) => t, .Err(e) => throw (e) }
+}
+fn recover[T, E](r: Result[T, E], fallback: T) -> T {
+    handle { unwrap(r)? } with { throw(e: E) => fallback }
+}
+fn suspend[T](x: T) -> i64 with Ask {
+    let keep = make()
+    let a = Ask.ask(x)
+    keep.val[0] + a
+}
+fn stop[T](x: T) -> i64 with Fail {
+    let keep = make()
+    Fail.fail(x)
+}
+fn clock[T](x: T) -> T with Clock { Clock.sleep(2); x + Clock.now() }
+fn simulated[T](x: T) -> T { with sim(42) { clock(x) } }
+fn run[T](x: T) -> i64 {
+    let a = handle { suspend(x) } with { Ask.ask(y) => resume(y.val[0]) }
+    let b = handle { suspend(x) } with { Ask.ask(y) => y.val[0] }
+    let c = handle { stop(x) } with { Fail.fail(y) => y.val[0] }
+    a + b + c
+}
+fn main() {
+    for i in 0..5 {
+        let x = make()
+        assert(run(x) == 28, "ctl abort")
+        let r: Result[i64, Box[Vec[i64]]] = .Err(x)
+        assert(recover(r, 3) == 3, "throw")
+        assert(recover(Result[i64, str].Ok(7), 9) == 7, "ok")
+    }
+    assert(simulated(1) == 3, "sim")
+    println("unwind")
+}

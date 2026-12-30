@@ -1,0 +1,9 @@
+pub struct Box[T] { val: T }
+pub enum Option[T] { Some(T), None }
+fn hidden[T](v: T) -> Box[T] { Box { val: v } }
+pub fn wrap[T](v: T) -> Box[T] { hidden(v) }
+impl Box[X] {
+    fn private(self) -> X { self.val }
+    pub fn get(self) -> X { self.private() }
+    pub fn new(v: X) -> Box[X] { hidden(v) }
+}

@@ -1,0 +1,42 @@
+struct Pair[A, B] { a: A, b: B }
+enum Option[T] { None, Some(T) }
+struct Box[T] { val: T }
+struct Phantom[T] {}
+impl Box[X] {
+    fn new(x: X) -> Box[X] { Box { val: x } }
+    fn zip[Y](self, y: Y) -> Pair[X, Y] { pair(self.val, y) }
+}
+impl Box[T] { fn get(self) -> T { self.val } }
+impl Pair[X, Y] {
+    fn bump(self.{mut a}) { self.a += 1 }
+    fn read(self.{b}) -> ref Y { self.b }
+}
+struct Unit {}
+impl Unit { fn wrap[T](self, x: T) -> Box[T] { Box.new(x) } }
+fn id[T](x: T) -> T { x }
+fn pair[A, B](a: A, b: B) -> Pair[A, B] { Pair[A, B] { a: a, b: b } }
+fn first[T, U](xs: Vec[Pair[T, Option[U]]]) -> U {
+    match xs[0].b { Option[U].Some(x) => x, .None => panic("none") }
+}
+fn empty[T]() -> T { T.new() }
+fn main() {
+    var p = Box[i64].new(1).zip[str]("ok")
+    let r = p.read()
+    p.bump()
+    assert(p.a == 2 && r == "ok", "split")
+    let q = Box.new(id[i64](3)).zip(2.5)
+    assert(q.b == 2.5 && id(q.a) == 3, "zip")
+    let u = Unit {}
+    assert(u.wrap(4).get() == 4, "method")
+    var xs: Vec[Pair[i64, Option[str]]] = empty()
+    xs.push(pair(1, .Some("yes")))
+    xs.push(pair[i64, Option[str]](2, Option.None))
+    let v = first(xs)
+    assert(v == "yes", "nested")
+    let a = Option.Some(5)
+    match a { Option.Some(x) => assert(x == 5, "some"), Option.None => panic("none") }
+    let b: Option[i64] = .None
+    assert(b == Option[i64].None, "none")
+    let z = Phantom[str] {}
+    println("core")
+}

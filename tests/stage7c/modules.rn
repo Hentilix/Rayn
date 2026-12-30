@@ -1,0 +1,14 @@
+use mods.lib.{Box, Option, wrap}
+use mods.lib
+fn hidden(x: i64) -> i64 { 0 }
+fn main() {
+    let a: Box[i64] = wrap(7)
+    let b: lib.Box[str] = lib.wrap[str]("yes")
+    let opt = lib.Option[lib.Box[i64]].Some(lib.Box.new(3))
+    match opt {
+        Option.Some(x) => assert(x.get() == 3, "imported")
+        lib.Option[Box[i64]].None => panic("none")
+    }
+    assert(a.get() == 7 && b.get() == "yes", "private helper")
+    println("modules")
+}

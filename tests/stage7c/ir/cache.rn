@@ -1,0 +1,10 @@
+struct Box[T] { x: T }
+impl Box[X] { fn get(self) -> X { self.x } }
+fn wrap[T](x: T) -> Box[T] { Box { x: x } }
+fn main() {
+    let a = wrap(1)
+    let b: Box[i64] = wrap[i64](2)
+    let c = wrap(true)
+    assert(a.get() + b.get() == 3 && c.get(), "cached functions")
+    println("cache")
+}

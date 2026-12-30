@@ -1195,7 +1195,7 @@ pub fn lower_effects(mut p: Program) {
     var ctl = false
     for i in 0..count {
         let n = p.nodes[i]
-        if n.k == .Sim {
+        if n.k == .Sim && n.ty >= 0 {
             p.nodes[p.eff_clock].payload = true
             p.nodes[p.eff_random].payload = true
             if abi.random < 0 { abi.random = splitmix(mut p) }

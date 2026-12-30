@@ -1,0 +1,5 @@
+// E0305 soa struct cannot contain must field
+must struct File { fd: i64 }
+soa struct S[T] { v: T }
+fn f(x: S[File]) {}
+fn main() {}

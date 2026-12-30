@@ -1,0 +1,4 @@
+// E0403 provenance escape from block
+fn pick[T](a: ref T, b: ref T, first: bool) -> ref T of(a, b) { if first { a } else { b } }
+fn bad(x: i64) -> ref i64 { let y = 2; pick(x, y, true) }
+fn main() {}

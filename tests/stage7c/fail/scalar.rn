@@ -1,0 +1,2 @@
+// E0301 type 'i64' does not take type arguments
+fn main() { let x: i64[i64] = 0 }

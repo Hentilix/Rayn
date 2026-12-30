@@ -1,0 +1,4 @@
+// E0305 cannot store must in Vec
+must struct File { fd: i64 }
+struct Box[T] { val: T }
+fn main() { let v = Vec[Box[File]].new() }

@@ -1,0 +1,23 @@
+struct Tree[T] { val: T, children: Vec[Tree[T]] }
+enum Result[T, E] { Ok(T), Err(E) }
+struct Pair[A, B] { a: A, b: B }
+enum Option[T] { None, Some(T) }
+effect Read { sync get() -> i64 }
+fn unused[T]() { with sim(1) { Clock.now() } }
+fn main() {
+    let value = handle { Read.get() } with { Read.get() => 1 }
+    assert(value == 1, "unused sim template")
+    var tree = Tree[i64] { val: 1, children: Vec.new() }
+    tree.children.push(Tree[i64] { val: 2, children: Vec.new() })
+    let p = Pair[Tree[i64], bool] { a: tree, b: true }
+    let v = Result[i64, str].Ok(p.a.children[0].val)
+    let o = Option[Result[i64, str]].Some(v)
+    match o {
+        Option.Some(r) => match r {
+            Result[i64, str].Ok(x) => assert(x == 2, "tree")
+            .Err(e) => panic(e)
+        }
+        Option[Result[i64, str]].None => panic("empty")
+    }
+    println("explicit")
+}

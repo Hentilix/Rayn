@@ -1,0 +1,7 @@
+fn at[T](v: Vec[T], i: i64) -> T requires 0 <= i && i < v.len() { v[i] }
+fn index[T](v: Vec[T]) -> i64 requires v.len() > 0 ensures result == 0 { 0 }
+fn main() {
+    var v = Vec[str].new()
+    v.push("prove")
+    println(at(v, index(v)))
+}

@@ -40,3 +40,4 @@ jobs:
       - run: sh tests/stage6/test_slice6.sh
       - run: sh tests/stage7a/test_slice7a.sh
       - run: sh tests/stage7b/test_slice7b.sh
+      - run: sh tests/stage7c/test_slice7c.sh

@@ -1,0 +1,36 @@
+must struct File { fd: i64 }
+must struct Guard[T] { val: T }
+struct Box[T] { val: T }
+enum Option[T] { Some(T), None }
+impl Guard[T] { fn finish(take self) -> T { self.val } }
+impl File { fn close(take self) { assert(self.fd == 4, "close") } }
+impl Box[T] { fn consume(take self) { self.val.close() } }
+fn pick[T](a: ref T, b: ref T, first: bool) -> ref T of(a, b) { if first { a } else { b } }
+fn view[T](a: ref T) -> ref T { a }
+fn id[T](x: T) -> T { x }
+fn add[T](a: T, b: T) -> T { a + b }
+fn double[T](x: T) -> T { x + x }
+fn roundtrip[T](x: T) -> T { let b = Box { val: x }; b.val }
+fn read(r: ref i64) -> i64 { r }
+fn empty(r: ref Option[i64]) -> bool { r == .None }
+fn length(v: ref Vec[i64]) -> i64 { v.len() }
+fn boxed(b: ref Box[Option[i64]]) -> bool { empty(b.val) }
+fn main() {
+    let x = 2
+    let y = 3
+    let a = pick(x, y, false)
+    let b: ref i64 = id(view(x))
+    let c: ref i64 = id(id(view(y)))
+    assert(a == 3 && b == 2 && c == 3, "borrow")
+    assert(read(add(x, y)) == 5 && read(double(x)) == 4 && read(roundtrip(x)) == 2, "auto borrow")
+    assert(read(add({ x }, if true { y } else { x })) == 5, "block value")
+    assert(length(id(Vec.new())) == 0, "vector hint")
+    assert(empty(Option.None) && boxed(Box { val: Option.None }) && empty(id(Option.None)), "ref hint")
+    assert(empty(.None) && !empty(.Some(1)), "short variants")
+    let g = Guard { val: File { fd: 4 } }
+    let box = Box { val: g.finish() }
+    box.consume()
+    let o = Option.Some(File { fd: 4 })
+    match o { .Some(f) => f.close(), .None => {} }
+    println("borrow")
+}

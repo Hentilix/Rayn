@@ -1,0 +1,5 @@
+// E0305 generic instantiation depth limit exceeded
+struct Box[T] { val: T }
+struct Inf[T] { v: Vec[Inf[Box[T]]] }
+fn f(x: Inf[i64]) {}
+fn main() {}

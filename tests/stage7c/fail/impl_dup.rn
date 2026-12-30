@@ -1,0 +1,5 @@
+// E0303 duplicate method
+struct Box[T] { val: T }
+impl Box[X] { fn f() {} }
+impl Box[Y] { fn f() {} }
+fn main() {}

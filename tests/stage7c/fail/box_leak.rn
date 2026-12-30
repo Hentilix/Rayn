@@ -1,0 +1,4 @@
+// E0405 unconsumed must b
+must struct File { fd: i64 }
+struct Box[T] { val: T }
+fn main() { let b = Box { val: File { fd: 1 } } }

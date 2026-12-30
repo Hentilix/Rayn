@@ -1,0 +1,5 @@
+// E0402 target is borrowed by argument
+enum Option[T] { Some(T), None }
+fn main() { var o = Option.Some(Vec[i64].new())
+    let r = ref o
+    match r { .Some(v) => { o = .None; assert(v.len() == 0, "live") }, _ => {} } }

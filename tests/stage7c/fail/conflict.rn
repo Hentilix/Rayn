@@ -1,0 +1,3 @@
+// E0301 type mismatch: expected i64, got bool
+fn same[T](a: T, b: T) {}
+fn main() { same(1, true) }

@@ -1,0 +1,3 @@
+// E0602 precondition not proved
+fn at[T](v: Vec[T], i: i64) -> T requires 0 <= i && i < v.len() { v[i] }
+fn main() { at(Vec[str].new(), 0) }

@@ -1,0 +1,4 @@
+// E0301 wrong number of type arguments for 'map'
+struct Box[T] { x: T }
+impl Box[X] { fn map[Y](self, y: Y) -> Y { y } }
+fn main() { let b = Box { x: 1 }; b.map[i64, str](2) }

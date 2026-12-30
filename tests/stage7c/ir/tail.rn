@@ -1,0 +1,17 @@
+fn even[T](n: i64, x: T) -> bool {
+    if n == 0 { return true }
+    become odd(n - 1, x)
+}
+fn odd[T](n: i64, x: T) -> bool {
+    if n == 0 { return false }
+    become even[T](n - 1, x)
+}
+fn repeat[T](n: i64, x: T) -> T {
+    if n == 0 { return x }
+    become repeat(n - 1, x)
+}
+fn main() {
+    assert(even(100000, "x") && !odd(100000, "y"), "mutual")
+    assert(repeat(100000, 42) == 42, "self")
+    println("tail")
+}

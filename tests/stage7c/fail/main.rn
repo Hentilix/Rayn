@@ -1,0 +1,2 @@
+// E0301 main cannot be generic
+fn main[T]() {}

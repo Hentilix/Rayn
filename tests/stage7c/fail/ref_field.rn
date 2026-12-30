@@ -1,0 +1,4 @@
+// E0305 cannot store ref in struct or enum
+struct Box[T] { val: T }
+fn f(x: Box[ref i64]) {}
+fn main() {}

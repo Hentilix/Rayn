@@ -1,0 +1,4 @@
+// E0301 type 'B' does not take type arguments
+struct B {}
+impl B[T] {}
+fn main() {}

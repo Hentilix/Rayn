@@ -1,0 +1,4 @@
+// E0305 generic instantiation depth limit exceeded
+struct Box[T] { val: T }
+fn blow[T](n: i64, x: T) { blow(n + 1, Box { val: x }) }
+fn main() { blow(0, 1) }

@@ -1,0 +1,4 @@
+// E0405 discarded must payload
+must struct File { fd: i64 }
+enum Option[T] { Some(T), None }
+fn main() { let o = Option.Some(File { fd: 1 }); match o { .Some(_) => {}, .None => {} } }
