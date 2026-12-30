@@ -1,6 +1,7 @@
 use diag.{emit_cli_error, format_ok_json}
 use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
+use fmt.{run_fmt}
 use outline.{emit_outline}
 use test_runner.{TestOutcome, parse_seed, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
 use checker.{check_program}
@@ -16,6 +17,7 @@ fn usage(json: bool, cmd: str) -> i64 {
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
     eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
+    eprintln("       rayn fmt [--check | --write] [--format=text|json] <input.rn>")
     2
 }
 
@@ -277,7 +279,10 @@ fn main() -> i64 {
     if formats > 1 || (first != 0 && !run) { return usage(json, cmd) }
     if first == 0 { first = args_len() }
     let testing = cmd == "test"
-    if cmd != "build" && !testing && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
+    let formatting = cmd == "fmt"
+    var check_mode = false
+    var write_mode = false
+    if !formatting && cmd != "build" && !testing && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
     var path = ""
     var has_path = false
     var bin = ""
@@ -294,8 +299,12 @@ fn main() -> i64 {
     while arg < argc {
         let flag = args[arg]
         arg += 1
-        if flag == "--target" || (flag.len() >= 9 && flag.slice(0, 9) == "--target=") {
-            if target != "" || cmd == "outline" { return usage(json, cmd) }
+        if flag == "--check" || flag == "--write" {
+            if !formatting || check_mode || write_mode { return usage(json, cmd) }
+            check_mode = flag == "--check"
+            write_mode = flag == "--write"
+        } else if flag == "--target" || (flag.len() >= 9 && flag.slice(0, 9) == "--target=") {
+            if target != "" || cmd == "outline" || formatting { return usage(json, cmd) }
             if flag == "--target" {
                 if arg == argc { return usage(json, cmd) }
                 target = args[arg]
@@ -325,7 +334,7 @@ fn main() -> i64 {
             if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid seed '" + raw + "'", 2) }
             seed = parsed.value
         } else if flag == "--tier0" || flag == "--release" {
-            if tier != "" || cmd == "check" || cmd == "outline" { return usage(json, cmd) }
+            if tier != "" || cmd == "check" || cmd == "outline" || formatting { return usage(json, cmd) }
             tier = flag
         } else if flag == "" || flag.byte_at(0) != b'-' {
             if has_path { return usage(json, cmd) }
@@ -365,8 +374,15 @@ fn main() -> i64 {
     p.test_seed = seed
     if testing && format != "" { p.entry = -2 }
     p.stage = 2
-    if cmd == "outline" {
+    if formatting || cmd == "outline" {
+        // access() also fails on link loops. Diagnose those before the
+        // lexer would report a missing input.
+        if write_mode && !file_exists(path) && read_link(path) != "" { link_target(path, json, cmd) }
         parse_single_module(mut p, path)
+        if formatting {
+            let dest = if write_mode { link_target(path, json, cmd) } else { path }
+            return run_fmt(path, dest, check_mode, write_mode, json)
+        }
         println(emit_outline(mut p, json))
         return 0
     }

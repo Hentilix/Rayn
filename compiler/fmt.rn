@@ -1,0 +1,210 @@
+use lexer.{alpha, digit, oneof}
+use diag.{emit_cli_error, json_quote, push_json_str}
+
+fn continues(s: str) -> bool {
+    oneof(s, "+ - * / % == != < <= > >= && || & | ^ << >> = += -= *= /= %= -> => .. ..=")
+}
+
+fn word(c: u8) -> bool { alpha(c) || c == b'_' }
+
+fn space(c: u8) -> bool { c == b' ' || (c >= b'\t' && c <= b'\r') }
+
+// The parser has already checked the source. Keep the lexer's token
+// boundaries but retain the original spelling, including escape sequences.
+fn token_end(line: str, start: i64) -> i64 {
+    let c = line.byte_at(start)
+    let n = line.len()
+    var i = start + 1
+    if c == b'"' || (c == b'b' && i < n && line.byte_at(i) == b'\'') {
+        if c == b'b' { i += 1 }
+        let quote = line.byte_at(i - 1)
+        while line.byte_at(i) != quote {
+            if line.byte_at(i) == b'\\' { i += 1 }
+            i += 1
+        }
+        return i + 1
+    }
+    if digit(c) {
+        if !(c == b'0' && i < n && (line.byte_at(i) == b'x' || line.byte_at(i) == b'X')) {
+            while i < n && digit(line.byte_at(i)) { i += 1 }
+            if i + 1 < n && line.byte_at(i) == b'.' && digit(line.byte_at(i + 1)) {
+                i += 1
+                while i < n && digit(line.byte_at(i)) { i += 1 }
+            }
+            if i < n && (line.byte_at(i) == b'e' || line.byte_at(i) == b'E') {
+                i += 1
+                if i < n && (line.byte_at(i) == b'+' || line.byte_at(i) == b'-') { i += 1 }
+            }
+        }
+        while i < n && (alpha(line.byte_at(i)) || digit(line.byte_at(i))) { i += 1 }
+    } else if word(c) {
+        while i < n && (word(line.byte_at(i)) || digit(line.byte_at(i))) { i += 1 }
+    } else if i + 1 < n && line.slice(start, i + 2) == "..=" {
+        i += 2
+    } else if i < n && continues(line.slice(start, i + 1)) {
+        i += 1
+    }
+    i
+}
+
+fn scan(line: str, mut tokens: Vec[str]) -> str {
+    var i = 0
+    while i < line.len() {
+        if space(line.byte_at(i)) { i += 1; continue }
+        if i + 1 < line.len() && line.slice(i, i + 2) == "//" {
+            return line.slice(i, line.len())
+        }
+        let end = token_end(line, i)
+        tokens.push(line.slice(i, end))
+        i = end
+    }
+    ""
+}
+
+fn introduces(s: str) -> bool {
+    oneof(s, "if else while in match return throw become check requires ensures")
+}
+
+fn prefix_position(prev: str) -> bool {
+    oneof(prev, "( [ { , ; : ! ~") || continues(prev) || introduces(prev)
+}
+
+fn needs_space(prev: str, s: str, unary: bool, compact: bool) -> bool {
+    if prev == "(" || prev == "[" || prev == "." || oneof(s, ") ] , ; : ?") { return false }
+    if s == "}" { return prev != "{" && !compact }
+    if prev == "{" { return !compact }
+    if prev == "-" && s == "-" { return true }
+    if unary || oneof(prev, ".. ..=") || oneof(s, ".. ..=") { return false }
+    if s == "." {
+        if oneof(prev, ") ] } ?") { return false }
+        let identifier = word(prev.byte_at(0)) && prev.byte_at(prev.len() - 1) != b'\''
+        return !identifier || introduces(prev) || prev == "for"
+    }
+    if s == "(" || s == "[" {
+        return introduces(prev) || prev == "for" || continues(prev) || oneof(prev, ", ; :")
+    }
+    true
+}
+
+struct Delimiter { indent: i64, group: bool, compact: bool }
+
+struct Layout {
+    stack: Vec[Delimiter], depth: i64, groups: i64,
+    last: str, align_else: bool
+}
+
+fn closing(s: str) -> bool { s == "}" || s == ")" || s == "]" }
+
+impl Layout {
+    fn indentation(mut self, tokens: Vec[str]) -> i64 {
+        var level = self.depth
+        for i in 0..tokens.len() {
+            if !closing(tokens[i]) { break }
+            level -= self.stack[self.stack.len() - 1 - i].indent
+        }
+        if tokens.len() > 0 {
+            let first = tokens[0]
+            if continues(self.last) || first == "requires" || first == "ensures" ||
+                (first == "else" && !self.align_else) { level += 1 }
+        }
+        level
+    }
+
+    fn emit(mut self, mut out: Vec[u8], tokens: Vec[str]) {
+        let n = tokens.len()
+        if n == 0 { return }
+        var prev = ""
+        var unary = false
+        // Only the first still-open parenthesis or bracket on this line
+        // contributes indentation. A balanced pair frees that slot again.
+        var group_at = -1
+        for i in 0..n {
+            let s = tokens[i]
+            let size = self.stack.len()
+            let compact = size > 0 && self.stack[size - 1].compact
+            if i > 0 && needs_space(prev, s, unary, compact) { out.push(b' ') }
+            vec_push_str(mut out, s)
+            unary = s == "!" || s == "~"
+            if s == "-" {
+                if i == 0 { unary = self.groups == 0 || prefix_position(self.last) }
+                else { unary = prefix_position(prev) }
+            }
+            if s == "{" || s == "(" || s == "[" {
+                let group = s != "{"
+                var delta = 1
+                if group {
+                    if group_at < 0 { group_at = size } else { delta = 0 }
+                    self.groups += 1
+                }
+                self.stack.push(Delimiter { indent: delta, group: group, compact: s == "{" && prev == "." })
+                self.depth += delta
+            } else if closing(s) {
+                let top = self.stack[size - 1]
+                self.depth -= top.indent
+                if top.group { self.groups -= 1 }
+                self.stack.pop()
+                if size - 1 == group_at { group_at = -1 }
+            }
+            prev = s
+        }
+        self.last = prev
+        self.align_else = tokens[0] == "if" || tokens[0] == "else" || (n == 1 && prev == "}")
+    }
+}
+
+pub fn format_source(src: str) -> str {
+    var layout = Layout { stack: Vec.new(), depth: 0, groups: 0, last: "", align_else: false }
+    var out = Vec[u8].new()
+    var tokens = Vec[str].new()
+    var blank = false
+    var start = 0
+    for i in 0..=src.len() {
+        if i < src.len() && src.byte_at(i) != b'\n' { continue }
+        var end = i
+        while end > start && space(src.byte_at(end - 1)) { end -= 1 }
+        let line = src.slice(start, end)
+        start = i + 1
+        if line == "" { blank = out.len() > 0; continue }
+        if blank { out.push(b'\n'); blank = false }
+        tokens.clear()
+        let comment = scan(line, mut tokens)
+        let level = layout.indentation(tokens)
+        for j in 0..level { vec_push_str(mut out, "    ") }
+        layout.emit(mut out, tokens)
+        if comment != "" {
+            if tokens.len() > 0 { out.push(b' ') }
+            vec_push_str(mut out, comment)
+        }
+        out.push(b'\n')
+    }
+    str_from_bytes(out)
+}
+
+fn report(path: str, changed: bool, ok: bool, include: bool, formatted: str) {
+    var out = Vec[u8].new()
+    vec_push_str(mut out, "{\"version\":1,\"command\":\"fmt\",\"ok\":")
+    vec_push_str(mut out, if ok { "true" } else { "false" })
+    vec_push_str(mut out, ",\"file\":" + json_quote(path) + ",\"changed\":")
+    vec_push_str(mut out, if changed { "true" } else { "false" })
+    if include {
+        vec_push_str(mut out, ",\"formatted\":")
+        push_json_str(mut out, formatted)
+    }
+    vec_push_str(mut out, ",\"diagnostics\":[]}")
+    println(str_from_bytes(out))
+}
+
+pub fn run_fmt(path: str, write_target: str, check_mode: bool, write_mode: bool, json: bool) -> i64 {
+    let src = read_file(path)
+    let formatted = format_source(src)
+    let changed = src != formatted
+    if write_mode && changed && !write_file(write_target, formatted) {
+        return emit_cli_error(json, "fmt", "E0004", path, "cannot write " + path, 1)
+    }
+    let ok = !check_mode || !changed
+    let show = !check_mode && !write_mode
+    if json { report(path, changed, ok, show, formatted) }
+    else if show { print(formatted) }
+    else if !ok { eprintln(path + ": not formatted") }
+    if ok { 0 } else { 1 }
+}

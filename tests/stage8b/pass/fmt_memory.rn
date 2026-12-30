@@ -1,0 +1,31 @@
+// Exercise owned data in a handler and a simulated clock.
+soa   struct Row{x:i64,y:i64}
+trait Value{fn value(self)->i64}
+impl Value for Row{fn value(self)->i64{self.x+self.y}}
+fn sum[T:Value](rows:Vec[T])->i64{
+var n=0
+for row in rows{n+=row.value()}
+ n
+}
+enum Err{Empty(Vec[i64])}
+fn first(xs:Vec[i64])->i64 throws Err{
+check xs.len()>0 else throw .Empty(xs)
+xs[0]
+}
+fn main( ){
+var rows:Vec[soa Row]=Vec.new()
+var v=Vec[Row].new()
+for i in 0..4{
+let row=Row{x:i,y:i+1}
+rows.push(row);v.push(row)
+}
+let lanes=Simd[i64,4].load(rows.y,0) // four lanes
+assert(lanes.get(3)==4&&sum(v)==16,"rows")
+var xs=Vec[i64].new()
+xs.push(42)
+let a=handle{first(xs)?}with{throw(e:Err)=>0}
+xs.clear()
+let b=handle{first(xs)?}with{throw(e:Err)=> -1}
+with sim(42){Clock.sleep(1);assert(Clock.now()==1&&a+b==41,"sim")}
+println("fmt memory")
+}
