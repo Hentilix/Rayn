@@ -1,0 +1,2 @@
+// EXPECT_ERROR: invalid operator '==' for Simd[f64, 2]
+fn main() { let x = Simd[f64, 2].splat(1.0) == Simd[f64, 2].splat(1.0) }

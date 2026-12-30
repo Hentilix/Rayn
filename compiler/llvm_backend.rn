@@ -1,4 +1,4 @@
-use ast.{Program, Node, NodeKind}
+use ast.{Program, Node, NodeKind, precedence}
 
 struct Emitter {
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
@@ -79,6 +79,8 @@ fn wasm_pad(mut sig: Vec[str], mut slot: i64, ty: str, mut out: Vec[u8], suffix:
 
 fn is_sret(mut p: Program, t: i64) -> bool {
     let k = p.nodes[t].k
+    // Wasm would lower a 256-bit return through a temporary, losing return_call.
+    if p.wasm && k == .Simd && p.nodes[t].a == p.float64 && p.nodes[t].size == 32 { return true }
     t == p.string || k == .Vector || k == .SoaVec || k == .Struct || k == .Enum
 }
 
@@ -89,6 +91,7 @@ fn alignment(mut p: Program, t: i64) -> str {
 }
 
 fn reduction(mut p: Program, t: i64) -> str {
+    if p.nodes[t].a == p.float64 { return "@llvm.vector.reduce.fadd.v" + i64_to_str(p.nodes[t].index) + "f64" }
     "@llvm.vector.reduce.add.v" + i64_to_str(p.nodes[t].index) + p.nodes[p.nodes[t].a].ir
 }
 
@@ -393,6 +396,20 @@ impl Emitter {
     fn strargs(mut self, v: str) -> str {
         "ptr " + self.extract("%rn.str", v, 0) + ", i64 " + self.extract("%rn.str", v, 1)
     }
+    // Constant folding, SSE2 and Wasm can choose different NaN signs/payloads.
+    // Canonicalize arithmetic only. Bitcasts, abs and negation preserve payloads.
+    fn float_result(mut self, mut p: Program, t: i64, v: str) -> str {
+        let ty = p.nodes[t].ir
+        var mask = "i1"
+        var nan = "0x7FF8000000000000"
+        if t != p.float64 {
+            mask = "<" + i64_to_str(p.nodes[t].index) + " x i1>"
+            nan = self.splat(mut p, t, nan)
+        }
+        let unordered = self.ins("fcmp uno " + ty + " " + v + ", zeroinitializer")
+        self.ins("select " + mask + " " + unordered + ", " + ty + " " + nan + ", " + ty + " " + v)
+    }
+
     fn operation(mut self, mut p: Program, op: str, t: i64, a: str, b: str, proof: i64) -> str {
         if t == p.string {
             let args = self.strargs(a) + ", " + self.strargs(b)
@@ -410,6 +427,16 @@ impl Emitter {
             let left = self.extract(ty, a, 0)
             let right = self.extract(ty, b, 0)
             return self.ins(opcode(op, false) + " i64 " + left + ", " + right)
+        }
+        if p.floating(t) {
+            let code = match op {
+                "+" => "fadd", "-" => "fsub", "*" => "fmul", "/" => "fdiv",
+                "==" => "fcmp oeq", "!=" => "fcmp une", "<" => "fcmp olt", ">" => "fcmp ogt",
+                "<=" => "fcmp ole", ">=" => "fcmp oge", _ => panic("invalid float operator")
+            }
+            let v = self.ins(code + " " + ty + " " + a + ", " + b)
+            if precedence(op) == 3 { return v }
+            return self.float_result(mut p, t, v)
         }
         if op == "/" || op == "%" {
             if (proof & 2) == 0 {
@@ -602,7 +629,12 @@ impl Emitter {
         if s == "load" { return self.load(mut p, t, self.window(mut p, n, t)) }
         if s == "set" { self.indices(mut p, n.b) } else { v = self.generate(mut p, n.b) }
         if self.terminated { return "poison" }
-        if s == "sum" { return self.ins("call " + elem + " " + reduction(mut p, t) + "(" + ty.ir + " " + v + ")") }
+        if s == "sum" {
+            let init = if ty.a == p.float64 { "double 0x8000000000000000, " } else { "" }
+            let sum = self.ins("call " + elem + " " + reduction(mut p, t) + "(" + init + ty.ir + " " + v + ")")
+            if ty.a == p.float64 { return self.float_result(mut p, ty.a, sum) }
+            return sum
+        }
         if s == "store" {
             self.store(mut p, t, v, self.window(mut p, n, t))
             return "poison"
@@ -644,6 +676,21 @@ impl Emitter {
             if first.next >= 0 { b = self.generate(mut p, p.nodes[first.next].a) }
             if self.terminated { return "poison" }
             if first.writable { a = self.address(mut p, first.a) }
+        }
+        if s == "from_i64" { return self.ins("sitofp i64 " + a + " to double") }
+        if s == "from_u8" { return self.ins("uitofp i8 " + a + " to double") }
+        if s == "from_bits" { return self.ins("bitcast i64 " + a + " to double") }
+        if s == "to_bits" { return self.ins("bitcast double " + v + " to i64") }
+        if s == "abs" { return self.ins("call double @llvm.fabs.f64(double " + v + ")") }
+        if s == "sqrt" {
+            let root = self.ins("call double @llvm.sqrt.f64(double " + v + ")")
+            return self.float_result(mut p, p.float64, root)
+        }
+        if s == "truncate" && f.owner == p.integer {
+            let lo = self.ins("fcmp oge double " + a + ", 0xC3E0000000000000")
+            let hi = self.ins("fcmp olt double " + a + ", 0x43E0000000000000")
+            self.guard(self.ins("and i1 " + lo + ", " + hi), "float to int overflow")
+            return self.ins("fptosi double " + a + " to i64")
         }
         if s == "from" { return self.ins("zext i8 " + a + " to i64") }
         if s == "truncate" { return self.ins("trunc i64 " + a + " to i8") }
@@ -949,6 +996,7 @@ impl Emitter {
             .Unary => {
                 let v = self.generate(mut p, n.a)
                 if self.terminated { return "poison" }
+                if p.floating(t) { return self.ins("fneg " + p.nodes[t].ir + " " + v) }
                 if p.nodes[t].k == .Simd {
                     if n.s == "-" { return self.ins("sub " + p.nodes[t].ir + " zeroinitializer, " + v) }
                     return self.ins("xor " + p.nodes[t].ir + " " + v + ", " + self.splat(mut p, t, "-1"))
@@ -1105,9 +1153,13 @@ impl Emitter {
             }
             vec_push_str(mut self.out, " }\n")
         }
+        let float_ops = p.nodes[p.float64].state
+        if (float_ops & 1) != 0 { vec_push_str(mut self.out, "declare double @llvm.fabs.f64(double)\n") }
+        if (float_ops & 2) != 0 { vec_push_str(mut self.out, "declare double @llvm.sqrt.f64(double)\n") }
         for t in p.simds {
             let ty = p.nodes[t]
-            vec_push_str(mut self.out, "declare " + p.nodes[ty.a].ir + " " + reduction(mut p, t) + "(" + ty.ir + ")\n")
+            let init = if ty.a == p.float64 { "double, " } else { "" }
+            vec_push_str(mut self.out, "declare " + p.nodes[ty.a].ir + " " + reduction(mut p, t) + "(" + init + ty.ir + ")\n")
         }
         if p.soa_vecs.len() > 0 { vec_push_str(mut self.out, "declare ptr @rn_soa_col(ptr, i64, i64, i64)\n") }
         for t in p.soa_vecs {

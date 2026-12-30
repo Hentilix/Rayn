@@ -1,0 +1,3 @@
+// EXPECT_ERROR: impure expression in contract: i64.truncate
+fn f(x: f64) requires i64.truncate(x) > 0 {}
+fn main() {}

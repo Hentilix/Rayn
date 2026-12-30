@@ -1,0 +1,52 @@
+struct Pair { x: f64, y: f64 }
+impl Pair {
+    fn add(self.{mut x}, a: f64) { self.x += a }
+    fn read(self.{y}) -> ref f64 { self.y }
+}
+fn square(x: ref f64) -> f64 { x * x }
+
+enum Error { Negative(f64) }
+fn positive(x: f64) -> f64 throws Error {
+    if x < 0.0 { throw .Negative(x) }
+    x
+}
+fn fail(x: f64) throws f64 { throw x }
+effect Step { sync inc(x: f64) -> f64; ctl ask(x: f64) -> f64 }
+fn apply(x: f64) -> f64 with Step {
+    let v = Simd[f64, 2].splat(Step.inc(x))
+    v.sum() + Step.ask(x)
+}
+
+fn go(n: i64, x: f64, v: Simd[f64, 4]) -> Simd[f64, 4] {
+    if n == 0 { return v }
+    become back(n - 1, v + Simd[f64, 4].splat(x), x)
+}
+fn back(n: i64, v: Simd[f64, 4], x: f64) -> Simd[f64, 4] {
+    become go(n, x, v)
+}
+
+fn main() {
+    var p = Pair { x: 1.0, y: 3.0 }
+    let y = p.read()
+    p.add(2.0)
+    assert(square(y) == 9.0 && p.x == 3.0, "split")
+    let r = handle { positive(-p.x)? } with {
+        throw(e) => match e { .Negative(v) => -v }
+    }
+    let caught = handle { fail(r)?; 0.0 } with { throw(e: f64) => e }
+    let a = handle { apply(caught) } with {
+        Step.inc(x) => x + 1.0
+        Step.ask(x) => resume(x * 2.0)
+    }
+    assert(a == 14.0, "effects")
+    var dst = Vec[f64].new()
+    for i in 0..4 { dst.push(f64.from_i64(i)) }
+    var v = Simd[f64, 2].load(ref dst, 1)
+    v.set(0, a)
+    let b = Simd[f64, 2].splat(2.0)
+    let c = -((v - b) * b / b + b)
+    c.store(mut dst, 1)
+    assert(dst[1] == -14.0 && c.get(1) == -2.0 && c.sum() == -16.0, "vec")
+    let s = go(100000, 0.5, Simd[f64, 4].splat(1.0))
+    println(i64_to_str(s.sum().to_bits()))
+}

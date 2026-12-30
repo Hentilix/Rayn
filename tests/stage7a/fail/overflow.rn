@@ -1,0 +1,2 @@
+// EXPECT_ERROR: invalid f64 literal
+fn main() { let x = 1e309 }

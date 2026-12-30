@@ -1,0 +1,2 @@
+// EXPECT_ERROR: invalid main return type: expected void or i64, got f64
+fn main() -> f64 { 0.0 }

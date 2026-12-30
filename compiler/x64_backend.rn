@@ -1,4 +1,4 @@
-use ast.{Program, Node, NodeKind}
+use ast.{Program, Node, NodeKind, precedence}
 
 struct Fixup { at: i64, target: i64 }
 
@@ -292,9 +292,54 @@ impl Emitter {
         self.byte(0x80 + reg * 8 + base)
         self.word(off)
     }
-    fn packed(mut self, op: str, byte: bool, size: i64, a: i64, b: i64) -> i64 {
+    fn sd(mut self, store: bool, reg: i64, base: i64, off: i64) {
+        self.three(0xf2, 0x0f, if store { 0x11 } else { 0x10 })
+        self.byte(0x80 + reg * 8 + base)
+        self.word(off)
+    }
+    fn save_sd(mut self) -> i64 {
+        // Canonical arithmetic NaN, matching the LLVM emitter.
+        let ordered = self.label()
+        self.three(0x66, 0x0f, 0x2e)
+        self.byte(0xc0)
+        self.jcc(11, ordered)
+        self.float_const(0, 0x7ff8000000000000)
+        self.bind(ordered)
+        let dest = self.slot(8)
+        self.sd(true, 0, 5, dest)
+        dest
+    }
+    fn float_const(mut self, reg: i64, bits: i64) {
+        self.imm(0, bits)
+        self.three(0x66, 0x48, 0x0f)
+        self.two(0x6e, 0xc0 + reg * 8)
+    }
+    fn float_op(mut self, op: str, a: i64, b: i64) -> i64 {
+        self.sd(false, 0, 5, a)
+        self.sd(false, 1, 5, b)
+        if precedence(op) != 3 {
+            self.three(0xf2, 0x0f, float_opcode(op))
+            self.byte(0xc1)
+            return self.save_sd()
+        }
+        // Unordered sets ZF, PF and CF. Reverse < and <= to use above/above-equal.
+        self.three(0x66, 0x0f, 0x2e)
+        self.byte(if op == "<" || op == "<=" { 0xc8 } else { 0xc1 })
+        if op == "==" || op == "!=" {
+            let eq = op == "=="
+            self.three(0x0f, if eq { 0x94 } else { 0x95 }, 0xc0)
+            self.three(0x0f, if eq { 0x9b } else { 0x9a }, 0xc1)
+            self.two(if eq { 0x20 } else { 0x08 }, 0xc8)
+            self.extend()
+        } else { self.setcc(if op == ">" || op == "<" { 7 } else { 3 }) }
+        self.save()
+    }
+    fn packed(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64) -> i64 {
+        let size = p.nodes[t].size
+        let byte = p.nodes[t].a == p.byte
+        let floating = p.nodes[t].a == p.float64
         let dest = self.slot(size)
-        if op == "*" {
+        if op == "*" && !floating {
             let stride = if byte { 1 } else { 8 }
             for lane in 0..(size / stride) {
                 let i = lane * stride
@@ -306,12 +351,12 @@ impl Emitter {
             }
             return dest
         }
-        let opcode = match op {
+        let opcode = if floating { float_opcode(op) } else { match op {
             "+" => if byte { 0xfc } else { 0xd4 }
             "-" => if byte { 0xf8 } else { 0xfb }
             "&" => 0xdb, "|" => 0xeb, "^" => 0xef, "~" => 0xef,
             _ => panic("invalid packed operation")
-        }
+        } }
         for half in 0..(size / 16) {
             let i = half * 16
             if a == 0 { self.two(0x66, 0x0f); self.two(0xef, 0xc0) }
@@ -320,12 +365,23 @@ impl Emitter {
             else { self.xmm(false, 1, 5, b + i) }
             self.three(0x66, 0x0f, opcode)
             self.byte(0xc1)
-            self.xmm(true, 0, 5, dest + i)
+            if floating {
+                // Select the canonical NaN independently in each unordered lane.
+                self.two(0x66, 0x0f); self.two(0x28, 0xc8) // movapd xmm1, xmm0
+                self.two(0x66, 0x0f); self.three(0xc2, 0xc8, 3) // cmpunordpd
+                self.float_const(2, 0x7ff8000000000000)
+                self.two(0x66, 0x0f); self.two(0x14, 0xd2) // unpcklpd xmm2, xmm2
+                self.two(0x66, 0x0f); self.two(0x54, 0xd1) // andpd xmm2, xmm1
+                self.two(0x66, 0x0f); self.two(0x55, 0xc8) // andnpd xmm1, xmm0
+                self.two(0x66, 0x0f); self.two(0x56, 0xca) // orpd xmm1, xmm2
+            }
+            self.xmm(true, if floating { 1 } else { 0 }, 5, dest + i)
         }
         dest
     }
     fn operation(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64, proof: i64) -> i64 {
-        if p.nodes[t].k == .Simd { return self.packed(op, p.nodes[t].a == p.byte, p.nodes[t].size, a, b) }
+        if t == p.float64 { return self.float_op(op, a, b) }
+        if p.nodes[t].k == .Simd { return self.packed(mut p, op, t, a, b) }
         if t == p.string {
             self.strargs(a, 0)
             self.strargs(b, 2)
@@ -533,7 +589,7 @@ impl Emitter {
     }
     fn read(mut self, mut p: Program, t: i64) -> i64 {
         if !aggregate(mut p, t) {
-            self.mem(if t == p.integer || t == p.raw_ptr || p.nodes[t].k == .Ref { 0x8b } else { 0xb6 }, 0, 0, 0)
+            self.mem(if t == p.integer || t == p.float64 || t == p.raw_ptr || p.nodes[t].k == .Ref { 0x8b } else { 0xb6 }, 0, 0, 0)
             return self.save()
         }
         let dest = self.slot(p.nodes[t].size)
@@ -832,6 +888,15 @@ impl Emitter {
         if s == "set" { self.indices(mut p, n.b) } else { v = self.generate(mut p, n.b) }
         if self.terminated { return 0 }
         if s == "store" { return self.window(mut p, n, t, v, true) }
+        if s == "sum" && ty.a == p.float64 {
+            self.float_const(0, -9223372036854775808)
+            for i in 0..ty.index {
+                self.sd(false, 1, 5, v + stride * i)
+                self.three(0xf2, 0x0f, 0x58)
+                self.byte(0xc1)
+            }
+            return self.save_sd()
+        }
         if s == "sum" {
             self.two(0x31, 0xc0)
             for i in 0..ty.index {
@@ -888,6 +953,42 @@ impl Emitter {
                 self.address(mut p, arg.a)
                 a = self.save()
             }
+        }
+        if s == "from_bits" { return a }
+        if s == "to_bits" { return v }
+        if s == "from_i64" || s == "from_u8" {
+            self.load(0, a)
+            self.three(0xf2, 0x48, 0x0f)
+            self.two(0x2a, 0xc0)
+            let dest = self.slot(8)
+            self.sd(true, 0, 5, dest)
+            return dest
+        }
+        if s == "abs" {
+            self.load(0, v)
+            self.imm(1, 9223372036854775807)
+            self.three(0x48, 0x21, 0xc8)
+            return self.save()
+        }
+        if s == "sqrt" {
+            self.sd(false, 0, 5, v)
+            self.three(0xf2, 0x0f, 0x51)
+            self.byte(0xc0)
+            return self.save_sd()
+        }
+        if s == "truncate" && f.owner == p.integer {
+            self.sd(false, 0, 5, a)
+            self.float_const(1, -4332462841530417152)
+            self.three(0x66, 0x0f, 0x2e)
+            self.byte(0xc1)
+            self.guard(3, "float to int overflow")
+            self.float_const(1, 4890909195324358656)
+            self.three(0x66, 0x0f, 0x2e)
+            self.byte(0xc8)
+            self.guard(7, "float to int overflow")
+            self.three(0xf2, 0x48, 0x0f)
+            self.two(0x2c, 0xc0)
+            return self.save()
         }
         if s == "from" { return a }
         if s == "truncate" {
@@ -1236,6 +1337,10 @@ impl Emitter {
             self.store(0, dest + 8)
             return dest
         }
+        if n.ty == p.float64 {
+            self.imm(0, n.index)
+            return self.save()
+        }
         var value = 0
         if n.ty == p.boolean {
             if n.ir == "true" { value = 1 }
@@ -1317,10 +1422,19 @@ impl Emitter {
                 }
                 let v = self.generate(mut p, n.a)
                 if self.terminated { return 0 }
+                if p.floating(t) {
+                    let dest = self.slot(p.nodes[t].size)
+                    self.imm(1, -9223372036854775808)
+                    for i in 0..(p.nodes[t].size / 8) {
+                        self.load(0, v + i * 8)
+                        self.three(0x48, 0x31, 0xc8)
+                        self.store(0, dest + i * 8)
+                    }
+                    return dest
+                }
                 if p.nodes[t].k == .Simd {
-                    let byte = p.nodes[t].a == p.byte
-                    if n.s == "-" { return self.packed("-", byte, p.nodes[t].size, 0, v) }
-                    return self.packed("~", byte, p.nodes[t].size, v, 0)
+                    if n.s == "-" { return self.packed(mut p, "-", t, 0, v) }
+                    return self.packed(mut p, "~", t, v, 0)
                 }
                 self.load(0, v)
                 if n.s == "!" { self.three(0x83, 0xf0, 1) }
@@ -1422,13 +1536,20 @@ impl Emitter {
 }
 
 fn aggregate(mut p: Program, t: i64) -> bool {
-    t != p.integer && t != p.byte && t != p.boolean && t != p.unit && t != p.never && t != p.raw_ptr && p.nodes[t].k != .Ref
+    t != p.integer && t != p.float64 && t != p.byte && t != p.boolean && t != p.unit && t != p.never && t != p.raw_ptr && p.nodes[t].k != .Ref
 }
 
 fn argreg(k: i64) -> i64 {
     match k {
         0 => 7, 1 => 6, 2 => 2, 3 => 1, 4 => 8, 5 => 9,
         _ => panic("invalid argument register")
+    }
+}
+
+fn float_opcode(op: str) -> i64 {
+    match op {
+        "+" => 0x58, "-" => 0x5c, "*" => 0x59, "/" => 0x5e,
+        _ => panic("invalid float operation")
     }
 }
 

@@ -1,0 +1,2 @@
+// EXPECT_ERROR: invalid compound assignment
+fn main() { var x = Simd[f64, 2].splat(1.0); x %= x }

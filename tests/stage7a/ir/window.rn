@@ -1,0 +1,44 @@
+soa struct ParticleF { x: f64, y: f64, vx: f64, vy: f64 }
+
+fn advance(mut ps: Vec[soa ParticleF]) -> f64 {
+    var total = 0.0
+    var i = 0
+    while i + 4 <= ps.len() {
+        var x = Simd[f64, 4].load(ps.x, i)
+        let y = Simd[f64, 4].load(ps.y, i)
+        x += y
+        x -= Simd[f64, 4].load(ps.vx, i)
+        x *= y
+        x /= Simd[f64, 4].load(ps.vy, i)
+        let v = -x
+        v.store(mut ps.x, i)
+        total += Simd[f64, 4].load(ps.x, i).sum()
+        i += 4
+    }
+    (-total).sqrt()
+}
+
+fn pairs(mut xs: Vec[f64]) -> f64 {
+    var total = 0.0
+    var i = 0
+    while i + 2 <= xs.len() {
+        let v = -Simd[f64, 2].load(xs, i)
+        v.store(mut xs, i)
+        total += Simd[f64, 2].load(xs, i).sum()
+        i += 2
+    }
+    total
+}
+
+fn main() {
+    var xs = Vec[f64].new()
+    for i in 0..5 { xs.push(f64.from_i64(i)) }
+    println(i64_to_str(pairs(mut xs).to_bits()))
+    var ps: Vec[soa ParticleF] = Vec.new()
+    for i in 0..=7 {
+        ps.push(ParticleF { x: f64.from_i64(i), y: 2.0, vx: 1.0, vy: 2.0 })
+    }
+    println(i64_to_str(advance(mut ps).to_bits()))
+    println(i64_to_str(Simd[f64, 4].splat(-0.0).sum().to_bits()))
+    println(i64_to_str(Simd[f64, 4].new(1e20, 1.0, -1e20, 3.0).sum().to_bits()))
+}

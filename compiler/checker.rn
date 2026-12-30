@@ -1,3 +1,4 @@
+use lexer.{digit}
 use diag.{diagnostic}
 use ast.{Program, NodeKind, precedence}
 
@@ -64,8 +65,8 @@ fn soa_col(mut p: Program, t: i64, field: i64) -> i64 {
 }
 
 fn simd_type(mut p: Program, x: i64, elem: i64, lanes: i64) -> i64 {
-    if elem != p.integer && elem != p.byte { panic(p.error(x, "unsupported Simd element type")) }
-    if (elem == p.integer && lanes != 2 && lanes != 4) || (elem == p.byte && lanes != 16 && lanes != 32) {
+    if elem != p.integer && elem != p.float64 && elem != p.byte { panic(p.error(x, "unsupported Simd element type")) }
+    if (elem != p.byte && lanes != 2 && lanes != 4) || (elem == p.byte && lanes != 16 && lanes != 32) {
         panic(p.error(x, "unsupported Simd lane count"))
     }
     for t in p.simds {
@@ -148,15 +149,15 @@ fn resolve(mut p: Program, ref: i64) -> i64 {
         if p.nodes[elem].is_must { panic(p.error(ref, "cannot store must in Vec")) }
         t = if n.is_soa { soa_vector(mut p, ref, elem) } else { vector(mut p, elem) }
     } else if n.s == "Simd" && n.b >= 0 {
-        literal(mut p, n.c)
+        if literal(mut p, n.c) != p.integer { panic(p.error(ref, "unsupported Simd lane count")) }
         t = simd_type(mut p, ref, resolve(mut p, n.b), p.nodes[n.c].index)
     } else {
         t = match n.s {
-            "i64" => p.integer, "u8" => p.byte, "str" => p.string, "bool" => p.boolean,
+            "i64" => p.integer, "f64" => p.float64, "u8" => p.byte, "str" => p.string, "bool" => p.boolean,
             _ => global(mut p, n.file, n.s)
         }
     }
-    if !aggregate(mut p, t) && t != p.integer && t != p.byte && t != p.boolean &&
+    if !aggregate(mut p, t) && t != p.integer && t != p.float64 && t != p.byte && t != p.boolean &&
         t != p.string && (t < 0 || (p.nodes[t].k != .Vector && p.nodes[t].k != .SoaVec && p.nodes[t].k != .Simd && p.nodes[t].k != .Ref)) {
         panic(p.error(ref, "unknown type '" + n.s + "'"))
     }
@@ -421,6 +422,7 @@ fn signature(mut p: Program, f: i64, owner: i64) {
 
 fn declare(mut p: Program) {
     p.integer = scalar(mut p, .Int, "i64", "i64", 8)
+    p.float64 = scalar(mut p, .Float, "f64", "double", 8)
     p.byte = scalar(mut p, .Byte, "u8", "i8", 1)
     p.boolean = scalar(mut p, .Bool, "bool", "i1", 1)
     p.string = scalar(mut p, .Str, "str", "%rn.str", 16)
@@ -479,6 +481,9 @@ fn declare(mut p: Program) {
         }
     }
     let f = global(mut p, 0, "main")
+    if f >= 0 && p.nodes[f].k == .Fn && p.nodes[f].ty == p.float64 {
+        panic(p.error(f, "invalid main return type: expected void or i64, got f64"))
+    }
     if f < 0 || p.nodes[f].file != 0 || p.nodes[f].k != .Fn || p.nodes[f].list >= 0 ||
         (p.nodes[f].ty != p.unit && p.nodes[f].ty != p.integer) {
         panic(p.error_at(p.modules[0].path, 1, 1, "expected fn main() or fn main() -> i64"))
@@ -542,6 +547,13 @@ fn primitives(mut p: Program) {
     builtin(mut p, -1, "exit", p.never, p.integer, -1, false)
     builtin(mut p, -1, "assert", p.unit, p.boolean, p.string, false)
     builtin(mut p, p.integer, "from", p.integer, p.byte, -1, false)
+    builtin(mut p, p.float64, "from_i64", p.float64, p.integer, -1, false)
+    builtin(mut p, p.float64, "from_u8", p.float64, p.byte, -1, false)
+    builtin(mut p, p.float64, "from_bits", p.float64, p.integer, -1, false)
+    builtin(mut p, p.integer, "truncate", p.integer, p.float64, -1, false)
+    builtin(mut p, p.float64, "to_bits", p.integer, -1, -1, false)
+    builtin(mut p, p.float64, "abs", p.float64, -1, -1, false)
+    builtin(mut p, p.float64, "sqrt", p.float64, -1, -1, false)
     builtin(mut p, p.byte, "truncate", p.byte, p.integer, -1, false)
     builtin(mut p, p.string, "len", p.integer, -1, -1, false)
     builtin(mut p, p.string, "byte_at", p.byte, p.integer, -1, false)
@@ -659,6 +671,130 @@ fn unit_variant(mut p: Program, sym: i64) -> bool {
     sym >= 0 && p.nodes[sym].k == .Variant && p.nodes[sym].list < 0
 }
 
+// Little-endian base 10^9 limbs. Keep zero as a single limb.
+fn twice(mut a: Vec[i64]) {
+    var carry = 0
+    for i in 0..a.len() {
+        let v = 2 * a[i] + carry
+        a[i] = v % 1000000000
+        carry = v / 1000000000
+    }
+    if carry != 0 { a.push(carry) }
+}
+
+fn limb_compare(mut a: Vec[i64], mut b: Vec[i64]) -> i64 {
+    if a.len() != b.len() { return a.len() - b.len() }
+    var i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] - b[i] }
+    }
+    0
+}
+
+fn subtract_limbs(mut a: Vec[i64], mut b: Vec[i64]) {
+    var borrow = 0
+    for i in 0..a.len() {
+        var v = a[i] - borrow
+        if i < b.len() { v -= b[i] }
+        borrow = 0
+        if v < 0 { v += 1000000000; borrow = 1 }
+        a[i] = v
+    }
+    while a.len() > 1 && a[a.len() - 1] == 0 { a.pop() }
+}
+
+// Normalize the exact ratio, then extract bits down to the subnormal floor.
+// The doubled remainder decides rounding, including carries into the exponent.
+fn binary64(mut a: Vec[i64], mut b: Vec[i64]) -> i64 {
+    var e = 0
+    while limb_compare(mut a, mut b) >= 0 { twice(mut b); e += 1 }
+    while limb_compare(mut a, mut b) < 0 { twice(mut a); e -= 1 }
+    if e > 1023 { return -1 }
+    if e < -1075 { return 0 }
+    var bits = 0
+    var pos = e
+    while pos >= e - 52 && pos >= -1074 {
+        bits *= 2
+        if limb_compare(mut a, mut b) >= 0 {
+            subtract_limbs(mut a, mut b)
+            bits += 1
+        }
+        twice(mut a)
+        pos -= 1
+    }
+    let mid = limb_compare(mut a, mut b)
+    if mid > 0 || (mid == 0 && (bits & 1) != 0) { bits += 1 }
+    if e >= -1022 { bits += (e + 1022) << 52 }
+    if bits >= 0x7ff0000000000000 { return -1 }
+    bits
+}
+
+// The lexer supplies an unsigned mantissa starting with a digit. Validate
+// the entire suffix even for zero or exponents outside binary64's range.
+fn parse_f64_bits(s: str) -> i64 {
+    var digits = Vec[i64].new()
+    var scale = 0
+    var frac = false
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == b'e' || c == b'E' { break }
+        if c == b'.' && !frac {
+            frac = true
+        } else {
+            if !digit(c) { return -1 }
+            if frac { scale -= 1 }
+            if digits.len() > 0 || c != b'0' { digits.push(i64.from(c) - 48) }
+        }
+        i += 1
+    }
+    if i < s.len() {
+        i += 1
+        var sign = 1
+        if i < s.len() && (s.byte_at(i) == b'+' || s.byte_at(i) == b'-') {
+            if s.byte_at(i) == b'-' { sign = -1 }
+            i += 1
+        }
+        if i == s.len() { return -1 }
+        var exp = 0
+        while i < s.len() {
+            let c = s.byte_at(i)
+            if !digit(c) { return -1 }
+            if exp <= s.len() + 324 { exp = exp * 10 + i64.from(c) - 48 }
+            i += 1
+        }
+        scale += sign * exp
+    }
+    if digits.len() == 0 || digits.len() + scale < -323 { return 0 }
+    if digits.len() + scale > 309 { return -1 }
+    while digits[digits.len() - 1] == 0 { digits.pop(); scale += 1 }
+    var a = Vec[i64].new()
+    var b = Vec[i64].new()
+    while scale > 0 { digits.push(0); scale -= 1 }
+    while digits.len() > 0 {
+        var limb = 0
+        var power = 1
+        while digits.len() > 0 && power < 1000000000 {
+            limb += digits.pop() * power
+            power *= 10
+        }
+        a.push(limb)
+    }
+    while scale <= -9 { b.push(0); scale += 9 }
+    var top = 1
+    while scale < 0 { top *= 10; scale += 1 }
+    b.push(top)
+    binary64(mut a, mut b)
+}
+
+fn hex16(bits: i64) -> str {
+    let hex = "0123456789ABCDEF"
+    var bytes = Vec[u8].new()
+    for i in 0..16 { bytes.push(hex.byte_at((bits >> (60 - 4 * i)) & 15)) }
+    str_from_bytes(bytes)
+}
+
 fn literal(mut p: Program, x: i64) -> i64 {
     let s = p.nodes[x].s
     if s == "\"" { return p.string }
@@ -670,7 +806,19 @@ fn literal(mut p: Program, x: i64) -> i64 {
         p.nodes[x].ir = s
         return p.boolean
     }
-    let hex = s.len() >= 2 && s.slice(0, 2) == "0x"
+    let hex = s.len() >= 2 && (s.slice(0, 2) == "0x" || s.slice(0, 2) == "0X")
+    if !hex {
+        for i in 0..s.len() {
+            let c = s.byte_at(i)
+            if c == b'.' || c == b'e' || c == b'E' {
+                let bits = parse_f64_bits(s)
+                if bits < 0 { panic(p.error(x, "invalid f64 literal")) }
+                p.nodes[x].index = bits
+                p.nodes[x].ir = "0x" + hex16(bits)
+                return p.float64
+            }
+        }
+    }
     let radix = if hex { 16 } else { 10 }
     let start = if hex { 2 } else { 0 }
     if start == s.len() { panic(p.error(x, "invalid i64 literal")) }
@@ -731,6 +879,7 @@ impl Checker {
                 if want < 0 || (p.nodes[want].k != .Vector && p.nodes[want].k != .SoaVec) { panic(p.error(x, "expected Vec type")) }
                 return want
             }
+            if n.s == "f64" { return p.float64 }
             if n.s == "i64" { return p.integer }
             if n.s == "u8" { return p.byte }
             return global(mut p, n.file, n.s)
@@ -1008,7 +1157,7 @@ impl Checker {
             if f < 0 { f = primitive(mut p, -1, s) }
         } else if callee.k == .Dot {
             let left = callee.a
-            let static = s == "from" || s == "truncate" || s == "new"
+            let static = s == "from_i64" || s == "from_u8" || s == "from_bits" || s == "from" || s == "truncate" || s == "new"
             if left < 0 { f = variant(mut p, n.a, want) }
             else {
                 var t = self.prefix(mut p, left, want)
@@ -1041,8 +1190,15 @@ impl Checker {
             }
             if fn_node.ty != p.nodes[self.current].ty { panic(p.error(tail_site, "become return type mismatch")) }
         }
-        if self.contract && (fn_node.k != .Builtin || (s != "len" && s != "from" && s != "truncate")) {
+        if self.contract && (fn_node.k != .Builtin || (s != "len" && s != "from" && !(s == "truncate" && fn_node.owner == p.byte))) {
+            if fn_node.k == .Builtin && (fn_node.owner == p.float64 || (s == "truncate" && fn_node.owner == p.integer)) {
+                panic(p.error(x, "impure expression in contract: " + p.nodes[fn_node.owner].s + "." + s))
+            }
             panic(p.error(x, "impure expression in contract"))
+        }
+        if fn_node.owner == p.float64 {
+            if s == "abs" { p.nodes[p.float64].state = p.nodes[p.float64].state | 1 }
+            if s == "sqrt" { p.nodes[p.float64].state = p.nodes[p.float64].state | 2 }
         }
         if fn_node.k == .EffectOp {
             self.require_effect(mut p, x, fn_node.owner, 1 << (fn_node.eff_kind - 1), f)
@@ -1147,6 +1303,14 @@ impl Checker {
         }
         let t = unify(mut p, x, a, b)
         if t == p.never { return t }
+        if p.floating(t) {
+            if !(n.s == "+" || n.s == "-" || n.s == "*" || n.s == "/" || (t == p.float64 && cmp)) {
+                panic(p.error(x, "invalid operator '" + n.s + "' for " + p.nodes[t].s))
+            }
+            if a == p.never || b == p.never { return p.never }
+            if cmp { return p.boolean }
+            return t
+        }
         let tag_only = p.nodes[t].k == .Enum && (!p.nodes[t].payload ||
             unit_variant(mut p, p.nodes[n.a].sym) || unit_variant(mut p, p.nodes[n.b].sym))
         if p.nodes[t].k == .Simd && (n.s == "+" || n.s == "-" || n.s == "*" || n.s == "&" || n.s == "|" || n.s == "^") {
@@ -1402,6 +1566,10 @@ impl Checker {
                     return p.integer
                 }
                 let t = deref(mut p, a, self.value(mut p, a, -1))
+                if p.floating(t) {
+                    if n.s == "-" { return t }
+                    panic(p.error(x, "invalid operator '" + n.s + "' for " + p.nodes[t].s))
+                }
                 if t != p.never && !numeric(mut p, t) && p.nodes[t].k != .Simd { panic(p.error(x, "expected integer")) }
                 t
             }
@@ -1418,7 +1586,8 @@ impl Checker {
                 self.record_write(mut p, target)
                 let rhs = self.value(mut p, b, t)
                 if n.s != "=" && !numeric(mut p, t) && !(t == p.string && n.s == "+=") &&
-                    !(p.nodes[t].k == .Simd && (n.s == "+=" || n.s == "-=" || n.s == "*=")) {
+                    !(p.floating(t) && n.s == "/=") &&
+                    !((t == p.float64 || p.nodes[t].k == .Simd) && (n.s == "+=" || n.s == "-=" || n.s == "*=")) {
                     panic(p.error(x, "invalid compound assignment"))
                 }
                 var i = a

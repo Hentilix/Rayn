@@ -1,0 +1,1 @@
+fn main() { println(i64_to_str(i64.truncate(-9223372036854777856.0))) }

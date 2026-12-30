@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch: expected i64, got f64
+fn main() { let n: i64 = 1.0 }

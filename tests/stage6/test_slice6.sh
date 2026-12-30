@@ -109,7 +109,7 @@ for step in job['steps']:
     for path in re.findall(r'\bsh\s+(\S+)', step.get('run', '')):
         assert Path(path).is_file(), path
         scripts.append(path)
-assert scripts == ['bootstrap/bootstrap.sh', 'tests/stage2/test_tier0.sh'] + [
+assert scripts[:10] == ['bootstrap/bootstrap.sh', 'tests/stage2/test_tier0.sh'] + [
     f'tests/stage{s}/test_slice{s}.sh' for s in ('3a','3b','3c','4a','4b','5a','5b','6')]
 print('PASS workflow YAML and all referenced scripts')
 PY

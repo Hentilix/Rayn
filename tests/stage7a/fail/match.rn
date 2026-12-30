@@ -1,0 +1,2 @@
+// EXPECT_ERROR: invalid match type
+fn main() { let x = match 1.0 { _ => 0 } }

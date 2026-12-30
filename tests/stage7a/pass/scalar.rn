@@ -1,0 +1,40 @@
+fn compare(n: f64) {
+    assert(n != n, "unordered")
+    assert(!(n == n || n < 0.0 || n <= 0.0 || n > 0.0 || n >= 0.0 ||
+        0.0 < n || 0.0 <= n || 0.0 > n || 0.0 >= n), "ordered")
+}
+
+fn main() {
+    assert(0x1e+1 == 31 && 0X1E-1 == 29, "hex")
+    var x: f64 = 0.1
+    x += 0.2
+    assert(x > 0.3 && x >= 0.3 && 0.3 < x && 0.3 <= x, "compare")
+    x -= 0.1
+    x *= 4.0
+    x /= 2.0
+    println(i64_to_str(x.to_bits()))
+    assert(-0.0 == 0.0 && (-(-0.0)).to_bits() == 0, "zero")
+    assert((-0.0).abs().to_bits() == 0 && (-4.0).abs() == 4.0, "abs")
+    println(i64_to_str(2.0.sqrt().to_bits()))
+    println(i64_to_str((1.0 / 0.0).to_bits()))
+    println(i64_to_str((-1.0 / 0.0).to_bits()))
+    println(i64_to_str((0.0 / 0.0).to_bits()))
+    println(i64_to_str((-1.0).sqrt().to_bits()))
+    compare(0.0 / 0.0)
+    compare((-1.0).sqrt())
+    let nan = f64.from_bits(0x7ff8000000000042)
+    compare(nan)
+    assert((-nan).abs().to_bits() == 0x7ff8000000000042, "abs payload")
+    let v = Simd[f64, 2].new(nan, 1.0) + Simd[f64, 2].splat(1.0)
+    println(i64_to_str(v.get(0).to_bits()))
+    println(i64_to_str(v.sum().to_bits()))
+    assert(v.get(1) == 2.0, "adjacent lane")
+    assert((-nan).to_bits() == (nan.to_bits() ^ -9223372036854775808), "payload")
+    assert(f64.from_bits(x.to_bits()) == x, "bitcast")
+    assert(f64.from_i64(-9223372036854775808) == -9223372036854775808.0, "min")
+    assert(f64.from_i64(9223372036854775807) == 9223372036854775808.0, "max")
+    assert(f64.from_u8(b'\xff') == 255.0, "byte")
+    assert(i64.truncate(-9223372036854775808.0) == -9223372036854775808, "lower")
+    assert(i64.truncate(9223372036854774784.0) == 9223372036854774784, "upper")
+    assert(i64.truncate(-3.9) == -3 && i64.truncate(3.9) == 3, "truncate")
+}

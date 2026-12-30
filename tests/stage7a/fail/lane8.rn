@@ -1,0 +1,2 @@
+// EXPECT_ERROR: unsupported Simd lane count
+fn main() { let x = Simd[f64, 8].splat(1.0) }

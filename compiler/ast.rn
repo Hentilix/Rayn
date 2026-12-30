@@ -3,7 +3,7 @@ use diag.{emit_error}
 pub struct Module { pub path: str, pub loading: bool, pub items: i64 }
 
 pub enum NodeKind {
-    Int, Byte, Bool, Str, Void, Never, Vector, Struct, Enum,
+    Int, Float, Byte, Bool, Str, Void, Never, Vector, Struct, Enum,
     Use, Impl, Fn, Field, Variant, Param, Type, Name, Literal, Dot,
     Call, Index, Init, Arg, Binary, Unary, Block, Let, Assign, If, Match,
     Arm, While, For, Return, Break, Continue, Builtin, Ref, Borrow, Proj,
@@ -30,7 +30,7 @@ pub struct Program {
     pub soa_vecs: Vec[i64], pub simds: Vec[i64],
     pub builtins: Vec[i64], pub functions: Vec[i64], pub types: Vec[i64],
     pub effects: Vec[i64], pub eff_clock: i64, pub eff_random: i64, pub raw_ptr: i64,
-    pub integer: i64, pub byte: i64, pub boolean: i64, pub string: i64,
+    pub integer: i64, pub float64: i64, pub byte: i64, pub boolean: i64, pub string: i64,
     pub unit: i64, pub never: i64, pub entry: i64
 }
 
@@ -39,7 +39,7 @@ impl Program {
         Program { wasm: false, json: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
             soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
             effects: Vec.new(), eff_clock: -1, eff_random: -1, raw_ptr: -1,
-            integer: -1, byte: -1, boolean: -1, string: -1, unit: -1, never: -1, entry: -1 }
+            integer: -1, float64: -1, byte: -1, boolean: -1, string: -1, unit: -1, never: -1, entry: -1 }
     }
 
     pub fn add(mut self, k: NodeKind, file: i64, line: i64, col: i64, s: str) -> i64 {
@@ -72,6 +72,10 @@ impl Program {
 
     pub fn unwrap_ref(mut self, t: i64) -> i64 {
         if self.nodes[t].k == .Ref { self.nodes[t].a } else { t }
+    }
+
+    pub fn floating(mut self, t: i64) -> bool {
+        t == self.float64 || (self.nodes[t].k == .Simd && self.nodes[t].a == self.float64)
     }
 
     pub fn memtype(mut self, t: i64) -> str {

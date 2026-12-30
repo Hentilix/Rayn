@@ -1,0 +1,2 @@
+// EXPECT_ERROR: type mismatch: expected i64, got f64
+fn main() { let x = Vec[f64].new()[1.0] }
