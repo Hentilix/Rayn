@@ -7,7 +7,7 @@ pub enum NodeKind {
     Use, Impl, Fn, Field, Variant, Param, Type, Name, Literal, Dot,
     Call, Index, Init, Arg, Binary, Unary, Block, Let, Assign, If, Match,
     Arm, While, For, Return, Break, Continue, Builtin, Ref, Borrow, Proj,
-    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd, Drop, TypeParam, Inst, Trait, TraitFn, Test, Comptime
+    Effect, EffectOp, Handle, HandlerArm, Sim, Throw, Try, Resume, Ptr, Deref, Zero, Check, Contract, Become, SoaVec, SoaCol, Simd, Drop, TypeParam, Inst, Trait, TraitFn, Test, Comptime, ComptimeFor, FieldAccess
 }
 
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.

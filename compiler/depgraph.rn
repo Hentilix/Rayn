@@ -90,6 +90,7 @@ fn kind(k: NodeKind) -> i64 {
         .Sim => 36, .Throw => 37, .Try => 38, .Resume => 39, .Deref => 40,
         .Zero => 41, .Check => 42, .Contract => 43, .Become => 44, .TypeParam => 45,
         .Inst => 46, .Trait => 47, .TraitFn => 48, .Test => 49, .Comptime => 50,
+        .ComptimeFor => 51, .FieldAccess => 52,
         _ => panic("unexpected syntax in dependency graph")
     }
 }
@@ -124,7 +125,8 @@ fn bindings(mut p: Program, mut g: Graph, mut h: Sip, n: Node) {
     reference(mut g, mut h, n.ty, 70)
     if n.sym >= 0 {
         let sym = p.nodes[n.sym]
-        if sym.k == .Fn || sym.k == .Effect || sym.k == .Trait {
+        if sym.k == .Fn || sym.k == .Effect || sym.k == .Trait || sym.k == .Struct ||
+            sym.k == .Enum || sym.k == .Vector || sym.k == .SoaVec || sym.k == .Ref || sym.k == .Simd {
             reference(mut g, mut h, n.sym, 71)
         } else if sym.k == .Variant || sym.k == .Field || sym.k == .EffectOp || sym.k == .Builtin {
             reference(mut g, mut h, sym.owner, 72)

@@ -71,6 +71,7 @@ fn expression(mut p: Program, x: i64, min: i64) -> str {
             let base = if n.a < 0 { "" } else { expression(mut p, n.a, 11) }
             base + "." + n.s
         }
+        .FieldAccess => expression(mut p, n.a, 11) + ".(" + n.s + ")"
         .Unary => {
             let s = n.s + expression(mut p, n.a, 10)
             if min > 10 { "(" + s + ")" } else { s }

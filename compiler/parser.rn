@@ -308,7 +308,7 @@ impl Parser {
                 p.nodes[x].a = self.block(mut p)
                 return x
             }
-            if next != "" && !oneof(next, ". ) [ ] } , ; ? .. ..= \n = += -= *= /= %= == != < <= > >= && || & | ^ << >> + * / %") {
+            if next != "" && next != "for" && !oneof(next, ". ) [ ] } , ; ? .. ..= \n = += -= *= /= %= == != < <= > >= && || & | ^ << >> + * / %") {
                 let x = self.node(mut p, .Comptime)
                 p.nodes[x].a = self.expr(mut p, 1, head)
                 return x
@@ -433,9 +433,16 @@ impl Parser {
                 p.nodes[y].a = x
                 x = y
             } else if self.eat(".") {
-                let y = self.name(mut p, .Dot)
-                p.nodes[y].a = x
-                x = y
+                if self.eat("(") {
+                    let y = self.name(mut p, .FieldAccess)
+                    self.need(")")
+                    p.nodes[y].a = x
+                    x = y
+                } else {
+                    let y = self.name(mut p, .Dot)
+                    p.nodes[y].a = x
+                    x = y
+                }
             } else if self.at("[") {
                 let inst = (k == .Name || k == .Dot) && self.bracket_is_type_args(head)
                 let y = self.node(mut p, if inst { .Inst } else { .Index })
@@ -554,6 +561,14 @@ impl Parser {
         }
         if s == "break" { return self.node(mut p, .Break) }
         if s == "continue" { return self.node(mut p, .Continue) }
+        if s == "comptime" && self.tokens[self.pos + 1].s == "for" {
+            self.pos += 2
+            let x = self.name(mut p, .ComptimeFor)
+            self.need("in")
+            p.nodes[x].a = self.expr(mut p, 1, true)
+            p.nodes[x].c = self.block(mut p)
+            return x
+        }
         if s == "while" || s == "for" {
             var x = -1
             if self.eat("for") {

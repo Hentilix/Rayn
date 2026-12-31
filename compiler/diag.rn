@@ -170,6 +170,8 @@ pub fn classify_code(stage: i64, msg: str) -> str {
         msg == "comptime division overflow" || msg == "comptime invalid shift count" ||
         msg == "comptime string index out of bounds" || msg == "comptime string slice out of bounds" { return "E0804" }
     if starts(msg, "comptime assertion failed") || starts(msg, "comptime panic") { return "E0805" }
+    if starts(msg, "Type.") || starts(msg, "comptime for ") || starts(msg, "comptime field ") ||
+        starts(msg, "field access '.(") || starts(msg, "unknown comptime field property ") { return "E0806" }
     if starts(msg, "comptime ") || msg == "return is not allowed directly inside comptime" ||
         msg == "become is not allowed directly inside comptime" { return "E0801" }
     if starts(msg, "become ") || starts(msg, "check else ") || msg == "break outside loop" ||
@@ -231,6 +233,7 @@ pub fn hint_for(code: str, msg: str) -> str {
         "E0803" => "Reduce comptime recursion depth or check for missing base cases.",
         "E0804" => "Check comptime divisors, shift counts and string bounds.",
         "E0805" => "Fix the failing comptime assert condition or remove the panic.",
+        "E0806" => "Use Type.{name,field_count,size,align}[T]() with 1 type argument, or comptime for f in Type.fields[S]() with x.(f) and f.{name,type_name,index,is_pub}.",
         _ => "Report this compiler error with a minimal reproducer."
     }
 }

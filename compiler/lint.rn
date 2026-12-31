@@ -177,6 +177,17 @@ fn mark_import_type(mut p: Program, mut ctx: LintCtx, ty: i64) {
         mark_import_by_sym(mut ctx, cur)
         let n = p.nodes[cur]
         if n.owner >= 0 { mark_import_by_sym(mut ctx, n.owner) }
+        if n.k == .Struct || n.k == .Enum {
+            for i in 0..p.type_origins.len() {
+                if p.type_origins[i].inst == cur {
+                    mark_import_by_sym(mut ctx, p.type_origins[i].tmpl)
+                    for j in 0..p.type_origins[i].args.len() {
+                        mark_import_type(mut p, mut ctx, p.type_origins[i].args[j])
+                    }
+                    break
+                }
+            }
+        }
         if n.k == .Ref || n.k == .Vector || n.k == .SoaVec || n.k == .Simd {
             cur = n.a
             depth += 1
@@ -190,6 +201,7 @@ fn mark_semantic_node(mut p: Program, mut ctx: LintCtx, x: i64) {
     let n = p.nodes[x]
     if n.ty >= 0 { mark_import_type(mut p, mut ctx, n.ty) }
     if n.sym >= 0 {
+        if n.k == .Comptime || n.k == .Block { mark_import_type(mut p, mut ctx, n.sym) }
         mark_import_by_sym(mut ctx, n.sym)
         let sn = p.nodes[n.sym]
         if sn.owner >= 0 {
