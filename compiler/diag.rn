@@ -265,9 +265,10 @@ pub fn format_ok_json(cmd: str, file: str, output: str) -> str {
     "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
 }
 
-pub fn format_build_ok_json(file: str, output: str, dts: str) -> str {
-    let extra = ",\"output\":" + json_quote(output) +
-        if dts != "" { ",\"dts\":" + json_quote(dts) } else { "" }
+pub fn format_build_ok_json(file: str, output: str, dts: str, esm: str) -> str {
+    var extra = ",\"output\":" + json_quote(output)
+    if dts != "" { extra += ",\"dts\":" + json_quote(dts) }
+    if esm != "" { extra += ",\"esm\":" + json_quote(esm) }
     "{\"version\":1,\"command\":\"build\",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
 }
 

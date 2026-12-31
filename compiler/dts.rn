@@ -6,7 +6,7 @@ fn ts_type(mut p: Program, t: i64) -> str {
     "void"
 }
 
-fn is_ts_reserved(name: str) -> bool {
+pub fn is_ts_reserved(name: str) -> bool {
     name == "break" || name == "case" || name == "catch" || name == "class" ||
         name == "const" || name == "continue" || name == "debugger" || name == "default" ||
         name == "delete" || name == "do" || name == "else" || name == "enum" ||
@@ -28,7 +28,7 @@ fn has_name(mut used: Vec[str], name: str) -> bool {
     false
 }
 
-fn safe_ts_param(name: str, mut used: Vec[str]) -> str {
+pub fn safe_ts_param(name: str, mut used: Vec[str]) -> str {
     var base = name
     if base == "" || is_ts_reserved(base) { base = "p_" + base }
     var candidate = base
@@ -51,7 +51,8 @@ pub fn emit_dts(mut p: Program) -> str {
     }
     for i in 0..p.wasm_exports.len() {
         let f = p.nodes[p.wasm_exports[i]]
-        vec_push_str(mut out, "  " + f.s + "(")
+        let mname = if f.s == "new" { "\"new\"" } else { f.s }
+        vec_push_str(mut out, "  " + mname + "(")
         var used = Vec[str].new()
         var param = f.list
         var first = true
