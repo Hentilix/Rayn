@@ -2,9 +2,10 @@ use diag.{emit_cli_error, format_ok_json}
 use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use fmt.{run_fmt}
-use outline.{emit_outline}
+use outline.{emit_outline_with_hashes}
 use test_runner.{TestOutcome, parse_seed, parse_cases, parse_replay, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
-use checker.{check_program}
+use checker.{check_program, finalize_test_harness}
+use depgraph.{AffectedPlan, select_affected}
 use prover.{prove_program}
 use effects.{lower_effects}
 use llvm_backend.{irgen}
@@ -16,7 +17,8 @@ fn usage(json: bool, cmd: str) -> i64 {
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
-    eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
+    eprintln("       rayn test [--affected [--cache <file>]] [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
+    eprintln("       rayn outline [--hashes] [--format=text|json] <input.rn>")
     eprintln("       rayn fmt [--check | --write] [--format=text|json] <input.rn>")
     2
 }
@@ -254,19 +256,25 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
     status
 }
 
-fn run_test_suite(mut p: Program, emit: str, has_emit: bool, llvm: bool) -> i64 {
+fn run_test_suite(mut p: Program, emit: str, has_emit: bool, llvm: bool, cache_target: str, plan: AffectedPlan, has_filter: bool) -> i64 {
     var outcomes = Vec[TestOutcome].new()
     if p.test_selected.len() > 0 || has_emit {
         lower_effects(mut p)
         let rc = build(mut p, "", emit, true, has_emit, llvm, 0, mut outcomes)
         if rc != 0 { return rc }
     }
+    let failed = failures(outcomes)
+    if failed == 0 && !has_filter && !p.test_has_replay && plan.dirty {
+        if !write_file(cache_target, plan.snapshot) {
+            return emit_cli_error(p.json, p.cmd, "E0004", p.test_cache, "cannot write " + p.test_cache, 1)
+        }
+    }
     let file = p.modules[0].path
     let target = if p.wasm { "wasm32" } else { "native" }
     if p.json {
         println(format_test_json(mut p, file, target, p.test_filter, p.test_filtered, outcomes))
     } else { println(format_test_text(mut p, file, target, p.test_filtered, outcomes)) }
-    if failures(outcomes) == 0 { 0 } else { 1 }
+    if failed == 0 { 0 } else { 1 }
 }
 
 fn main() -> i64 {
@@ -291,6 +299,9 @@ fn main() -> i64 {
     if first == 0 { first = args_len() }
     let testing = cmd == "test"
     let formatting = cmd == "fmt"
+    var affected = false
+    var cache = ""
+    var hashes = false
     var check_mode = false
     var write_mode = false
     if !formatting && cmd != "build" && !testing && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
@@ -317,7 +328,22 @@ fn main() -> i64 {
     while arg < argc {
         let flag = args[arg]
         arg += 1
-        if flag == "--check" || flag == "--write" {
+        if flag == "--affected" {
+            if !testing || affected { return usage(json, cmd) }
+            affected = true
+        } else if flag == "--cache" || (flag.len() >= 8 && flag.slice(0, 8) == "--cache=") {
+            if !testing || cache != "" { return usage(json, cmd) }
+            if flag == "--cache" {
+                if arg == argc { return usage(json, cmd) }
+                cache = args[arg]
+                if cache.len() > 0 && cache.byte_at(0) == b'-' { return usage(json, cmd) }
+                arg += 1
+            } else { cache = flag.slice(8, flag.len()) }
+            if cache == "" { return emit_cli_error(json, cmd, "E0001", "", "invalid cache path ''", 2) }
+        } else if flag == "--hashes" {
+            if hashes || cmd != "outline" { return usage(json, cmd) }
+            hashes = true
+        } else if flag == "--check" || flag == "--write" {
             if !formatting || check_mode || write_mode { return usage(json, cmd) }
             check_mode = flag == "--check"
             write_mode = flag == "--write"
@@ -411,7 +437,7 @@ fn main() -> i64 {
         }
     }
     if replay != "" && (has_seed || has_cases || shrink || has_max) { return usage(json, cmd) }
-    if !has_path { return usage(json, cmd) }
+    if !has_path || (cache != "" && !affected) { return usage(json, cmd) }
     if target == "wasm32" {
         if run { return emit_cli_error(json, cmd, "E0001", "", "run is not supported with --target=wasm32", 2) }
         if has_cases && tier == "--tier0" { return usage(json, cmd) }
@@ -428,6 +454,8 @@ fn main() -> i64 {
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
     p.cmd = cmd
+    p.test_affected = affected
+    if affected { p.test_cache = if cache == "" { path + ".rayn-cache" } else { cache } }
     p.test_filter = filter
     p.test_seed = seed
     p.test_cases = cases
@@ -448,12 +476,34 @@ fn main() -> i64 {
             let dest = if write_mode { link_target(path, json, cmd) } else { path }
             return run_fmt(path, dest, check_mode, write_mode, json)
         }
-        println(emit_outline(mut p, json))
+        println(emit_outline_with_hashes(mut p, json, hashes))
         return 0
     }
     load_module_with_std(mut p, dir, std_root(), path, -1)
     p.stage = 3
     check_program(mut p)
+    var cache_target = ""
+    var plan = AffectedPlan { snapshot: "", dirty: false }
+    if affected {
+        cache_target = link_target(p.test_cache, json, cmd)
+        if format != "" && same_file(cache_target, link_target(emit, json, cmd)) { return usage(json, cmd) }
+        for m in p.modules {
+            if same_file(cache_target, m.path) { panic(p.error_at(m.path, 1, 1, "output would overwrite input")) }
+        }
+        let rt = runtime(mut p)
+        let dir_rt = parent(read_link("/proc/self/exe"))
+        if same_file(cache_target, link_target(rt, json, cmd)) ||
+            same_file(cache_target, dir_rt + "rayn_rt.o") || same_file(cache_target, dir_rt + "rayn_rt_wasm.o") ||
+            (has_env("RAYN_RT_PATH") && same_file(cache_target, get_env("RAYN_RT_PATH"))) ||
+            (has_env("RAYN_WASM_RT_PATH") && same_file(cache_target, get_env("RAYN_WASM_RT_PATH"))) {
+            panic(p.error_at(path, 1, 1, "output would overwrite runtime input"))
+        }
+        if file_exists(cache_target + "/.") {
+            return emit_cli_error(json, cmd, "E0004", p.test_cache, "cannot write " + p.test_cache, 1)
+        }
+        plan = select_affected(mut p, cache_target)
+        finalize_test_harness(mut p)
+    }
     p.stage = 4
     prove_program(mut p)
     if cmd == "check" {
@@ -461,7 +511,7 @@ fn main() -> i64 {
         return 0
     }
     p.stage = 5
-    if testing { return run_test_suite(mut p, emit, format != "", llvm) }
+    if testing { return run_test_suite(mut p, emit, format != "", llvm, cache_target, plan, has_filter) }
     var outcomes = Vec[TestOutcome].new()
     lower_effects(mut p)
     let status = build(mut p, bin, emit, run, format != "", llvm, first, mut outcomes)

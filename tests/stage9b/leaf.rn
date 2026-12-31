@@ -1,0 +1,2 @@
+pub fn core(x: i64) -> i64 requires x > 0 ensures result > 0 { x }
+fn dead() -> i64 { 21 }

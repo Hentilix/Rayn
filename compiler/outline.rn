@@ -1,4 +1,5 @@
 use ast.{Program, Node, NodeKind, precedence}
+use depgraph.{decl_sig_hash, decl_body_hash}
 use diag.{json_quote, push_json_str}
 
 fn boolean(b: bool) -> str { if b { "true" } else { "false" } }
@@ -162,7 +163,22 @@ fn type_params(mut p: Program, n: Node, json: bool) -> str {
     "[" + values(mut p, n.tparams, false) + "]"
 }
 
-fn signature(mut p: Program, n: Node, json: bool) -> str {
+fn suffix(mut p: Program, d: i64, block: i64, json: bool, hashes: bool) -> str {
+    if !hashes { return "" }
+    let sig = decl_sig_hash(mut p, d, block)
+    let k = p.nodes[d].k
+    let has_body = k == .Fn || k == .Test
+    let body = if has_body { decl_body_hash(mut p, d) } else { "" }
+    if json {
+        var s = ",\"sig_hash\":" + json_quote(sig)
+        if has_body { s += ",\"body_hash\":" + json_quote(body) }
+        return s
+    }
+    if has_body { return " [sig=" + sig + " body=" + body + "]" }
+    " [sig=" + sig + "]"
+}
+
+fn signature(mut p: Program, n: Node, json: bool, extra: str) -> str {
     var recv = ""
     var head = n.list
     if head >= 0 && p.nodes[head].a < 0 {
@@ -185,7 +201,7 @@ fn signature(mut p: Program, n: Node, json: bool) -> str {
         if op { return "{\"kind\":" + json_quote(kind) + "," + base + "}" }
         return "{\"pub\":" + boolean(n.visible) + "," + base + type_params(mut p, n, true) + ",\"receiver\":" + json_quote(recv) +
             ",\"provenance\":" + sources + ",\"throws\":" + json_quote(err) + ",\"effects\":" + effects +
-            ",\"requires\":" + pre + ",\"ensures\":" + post + lines(n, true) + "}"
+            ",\"requires\":" + pre + ",\"ensures\":" + post + lines(n, true) + extra + "}"
     }
     if recv != "" && args != "" { recv += ", " }
     var s = visibility(n) + kind + " " + n.s + type_params(mut p, n, false) + "(" + recv + args + ")"
@@ -194,10 +210,11 @@ fn signature(mut p: Program, n: Node, json: bool) -> str {
     if err != "" { s += " throws " + err }
     if effects != "" { s += " with " + effects }
     if op { return s }
-    s + pre + post + lines(n, false)
+    s + pre + post + lines(n, false) + extra
 }
 
-fn member(mut p: Program, n: Node, json: bool) -> str {
+fn member(mut p: Program, d: i64, block: i64, json: bool, hashes: bool) -> str {
+    let n = p.nodes[d]
     if n.k == .Field {
         let ty = typename(mut p, n.a)
         if json {
@@ -211,38 +228,41 @@ fn member(mut p: Program, n: Node, json: bool) -> str {
         if payload == "" { return n.s }
         return n.s + "(" + payload + ")"
     }
-    signature(mut p, n, json)
+    let extra = if n.k == .Fn { suffix(mut p, d, block, json, hashes) } else { "" }
+    signature(mut p, n, json, extra)
 }
 
-fn declaration(mut p: Program, n: Node, json: bool) -> str {
-    if n.k == .Fn { return signature(mut p, n, json) }
+fn declaration(mut p: Program, d: i64, json: bool, hashes: bool) -> str {
+    let n = p.nodes[d]
+    let extra = suffix(mut p, d, -1, json, hashes && n.k != .Use)
+    if n.k == .Fn { return signature(mut p, n, json, extra) }
     if n.k == .Test {
         let err = if n.throws < 0 { "" } else { typename(mut p, n.throws) }
         let effects = values(mut p, n.effs, json)
         if json {
             return "{\"name\":" + json_quote(n.s) + ",\"throws\":" + json_quote(err) +
-                ",\"effects\":" + effects + lines(n, true) + "}"
+                ",\"effects\":" + effects + lines(n, true) + extra + "}"
         }
         var title = "test " + quote_rayn(n.s)
         if err != "" { title += " throws " + err }
         if effects != "" { title += " with " + effects }
-        return title + lines(n, false)
+        return title + lines(n, false) + extra
     }
     if n.k == .Use {
         let items = values(mut p, n.list, json)
         if json {
             return "{\"path\":" + json_quote(n.addr) + ",\"alias\":" + json_quote(n.s) +
-                ",\"items\":" + items + lines(n, true) + "}"
+                ",\"items\":" + items + lines(n, true) + extra + "}"
         }
         let names = if items == "" { "" } else { ".{" + items + "}" }
-        return "use " + n.addr + names + lines(n, false)
+        return "use " + n.addr + names + lines(n, false) + extra
     }
     var out = Vec[u8].new()
     var i = n.list
     while i >= 0 {
         if !json && (n.k == .Impl || n.k == .Trait) { vec_push_str(mut out, "\n    ") }
         else if i != n.list { vec_push_str(mut out, if json { "," } else { ", " }) }
-        vec_push_str(mut out, member(mut p, p.nodes[i], json))
+        vec_push_str(mut out, member(mut p, i, d, json, hashes))
         i = p.nodes[i].next
     }
     let body = str_from_bytes(out)
@@ -258,15 +278,19 @@ fn declaration(mut p: Program, n: Node, json: bool) -> str {
             if n.k == .Struct { s += "\"soa\":" + boolean(n.is_soa) + ",\"must\":" + boolean(n.is_must) + "," }
             s += "\"pub\":" + boolean(n.visible) + ",\"name\":" + json_quote(n.s)
         }
-        return s + type_params(mut p, n, true) + lines(n, true) + "," + json_quote(key) + ":[" + body + "]}"
+        return s + type_params(mut p, n, true) + lines(n, true) + "," + json_quote(key) + ":[" + body + "]" + extra + "}"
     }
     let prefix = if n.is_soa { "soa " } else if n.is_must { "must " } else { "" }
     let title = visibility(n) + prefix + kind + " " + (if iface == "" { "" } else { iface + " for " }) + target + type_params(mut p, n, false)
-    if n.k == .Impl || n.k == .Trait { return title + " {" + lines(n, false) + body + "\n}" }
-    title + " { " + body + " }" + lines(n, false)
+    if n.k == .Impl || n.k == .Trait { return title + " {" + lines(n, false) + extra + body + "\n}" }
+    title + " { " + body + " }" + lines(n, false) + extra
 }
 
 pub fn emit_outline(mut p: Program, json: bool) -> str {
+    emit_outline_with_hashes(mut p, json, false)
+}
+
+pub fn emit_outline_with_hashes(mut p: Program, json: bool, hashes: bool) -> str {
     let m = p.modules[0]
     var out = Vec[u8].new()
     if json {
@@ -282,7 +306,7 @@ pub fn emit_outline(mut p: Program, json: bool) -> str {
                 let category = match n.k { .Use => 0, .Effect => 2, .Fn => 3, .Impl => 4, .Trait => 5, .Test => 6, _ => 1 }
                 if group == category {
                     if !first { out.push(b',') }
-                    vec_push_str(mut out, declaration(mut p, n, true))
+                    vec_push_str(mut out, declaration(mut p, i, true, hashes))
                     first = false
                 }
                 i = n.next
@@ -295,7 +319,7 @@ pub fn emit_outline(mut p: Program, json: bool) -> str {
         var i = m.items
         while i >= 0 {
             out.push(b'\n')
-            vec_push_str(mut out, declaration(mut p, p.nodes[i], false))
+            vec_push_str(mut out, declaration(mut p, i, false, hashes))
             i = p.nodes[i].next
         }
     }

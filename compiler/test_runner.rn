@@ -506,6 +506,7 @@ pub fn format_test_text(mut p: Program, file: str, target: str, filtered: i64, o
     if has_cases { vec_push_str(mut out, ", cases=" + i64_to_str(cases)) }
     if p.test_shrink { vec_push_str(mut out, ", shrink=" + i64_to_str(p.test_max_shrinks)) }
     if p.test_has_replay { vec_push_str(mut out, ", replay=" + p.test_replay_raw) }
+    if p.test_affected { vec_push_str(mut out, ", affected=" + p.test_cache_status) }
     vec_push_str(mut out, ")\n")
     for t in outcomes {
         vec_push_str(mut out, "test " + json_quote(t.name) + " ... ")
@@ -536,6 +537,7 @@ pub fn format_test_text(mut p: Program, file: str, target: str, filtered: i64, o
     let result = if failed == 0 { "ok" } else { "FAILED" }
     vec_push_str(mut out, "\ntest result: " + result + ". " + i64_to_str(outcomes.len() - failed) +
         " passed; " + i64_to_str(failed) + " failed; " + i64_to_str(filtered) + " filtered")
+    if p.test_affected { vec_push_str(mut out, "; " + i64_to_str(p.test_skipped) + " skipped") }
     str_from_bytes(out)
 }
 
@@ -552,9 +554,15 @@ pub fn format_test_json(mut p: Program, file: str, target: str, filter: str, fil
     if has_cases { vec_push_str(mut out, ",\"cases\":" + i64_to_str(cases)) }
     if p.test_shrink { vec_push_str(mut out, ",\"shrink\":true,\"max_shrinks\":" + i64_to_str(p.test_max_shrinks)) }
     if p.test_has_replay { vec_push_str(mut out, ",\"replay\":" + json_quote(p.test_replay_raw)) }
+    if p.test_affected {
+        vec_push_str(mut out, ",\"affected\":true,\"cache\":" + json_quote(p.test_cache) +
+            ",\"cache_status\":" + json_quote(p.test_cache_status))
+    }
     vec_push_str(mut out, ",\"filter\":" + json_quote(filter) + ",\"total\":" + i64_to_str(outcomes.len()) +
         ",\"passed\":" + i64_to_str(outcomes.len() - failed) + ",\"failed\":" + i64_to_str(failed) +
-        ",\"filtered\":" + i64_to_str(filtered) + ",\"tests\":[")
+        ",\"filtered\":" + i64_to_str(filtered))
+    if p.test_affected { vec_push_str(mut out, ",\"skipped\":" + i64_to_str(p.test_skipped)) }
+    vec_push_str(mut out, ",\"tests\":[")
     for j in 0..outcomes.len() {
         let t = outcomes[j]
         if j > 0 { out.push(b',') }

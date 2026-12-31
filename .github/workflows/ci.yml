@@ -47,3 +47,4 @@ jobs:
       - run: sh tests/stage8b/test_slice8b.sh
       - run: sh tests/stage8c/test_slice8c.sh
       - run: sh tests/stage9a/test_slice9a.sh
+      - run: sh tests/stage9b/test_slice9b.sh

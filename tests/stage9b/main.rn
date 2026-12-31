@@ -1,0 +1,40 @@
+use mid
+use std.str.{trim}
+use mod_a.{f}
+
+trait Show { fn show(self) -> i64 }
+struct A { n: i64 }
+struct B { n: i64 }
+impl Show for A { fn show(self) -> i64 { self.n } }
+impl Show for B { fn show(self) -> i64 { self.n + 1 } }
+fn render[T: Show](x: T) -> i64 { x.show() }
+
+struct Tree { children: Vec[Tree] }
+struct Phantom[T] { n: i64 }
+struct Label { n: i64 }
+enum Item { End, Num(i64) }
+struct Pair { x: i64, y: i64 }
+impl Pair { fn read(self.{x}) -> i64 { self.x } }
+effect Ask { sync ask(input: i64) -> i64 }
+fn query() -> i64 with Ask { Ask.ask(1) }
+fn even(n: i64) -> bool { if n == 0 { return true }; become odd(n - 1) }
+fn odd(n: i64) -> bool { if n == 0 { return false }; become even(n - 1) }
+fn draw() -> i64 with Random { Random.range(0, 1000) }
+fn limit() -> i64 { 1000 }
+fn message() -> str { trim("hello world") }
+fn checked() -> i64 throws Item { 1 }
+
+test "chain" { assert(mid.invoke() > 0, "positive") }
+test "show A" { assert(render(A { n: 2 }) > 0, "a") }
+test "show B" { assert(render(B { n: 2 }) > 0, "b") }
+test "cycle" { assert(even(4), "even") }
+test "tree" { let t = Tree { children: Vec.new() }; assert(t.children.len() == 0, "tree") }
+test "phantom" { let p = Phantom[Label] { n: 1 }; assert(p.n == 1, "label") }
+test "enum" { let i = Item.Num(3); match i { .Num(n) => assert(n == 3, "three"), _ => panic("end") } }
+test "throws" throws Item { let v = handle { checked()? } with { throw(e) => 0 }; assert(v == 1, "ok") }
+test "method" { var p = Pair { x: 1, y: 2 }; assert(p.read() == 1, "pair") }
+test "effect" { let a = handle { query() } with { Ask.ask(x) => 4 }; assert(a == 4, "ask") }
+test "binding" { assert(f() > 0, "import") }
+test "text" with Clock { assert(message().len() > 0 && b'7' == b'7', "trim") }
+test "random" with Random { let x = draw(); println(i64_to_str(x)); assert(x < limit(), "too big") }
+test "independent" { assert(true, "pure") }

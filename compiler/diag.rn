@@ -2,11 +2,36 @@ pub fn diagnostic(path: str, line: i64, col: i64, message: str) -> str {
     path + ":" + i64_to_str(line) + ":" + i64_to_str(col) + ": error: " + message
 }
 
+// Byte length of one Unicode scalar, or zero for an invalid leading byte,
+// truncated sequence, overlong encoding, surrogate or out-of-range value.
+pub fn utf8_width(s: str, i: i64) -> i64 {
+    let c = i64.from(s.byte_at(i))
+    if c < 128 { return 1 }
+    if c < 194 || c > 244 { return 0 }
+    let width = if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+    if i + width > s.len() { return 0 }
+    let first = i64.from(s.byte_at(i + 1))
+    if (c == 224 && first < 160) || (c == 237 && first >= 160) ||
+        (c == 240 && first < 144) || (c == 244 && first >= 144) { return 0 }
+    for j in 1..width {
+        if (i64.from(s.byte_at(i + j)) & 192) != 128 { return 0 }
+    }
+    width
+}
+
 pub fn push_json_str(mut out: Vec[u8], s: str) {
     let hex = "0123456789abcdef"
     out.push(b'"')
-    for i in 0..s.len() {
+    var i = 0
+    while i < s.len() {
+        let width = utf8_width(s, i)
+        if width > 1 {
+            for j in 0..width { out.push(s.byte_at(i + j)) }
+            i += width
+            continue
+        }
         let c = s.byte_at(i)
+        i += 1
         match c {
             b'"' => vec_push_str(mut out, "\\\""),
             b'\\' => vec_push_str(mut out, "\\\\"),
@@ -17,7 +42,9 @@ pub fn push_json_str(mut out: Vec[u8], s: str) {
             b'\t' => vec_push_str(mut out, "\\t"),
             _ => {
                 let n = i64.from(c)
-                if n < 32 {
+                // Reserve high \u00xx escapes for individual non-UTF-8 bytes.
+                // Valid UTF-8, including U+0080..U+00FF, is always literal.
+                if n < 32 || width == 0 {
                     vec_push_str(mut out, "\\u00")
                     out.push(hex.byte_at(n / 16))
                     out.push(hex.byte_at(n % 16))

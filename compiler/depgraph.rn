@@ -1,0 +1,594 @@
+use ast.{Program, Node, NodeKind}
+use diag.{push_json_str, utf8_width}
+
+// SipHash-2-4-128. The public key is 00..0f, domains are framed separately.
+struct Sip { v0: i64, v1: i64, v2: i64, v3: i64, tail: i64, count: i64 }
+
+fn rotl(x: i64, k: i64) -> i64 {
+    (x << k) | ((x >> (64 - k)) & ((1 << k) - 1))
+}
+
+impl Sip {
+    fn new() -> Sip {
+        let a = 0x0706050403020100
+        let b = 0x0f0e0d0c0b0a0908
+        Sip { v0: 0x736f6d6570736575 ^ a, v1: 0x646f72616e646f6d ^ b ^ 0xee,
+            v2: 0x6c7967656e657261 ^ a, v3: 0x7465646279746573 ^ b, tail: 0, count: 0 }
+    }
+
+    fn rounds(mut self, count: i64) {
+        for i in 0..count {
+            self.v0 += self.v1
+            self.v1 = rotl(self.v1, 13) ^ self.v0
+            self.v0 = rotl(self.v0, 32)
+            self.v2 += self.v3
+            self.v3 = rotl(self.v3, 16) ^ self.v2
+            self.v0 += self.v3
+            self.v3 = rotl(self.v3, 21) ^ self.v0
+            self.v2 += self.v1
+            self.v1 = rotl(self.v1, 17) ^ self.v2
+            self.v2 = rotl(self.v2, 32)
+        }
+    }
+
+    fn compress(mut self, word: i64) {
+        self.v3 = self.v3 ^ word
+        self.rounds(2)
+        self.v0 = self.v0 ^ word
+    }
+
+    fn put(mut self, b: i64) {
+        self.tail = self.tail | (b << (8 * (self.count & 7)))
+        self.count += 1
+        if (self.count & 7) == 0 {
+            self.compress(self.tail)
+            self.tail = 0
+        }
+    }
+
+    fn text(mut self, tag: i64, s: str) {
+        self.put(tag)
+        for i in 0..8 { self.put((s.len() >> (8 * i)) & 255) }
+        for i in 0..s.len() { self.put(i64.from(s.byte_at(i))) }
+    }
+
+    fn finish(mut self) -> str {
+        self.compress(self.tail | (self.count << 56))
+        self.v2 = self.v2 ^ 0xee
+        let hex = "0123456789abcdef"
+        var out = Vec[u8].new()
+        for half in 0..2 {
+            self.rounds(4)
+            let word = self.v0 ^ self.v1 ^ self.v2 ^ self.v3
+            for i in 0..8 {
+                out.push(hex.byte_at((word >> (8 * i + 4)) & 15))
+                out.push(hex.byte_at((word >> (8 * i)) & 15))
+            }
+            self.v1 = self.v1 ^ 0xdd
+        }
+        str_from_bytes(out)
+    }
+}
+
+// Arena indices are used only for in-memory edges. Instances have their own
+// outgoing edges and a one-way link to their template, never the reverse.
+struct Row { key: str, sig: str, body: str, deps: str, node: i64 }
+struct Vertex { id: str, edges: Vec[i64], seen: i64, changed: bool }
+struct Graph { vertices: Vec[Vertex], instances: Vec[Row], source: i64 }
+
+fn syntax_only() -> Graph { Graph { vertices: Vec.new(), instances: Vec.new(), source: -1 } }
+
+fn kind(k: NodeKind) -> i64 {
+    match k {
+        .Struct => 1, .Enum => 2, .Impl => 3, .Fn => 4, .Field => 5,
+        .Variant => 6, .Param => 7, .Type => 8, .Name => 9, .Literal => 10,
+        .Dot => 11, .Call => 12, .Index => 13, .Init => 14, .Arg => 15,
+        .Binary => 16, .Unary => 17, .Block => 18, .Let => 19, .Assign => 20,
+        .If => 21, .Match => 22, .Arm => 23, .While => 24, .For => 25,
+        .Return => 26, .Break => 27, .Continue => 28, .Ref => 29, .Borrow => 30,
+        .Proj => 31, .Effect => 32, .EffectOp => 33, .Handle => 34, .HandlerArm => 35,
+        .Sim => 36, .Throw => 37, .Try => 38, .Resume => 39, .Deref => 40,
+        .Zero => 41, .Check => 42, .Contract => 43, .Become => 44, .TypeParam => 45,
+        .Inst => 46, .Trait => 47, .TraitFn => 48, .Test => 49,
+        _ => panic("unexpected syntax in dependency graph")
+    }
+}
+
+fn flags(n: Node) -> i64 {
+    var bits = 0
+    if n.visible { bits += 1 }
+    if n.writable { bits += 2 }
+    if n.take { bits += 4 }
+    if n.semi { bits += 8 }
+    if n.inclusive { bits += 16 }
+    if n.is_soa { bits += 32 }
+    if n.is_must { bits += 64 }
+    if n.k == .Param && n.by_ptr { bits += 128 }
+    bits
+}
+
+fn edge(mut g: Graph, x: i64) {
+    if x >= 0 && x != g.source { g.vertices[g.source].edges.push(x) }
+}
+
+fn reference(mut g: Graph, mut h: Sip, x: i64, tag: i64) {
+    if x < 0 { return }
+    edge(mut g, x)
+    let id = g.vertices[x].id
+    if id != "" { h.text(tag, id) }
+}
+
+// Expression names bind in the checked instance, where the checker has
+// already resolved imports, local shadowing and implicit trait dispatch.
+fn bindings(mut p: Program, mut g: Graph, mut h: Sip, n: Node) {
+    reference(mut g, mut h, n.ty, 70)
+    if n.sym >= 0 {
+        let sym = p.nodes[n.sym]
+        if sym.k == .Fn || sym.k == .Effect || sym.k == .Trait {
+            reference(mut g, mut h, n.sym, 71)
+        } else if sym.k == .Variant || sym.k == .Field || sym.k == .EffectOp || sym.k == .Builtin {
+            reference(mut g, mut h, sym.owner, 72)
+        }
+    }
+    if n.k == .Fn || n.k == .HandlerArm || n.k == .Impl {
+        reference(mut g, mut h, n.owner, 73)
+    }
+}
+
+fn sequence(mut p: Program, mut g: Graph, mut h: Sip, head: i64) {
+    var x = head
+    while x >= 0 {
+        tree(mut p, mut g, mut h, x)
+        x = p.nodes[x].next
+    }
+    h.put(0)
+}
+
+// Follow syntax only. The checker also uses arms, prov, effs and throws for
+// back edges and flow bookkeeping on nodes other than their syntax owners.
+fn tree(mut p: Program, mut g: Graph, mut h: Sip, x: i64) {
+    if x < 0 { h.put(0); return }
+    let n = p.nodes[x]
+    h.put(kind(n.k))
+    h.put(flags(n))
+    h.text(60, n.s)
+    if g.source >= 0 { bindings(mut p, mut g, mut h, n) }
+    if n.k == .Literal {
+        if n.s == "\"" { h.text(61, n.ir) }
+        if n.s == "'" {
+            let value = if n.ty >= 0 { n.ir } else { i64_to_str(i64.from(n.ir.byte_at(0))) }
+            h.text(62, value)
+        }
+        return
+    }
+    if n.k == .EffectOp { h.put(n.eff_kind) }
+    if n.k == .Fn || n.k == .TraitFn || n.k == .Test {
+        sequence(mut p, mut g, mut h, n.prov)
+        if n.throws >= 0 && p.nodes[n.throws].k == .Effect {
+            h.put(63)
+            reference(mut g, mut h, p.nodes[n.throws].ty, 74)
+        } else { tree(mut p, mut g, mut h, n.throws) }
+        sequence(mut p, mut g, mut h, n.effs)
+        sequence(mut p, mut g, mut h, n.req)
+        sequence(mut p, mut g, mut h, n.ens)
+    }
+    if n.k == .Handle { sequence(mut p, mut g, mut h, n.arms) }
+    sequence(mut p, mut g, mut h, n.tparams)
+    if n.k != .Impl { sequence(mut p, mut g, mut h, n.list) }
+    // A return-arm binding points back at the handled block after checking.
+    if n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block { tree(mut p, mut g, mut h, n.a) }
+    if n.k != .Fn && n.k != .Test {
+        // Receiver of x.m() is already under Dot. Tr.m(x) moves x to b.
+        if n.k == .Call && n.b >= 0 {
+            let callee = if p.nodes[n.a].k == .Inst { p.nodes[n.a].a } else { n.a }
+            if p.nodes[callee].a != n.b { tree(mut p, mut g, mut h, n.b) }
+        } else { tree(mut p, mut g, mut h, n.b) }
+    }
+    if n.k != .Throw { tree(mut p, mut g, mut h, n.c) }
+    h.put(64)
+}
+
+fn signature(mut p: Program, mut g: Graph, d: i64, block: i64) -> str {
+    var h = Sip.new()
+    h.put(1)
+    if block >= 0 { tree(mut p, mut g, mut h, block) }
+    tree(mut p, mut g, mut h, d)
+    h.finish()
+}
+
+fn body(mut p: Program, mut g: Graph, d: i64) -> str {
+    var h = Sip.new()
+    h.put(2)
+    tree(mut p, mut g, mut h, p.nodes[d].b)
+    h.finish()
+}
+
+pub fn decl_sig_hash(mut p: Program, d: i64, block: i64) -> str {
+    var g = syntax_only()
+    signature(mut p, mut g, d, block)
+}
+
+pub fn decl_body_hash(mut p: Program, d: i64) -> str {
+    var g = syntax_only()
+    body(mut p, mut g, d)
+}
+
+fn str_lt(a: str, b: str) -> bool {
+    var i = 0
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) { return a.byte_at(i) < b.byte_at(i) }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+fn position(mut rows: Vec[Row], key: str) -> i64 {
+    var lo = 0
+    var hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if str_lt(rows[mid].key, key) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn insert(mut rows: Vec[Row], row: Row) {
+    let pos = position(mut rows, row.key)
+    var i = rows.len()
+    rows.push(row)
+    while i > pos { rows[i] = rows[i - 1]; i -= 1 }
+    rows[pos] = row
+}
+
+fn unchanged(mut old: Vec[Row], row: Row) -> bool {
+    let i = position(mut old, row.key)
+    if i == old.len() { return false }
+    let prev = old[i]
+    prev.key == row.key && prev.sig == row.sig && prev.body == row.body && prev.deps == row.deps
+}
+
+fn named(mut p: Program, d: i64) -> str {
+    let n = p.nodes[d]
+    let prefix = match n.k {
+        .Struct => "struct", .Enum => "enum", .Fn => "fn", .Trait => "trait",
+        .Effect => "effect", _ => "prim"
+    }
+    if prefix == "prim" { return "prim::" + n.s }
+    prefix + ":" + p.modules[n.file].path + "::" + n.s
+}
+
+fn index_symbols(mut p: Program, mut g: Graph) {
+    for i in 0..p.nodes.len() {
+        g.vertices.push(Vertex { id: "", edges: Vec.new(), seen: -1, changed: false })
+    }
+    for m in p.modules {
+        var d = m.items
+        while d >= 0 {
+            let n = p.nodes[d]
+            if n.k == .Impl {
+                var prefix = "method:" + m.path + "::" + n.s
+                if n.b >= 0 {
+                    let pair = m.path + "::" + named(mut p, n.sym) + "::" + named(mut p, n.owner)
+                    g.vertices[d].id = "impl:" + pair
+                    prefix = "tmethod:" + pair
+                }
+                var f = n.list
+                while f >= 0 {
+                    g.vertices[f].id = prefix + "::" + p.nodes[f].s
+                    f = p.nodes[f].next
+                }
+            } else if n.k != .Use && n.k != .Test { g.vertices[d].id = named(mut p, d) }
+            d = n.next
+        }
+    }
+}
+
+// Only type constructors and arguments participate in identity. Fields and
+// variant payloads are graph edges, so a Vec[Tree] cycle ends at Tree.
+fn type_key(mut p: Program, mut g: Graph, t: i64) -> str {
+    if g.vertices[t].id != "" { return g.vertices[t].id }
+    let n = p.nodes[t]
+    var key = named(mut p, t)
+    if n.k == .Struct || n.k == .Enum {
+        for i in 0..p.type_origins.len() {
+            if p.type_origins[i].inst == t {
+                key = g.vertices[p.type_origins[i].tmpl].id + "["
+                for arg in p.type_origins[i].args { key += type_key(mut p, mut g, arg) + "," }
+                key += "]"
+                break
+            }
+        }
+    } else if n.k == .Vector || n.k == .SoaVec || n.k == .Ref || n.k == .SoaCol {
+        if n.a >= 0 { key += "[" + type_key(mut p, mut g, n.a) + "]" }
+    }
+    g.vertices[t].id = key
+    key
+}
+
+fn index_types(mut p: Program, mut g: Graph) {
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i]
+        if n.ty >= 0 { type_key(mut p, mut g, n.ty) }
+        if n.k == .Effect || n.k == .SoaCol {
+            g.source = i
+            edge(mut g, n.ty)
+        }
+        if n.k == .Vector || n.k == .SoaVec || n.k == .SoaCol || (n.k == .Ref && n.ty < 0) {
+            g.source = i
+            edge(mut g, n.a)
+        }
+    }
+    for i in 0..p.type_origins.len() {
+        g.source = p.type_origins[i].inst
+        edge(mut g, p.type_origins[i].tmpl)
+        for t in p.type_origins[i].args { edge(mut g, t) }
+        signature(mut p, mut g, g.source, -1)
+    }
+}
+
+fn symbol(mut p: Program, mut g: Graph, mut rows: Vec[Row], d: i64, block: i64) {
+    g.source = d
+    edge(mut g, block)
+    let sig = signature(mut p, mut g, d, block)
+    let hash = if p.nodes[d].k == .Fn { body(mut p, mut g, d) } else { "" }
+    insert(mut rows, Row { key: g.vertices[d].id, sig: sig, body: hash, deps: "", node: d })
+}
+
+fn build_graph(mut p: Program, mut g: Graph, mut rows: Vec[Row]) {
+    index_symbols(mut p, mut g)
+    index_types(mut p, mut g)
+    // Match the checker's instance key (template, owner, type arguments).
+    // Assign all IDs before hashing calls, including forward and recursive calls.
+    for o in p.fn_origins {
+        g.source = o.inst
+        edge(mut g, o.tmpl)
+        edge(mut g, o.impl_node)
+        var key = Sip.new()
+        key.text(76, g.vertices[o.tmpl].id)
+        let owner = p.nodes[o.inst].owner
+        if owner >= 0 { key.text(77, type_key(mut p, mut g, owner)) }
+        for arg in o.args {
+            edge(mut g, arg)
+            key.text(78, type_key(mut p, mut g, arg))
+        }
+        g.vertices[o.inst].id = key.finish()
+    }
+    for m in p.modules {
+        var d = m.items
+        while d >= 0 {
+            let n = p.nodes[d]
+            if g.vertices[d].id != "" { symbol(mut p, mut g, mut rows, d, -1) }
+            if n.k == .Impl {
+                var f = n.list
+                while f >= 0 {
+                    symbol(mut p, mut g, mut rows, f, d)
+                    f = p.nodes[f].next
+                }
+            }
+            d = n.next
+        }
+    }
+    for o in p.fn_origins {
+        g.source = o.inst
+        let sig = signature(mut p, mut g, o.inst, -1)
+        let hash = body(mut p, mut g, o.inst)
+        insert(mut g.instances, Row { key: g.vertices[o.inst].id, sig: sig, body: hash, deps: "", node: o.inst })
+    }
+}
+
+// Use the root as a visitation stamp, shared across type and function edges.
+// Iterating the sorted symbols once yields a canonical set without duplicates.
+fn test_row(mut p: Program, mut g: Graph, mut symbols: Vec[Row], t: i64) -> Row {
+    let root = p.nodes[t].sym
+    g.source = root
+    let sig = signature(mut p, mut g, t, -1)
+    let hash = body(mut p, mut g, t)
+    var stack = Vec[i64].new()
+    stack.push(root)
+    while stack.len() > 0 {
+        let x = stack.pop()
+        if g.vertices[x].seen == root { continue }
+        g.vertices[x].seen = root
+        for y in g.vertices[x].edges { stack.push(y) }
+    }
+    var h = Sip.new()
+    h.put(3)
+    for s in symbols {
+        if g.vertices[s.node].seen == root {
+            h.text(75, s.key)
+            if g.vertices[s.node].changed { g.vertices[root].changed = true }
+        }
+    }
+    // Two dispatch targets can both be reachable before and after rebinding.
+    // Include only this test's instances, in stable order, in its fingerprint.
+    for inst in g.instances {
+        if g.vertices[inst.node].seen == root {
+            h.text(79, inst.key)
+            h.text(80, inst.sig)
+            h.text(81, inst.body)
+        }
+    }
+    Row { key: p.nodes[t].s, sig: sig, body: hash, deps: h.finish(), node: root }
+}
+
+fn write_rows(mut out: Vec[u8], mut rows: Vec[Row], tests: bool) {
+    out.push(b'[')
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if i > 0 { out.push(b',') }
+        out.push(b'[')
+        push_json_str(mut out, r.key)
+        out.push(b',')
+        push_json_str(mut out, r.sig)
+        out.push(b',')
+        push_json_str(mut out, r.body)
+        if tests {
+            out.push(b',')
+            push_json_str(mut out, r.deps)
+        }
+        out.push(b']')
+    }
+    out.push(b']')
+}
+
+fn encode(entry: str, target: str, mut symbols: Vec[Row], mut tests: Vec[Row]) -> str {
+    var out = Vec[u8].new()
+    vec_push_str(mut out, "{\"version\":1,\"entry\":")
+    push_json_str(mut out, entry)
+    vec_push_str(mut out, ",\"target\":")
+    push_json_str(mut out, target)
+    vec_push_str(mut out, ",\"symbols\":")
+    write_rows(mut out, mut symbols, false)
+    vec_push_str(mut out, ",\"tests\":")
+    write_rows(mut out, mut tests, true)
+    out.push(b'}')
+    str_from_bytes(out)
+}
+
+fn hex(c: u8) -> i64 {
+    if c >= b'0' && c <= b'9' { return i64.from(c) - 48 }
+    if c >= b'a' && c <= b'f' { return i64.from(c) - 87 }
+    -1
+}
+
+fn valid_hash(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0..32 { if hex(s.byte_at(i)) < 0 { return false } }
+    true
+}
+
+// Accept only the versioned schema we write. A malformed token invalidates
+// the entire snapshot, even if the prefix contains matching test rows.
+struct Reader { data: str, pos: i64, ok: bool }
+
+impl Reader {
+    fn space(mut self) {
+        while self.pos < self.data.len() {
+            let c = self.data.byte_at(self.pos)
+            if c != b' ' && c != b'\n' && c != b'\t' && c != b'\r' { return }
+            self.pos += 1
+        }
+    }
+
+    fn eat(mut self, s: str) -> bool {
+        self.space()
+        let end = self.pos + s.len()
+        if !self.ok || end > self.data.len() || self.data.slice(self.pos, end) != s { return false }
+        self.pos = end
+        true
+    }
+
+    fn string(mut self) -> str {
+        if !self.eat("\"") { self.ok = false; return "" }
+        var out = Vec[u8].new()
+        while self.pos < self.data.len() {
+            let width = utf8_width(self.data, self.pos)
+            if width == 0 { break }
+            if width > 1 {
+                for j in 0..width { out.push(self.data.byte_at(self.pos + j)) }
+                self.pos += width
+                continue
+            }
+            let c = self.data.byte_at(self.pos)
+            self.pos += 1
+            if c == b'"' { return str_from_bytes(out) }
+            if c < b' ' { break }
+            if c != b'\\' { out.push(c); continue }
+            if self.pos == self.data.len() { break }
+            let esc = self.data.byte_at(self.pos)
+            self.pos += 1
+            match esc {
+                b'"' => out.push(b'"'), b'\\' => out.push(b'\\'),
+                b'n' => out.push(b'\n'), b'r' => out.push(b'\r'), b't' => out.push(b'\t'),
+                b'b' => out.push(b'\x08'), b'f' => out.push(b'\x0c'),
+                b'u' => {
+                    let i = self.pos
+                    if i + 4 > self.data.len() || self.data.slice(i, i + 2) != "00" { break }
+                    let a = hex(self.data.byte_at(i + 2))
+                    let b = hex(self.data.byte_at(i + 3))
+                    if a < 0 || (a > 1 && a < 8) || b < 0 { break }
+                    out.push(u8.truncate(a * 16 + b))
+                    self.pos += 4
+                }
+                _ => break
+            }
+        }
+        self.ok = false
+        ""
+    }
+
+    fn rows(mut self, mut rows: Vec[Row], tests: bool) -> bool {
+        if !self.eat("[") { return false }
+        if self.eat("]") { return true }
+        while true {
+            if !self.eat("[") { return false }
+            let key = self.string()
+            if rows.len() > 0 && !str_lt(rows[rows.len() - 1].key, key) { return false }
+            if !self.eat(",") { return false }
+            let sig = self.string()
+            if !valid_hash(sig) || !self.eat(",") { return false }
+            let hash = self.string()
+            let callable = tests || (key.len() >= 3 && key.slice(0, 3) == "fn:") ||
+                (key.len() >= 7 && key.slice(0, 7) == "method:") || (key.len() >= 8 && key.slice(0, 8) == "tmethod:")
+            if (callable && !valid_hash(hash)) || (!callable && hash != "") { return false }
+            var deps = ""
+            if tests {
+                if !self.eat(",") { return false }
+                deps = self.string()
+                if !valid_hash(deps) { return false }
+            }
+            if !self.eat("]") { return false }
+            rows.push(Row { key: key, sig: sig, body: hash, deps: deps, node: -1 })
+            if self.eat("]") { return true }
+            if !self.eat(",") { return false }
+        }
+        false
+    }
+}
+
+fn decode(raw: str, entry: str, target: str, mut symbols: Vec[Row], mut tests: Vec[Row]) -> bool {
+    var r = Reader { data: raw, pos: 0, ok: true }
+    if !r.eat("{") || r.string() != "version" || !r.eat(":") || !r.eat("1") { return false }
+    if !r.eat(",") || r.string() != "entry" || !r.eat(":") || r.string() != entry { return false }
+    if !r.eat(",") || r.string() != "target" || !r.eat(":") || r.string() != target { return false }
+    if !r.eat(",") || r.string() != "symbols" || !r.eat(":") || !r.rows(mut symbols, false) { return false }
+    if !r.eat(",") || r.string() != "tests" || !r.eat(":") || !r.rows(mut tests, true) || !r.eat("}") { return false }
+    r.space()
+    r.pos == raw.len()
+}
+
+pub struct AffectedPlan { pub snapshot: str, pub dirty: bool }
+
+pub fn select_affected(mut p: Program, cache_path: str) -> AffectedPlan {
+    let entry = p.modules[0].path
+    let target = if p.wasm { "wasm32" } else { "native" }
+    var old_symbols = Vec[Row].new()
+    var old_tests = Vec[Row].new()
+    var raw = ""
+    p.test_cache_status = "miss"
+    if file_exists(cache_path) {
+        raw = read_file(cache_path)
+        let ok = decode(raw, entry, target, mut old_symbols, mut old_tests)
+        p.test_cache_status = if ok { "hit" } else { "reset" }
+    }
+    let hit = p.test_cache_status == "hit"
+    var g = syntax_only()
+    var symbols = Vec[Row].new()
+    var tests = Vec[Row].new()
+    build_graph(mut p, mut g, mut symbols)
+    for row in symbols { g.vertices[row.node].changed = !hit || !unchanged(mut old_symbols, row) }
+    var count = 0
+    for t in p.test_selected {
+        let row = test_row(mut p, mut g, mut symbols, t)
+        if hit && !g.vertices[row.node].changed && unchanged(mut old_tests, row) {
+            p.test_skipped += 1
+        } else {
+            p.test_selected[count] = t
+            count += 1
+        }
+        insert(mut tests, row)
+    }
+    while p.test_selected.len() > count { p.test_selected.pop() }
+    let snapshot = encode(entry, target, mut symbols, mut tests)
+    AffectedPlan { snapshot: snapshot, dirty: snapshot != raw }
+}

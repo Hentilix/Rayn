@@ -1,0 +1,2 @@
+use leaf.{core}
+pub fn invoke() -> i64 { core(2) }
