@@ -33,6 +33,8 @@ pub struct Program {
     pub traits: Vec[i64], pub impls: Vec[i64], pub vec_tmpl: i64,
     pub tests: Vec[i64], pub test_selected: Vec[i64], pub test_filtered: i64,
     pub test_filter: str, pub test_seed: i64, pub test_cases: i64, pub test_has_cases: bool, pub test_dispatch: i64,
+    pub test_shrink: bool, pub test_max_shrinks: i64, pub test_has_replay: bool,
+    pub test_replay_raw: str, pub test_replay_tape: Vec[i64],
     pub effects: Vec[i64], pub eff_clock: i64, pub eff_random: i64, pub raw_ptr: i64,
     pub integer: i64, pub float64: i64, pub byte: i64, pub boolean: i64, pub string: i64,
     pub unit: i64, pub never: i64, pub entry: i64
@@ -44,6 +46,7 @@ impl Program {
             soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
             traits: Vec.new(), impls: Vec.new(), vec_tmpl: -1,
             tests: Vec.new(), test_selected: Vec.new(), test_filtered: 0, test_filter: "", test_seed: 0, test_cases: 1, test_has_cases: false, test_dispatch: -1,
+            test_shrink: false, test_max_shrinks: 128, test_has_replay: false, test_replay_raw: "", test_replay_tape: Vec.new(),
             effects: Vec.new(), eff_clock: -1, eff_random: -1, raw_ptr: -1,
             integer: -1, float64: -1, byte: -1, boolean: -1, string: -1, unit: -1, never: -1, entry: -1 }
     }

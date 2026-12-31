@@ -26,6 +26,45 @@ pub fn parse_cases(raw: str) -> SeedParse {
     n
 }
 
+pub struct ReplayParse { pub ok: bool, pub seed: i64, pub tape: Vec[i64] }
+
+pub fn parse_replay(raw: str) -> ReplayParse {
+    var result = ReplayParse { ok: false, seed: 0, tape: Vec.new() }
+    if raw.len() < 5 || raw.slice(0, 3) != "v1:" || raw.byte_at(3) == b'+' { return result }
+    var end = 3
+    while end < raw.len() && raw.byte_at(end) != b':' { end += 1 }
+    let seed = parse_seed(raw.slice(3, end))
+    if !seed.ok || end == raw.len() { return result }
+    result.seed = seed.value
+    var start = end + 1
+    if start < raw.len() {
+        for i in start..=raw.len() {
+            if i == raw.len() || raw.byte_at(i) == b',' {
+                if start == i || raw.byte_at(start) == b'+' || result.tape.len() == 256 { return result }
+                let n = parse_seed(raw.slice(start, i))
+                if !n.ok { return result }
+                result.tape.push(n.value)
+                start = i + 1
+            }
+        }
+    }
+    result.ok = true
+    result
+}
+
+fn tape_csv(vals: Vec[i64]) -> str {
+    var buf = Vec[u8].new()
+    for i in 0..vals.len() {
+        if i > 0 { buf.push(b',') }
+        vec_push_str(mut buf, i64_to_str(vals[i]))
+    }
+    str_from_bytes(buf)
+}
+
+fn format_replay(seed: i64, vals: Vec[i64]) -> str {
+    "v1:" + i64_to_str(seed) + ":" + tape_csv(vals)
+}
+
 fn test_has_random(mut p: Program, t: i64) -> bool {
     if p.eff_random < 0 { return false }
     var i = p.nodes[t].effs
@@ -38,16 +77,180 @@ fn test_has_random(mut p: Program, t: i64) -> bool {
 
 pub struct TestOutcome {
     pub name: str, pub line: i64, pub end_line: i64, pub status: i64,
+    pub shrink_steps: i64, pub replay: str,
     pub seed: i64, pub cases_run: i64, pub randomized: bool, pub stdout: str, pub stderr: str
 }
 
 fn outcome(mut p: Program, j: i64, status: i64, seed: i64, cases_run: i64, randomized: bool, stdout: str, stderr: str) -> TestOutcome {
     let t = p.nodes[p.test_selected[j]]
     TestOutcome { name: t.s, line: t.line, end_line: t.end_line, status: status,
-        seed: seed, cases_run: cases_run, randomized: randomized, stdout: stdout, stderr: stderr }
+        shrink_steps: 0, replay: "", seed: seed, cases_run: cases_run, randomized: randomized, stdout: stdout, stderr: stderr }
 }
 
-pub fn run_native_tests(mut p: Program, bin: str, dir: str, mut out: Vec[TestOutcome]) {
+fn is_smaller(a: Vec[i64], b: Vec[i64]) -> bool {
+    if a.len() != b.len() { return a.len() < b.len() }
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        let x = if a[i] > 0 { -a[i] } else { a[i] }
+        let y = if b[i] > 0 { -b[i] } else { b[i] }
+        if x != y { return x > y }
+        return a[i] > b[i]
+    }
+    false
+}
+
+fn parse_trace(data: str, mut vals: Vec[i64], mut kinds: Vec[i64]) -> bool {
+    // The first draw overwrites the marker. An empty file is a truncated write.
+    if data == "pending" { return true }
+    if data == "" { return false }
+    var start = 0
+    for i in 0..data.len() {
+        if data.byte_at(i) != b'\n' { continue }
+        if i <= start + 1 || vals.len() == 256 { return false }
+        let kind = data.byte_at(start)
+        if kind != b'n' && kind != b'r' { return false }
+        let raw = data.slice(start + 1, i)
+        let val = parse_seed(raw)
+        if !val.ok || (kind == b'r' && val.value < 0) || raw != i64_to_str(val.value) { return false }
+        kinds.push(if kind == b'n' { 0 } else { 1 })
+        vals.push(val.value)
+        start = i + 1
+    }
+    start == data.len()
+}
+
+struct Shrinker {
+    args: Vec[str], best: TestOutcome, vals: Vec[i64], kinds: Vec[i64],
+    evals: i64, budget: i64, error: str
+}
+
+impl Shrinker {
+    fn can_try(mut self) -> bool { self.error == "" && self.evals < self.budget }
+
+    // Compare the actual trace: the candidate may change control flow, range
+    // bounds, or the point at which the PRNG supplies the remaining choices.
+    fn evaluate(mut self, candidate: Vec[i64], initial: bool) -> bool {
+        if !initial {
+            if !self.can_try() { return false }
+            self.evals += 1
+        }
+        self.args[7] = tape_csv(candidate)
+        let trace = self.args[8]
+        if !write_file(trace, "pending") {
+            self.error = "cannot initialize test trace"
+            return false
+        }
+        let status = exec("/bin/sh", self.args)
+        // The child can observe argv[4]. Reject a removed or replaced file
+        // before calling read_file, which terminates on an I/O error.
+        var check = Vec[str].new()
+        check.push("-c")
+        check.push("test -f \"$0\" && test -r \"$0\" && test ! -L \"$0\"")
+        check.push(trace)
+        if exec("/bin/sh", check) != 0 {
+            self.error = "cannot read test trace"
+            return false
+        }
+        let data = read_file(trace)
+        var vals = Vec[i64].new()
+        var kinds = Vec[i64].new()
+        if !parse_trace(data, mut vals, mut kinds) {
+            self.error = "invalid or incomplete test trace"
+            return false
+        }
+        if status == 0 {
+            if initial { self.error = "test failure did not reproduce during recording" }
+            return false
+        }
+        if !initial && !is_smaller(vals, self.vals) { return false }
+        self.vals = vals
+        self.kinds = kinds
+        self.best.status = status
+        self.best.stdout = read_file(self.args[2])
+        self.best.stderr = read_file(self.args[3])
+        if !initial { self.best.shrink_steps += 1 }
+        true
+    }
+
+    fn replace(mut self, i: i64, v: i64) -> bool {
+        var candidate = self.vals
+        candidate[i] = v
+        self.evaluate(candidate, false)
+    }
+
+    fn reduce(mut self) {
+        var chunk = self.vals.len() / 2
+        while chunk > 0 && self.can_try() {
+            var pos = 0
+            while pos + chunk <= self.vals.len() && self.can_try() {
+                var candidate = Vec[i64].new()
+                for i in 0..self.vals.len() {
+                    if i < pos || i >= pos + chunk { candidate.push(self.vals[i]) }
+                }
+                if self.evaluate(candidate, false) { continue }
+                if pos > 0 && self.vals[0] >= chunk {
+                    candidate[0] -= chunk
+                    if self.evaluate(candidate, false) { continue }
+                }
+                pos += chunk
+            }
+            chunk = chunk / 2
+        }
+        var i = 0
+        while i < self.vals.len() && self.can_try() {
+            if self.vals[i] != 0 { self.replace(i, 0) }
+            i += 1
+        }
+        i = 0
+        while i < self.vals.len() && self.can_try() {
+            let v = self.vals[i]
+            let size = self.vals.len()
+            if self.kinds[i] == 0 && v < 0 && v != -9223372036854775808 {
+                if self.replace(i, -v) && self.vals.len() < size { return }
+            }
+            var lo = 0
+            var hi = self.vals[i]
+            while self.can_try() {
+                let mid = lo + (hi - lo) / 2
+                if mid == lo || mid == hi { break }
+                if self.replace(i, mid) {
+                    if self.vals.len() < size { return }
+                    hi = mid
+                } else { lo = mid }
+            }
+            i += 1
+        }
+    }
+}
+
+fn shrink_native(mut args: Vec[str], dir: str, mut failed: TestOutcome, budget: i64) -> str {
+    let trace = dir + "/trace"
+    var s = Shrinker { args: args, best: failed, vals: Vec.new(), kinds: Vec.new(), evals: 0, budget: budget, error: "" }
+    s.args.push(trace)
+    let empty = Vec[i64].new()
+    s.evaluate(empty, true)
+    while s.vals.len() > 0 && s.can_try() {
+        let steps = s.best.shrink_steps
+        s.reduce()
+        if steps == s.best.shrink_steps { break }
+    }
+    if !remove_file(trace) && file_exists(trace) { remove_dir(trace) }
+    if s.error != "" { return s.error }
+
+    // Verify the normalized tape with exactly the CLI replay arguments.
+    // Recording can itself be observed by a test via argv[4].
+    args[7] = tape_csv(s.vals)
+    let status = exec("/bin/sh", args)
+    if status != s.best.status || read_file(args[2]) != s.best.stdout || read_file(args[3]) != s.best.stderr {
+        return "test replay did not reproduce the recorded failure"
+    }
+    failed = s.best
+    failed.replay = format_replay(failed.seed, s.vals)
+    ""
+}
+
+pub fn run_native_tests(mut p: Program, bin: str, dir: str, mut out: Vec[TestOutcome]) -> str {
+    var error = ""
     let stdout = dir + "/out"
     let stderr = dir + "/err"
     for j in 0..p.test_selected.len() {
@@ -60,33 +263,42 @@ pub fn run_native_tests(mut p: Program, bin: str, dir: str, mut out: Vec[TestOut
         args.push(stderr)
         args.push(bin)
         args.push(i64_to_str(j))
-        if limit > 1 { args.push("") }
+        let shrink = p.test_shrink && randomized
+        if limit > 1 || shrink || p.test_has_replay { args.push(i64_to_str(p.test_seed)) }
+        if shrink || p.test_has_replay { args.push(tape_csv(p.test_replay_tape)) }
         for k in 0..limit {
             let seed = p.test_seed + k
             if limit > 1 { args[6] = i64_to_str(seed) }
             let status = exec("/bin/sh", args)
             if status != 0 || k + 1 == limit {
                 let final_seed = if status == 0 { p.test_seed } else { seed }
-                out.push(outcome(mut p, j, status, final_seed, k + 1, randomized, read_file(stdout), read_file(stderr)))
+                var result = outcome(mut p, j, status, final_seed, k + 1, randomized, read_file(stdout), read_file(stderr))
+                if shrink && status != 0 {
+                    error = shrink_native(mut args, dir, mut result, p.test_max_shrinks)
+                }
+                if error == "" { out.push(result) }
                 break
             }
         }
         remove_file(stdout)
         remove_file(stderr)
+        if error != "" { return error }
     }
+    ""
 }
 
 // Compile once. Each case gets fresh linear memory, globals and WASI streams.
 // Only guest exits and Wasm traps are test outcomes. Host errors fail the batch.
 fn wasm_script() -> str {
     "const fs = require('node:fs');\n" +
-    "const [path, dir, base, cases, mask] = process.argv.slice(1);\n" +
-    "const baseSeed = BigInt(base);\n" +
+    "const [path, dir, base, cases, mask, max, csv] = process.argv.slice(1);\n" +
+    "const baseSeed = BigInt(base), budget = BigInt(max);\n" +
+    "const tape = csv ? csv.split(',').map(BigInt) : [];\n" +
     "const mod = new WebAssembly.Module(fs.readFileSync(path));\n" +
-    "function run(i, seed) {\n" +
+    "function run(i, seed, choices, trace) {\n" +
     "  const streams = {1: [], 2: []}, exit = Symbol();\n" +
     "  let status;\n" +
-    "  const {memory, __rayn_run_test_seed} = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: {\n" +
+    "  const guest = new WebAssembly.Instance(mod, {wasi_snapshot_preview1: {\n" +
     "    fd_write(fd, iov, n, written) {\n" +
     "      const view = new DataView(memory.buffer);\n" +
     "      let total = 0;\n" +
@@ -99,37 +311,126 @@ fn wasm_script() -> str {
     "    },\n" +
     "    proc_exit(code) { status = code; throw exit; }\n" +
     "  }}).exports;\n" +
-    "  try { status = Number(__rayn_run_test_seed(BigInt(i), seed)); } catch (e) {\n" +
+    "  const {memory} = guest;\n" +
+    "  for (const v of choices) guest.__rayn_test_tape_push(v);\n" +
+    "  if (trace) guest.__rayn_test_trace_enable();\n" +
+    "  try { status = Number(guest.__rayn_run_test_seed(BigInt(i), seed)); } catch (e) {\n" +
     "    if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) status = 1;\n" +
     "    else if (e !== exit) throw e;\n" +
     "  }\n" +
-    "  return {status, streams};\n" +
+    "  const vals = [], kinds = [];\n" +
+    "  if (trace) {\n" +
+    "    const n = guest.__rayn_test_trace_len();\n" +
+    "    for (let j = 0n; j < n; ++j) {\n" +
+    "      vals.push(guest.__rayn_test_trace_val(j));\n" +
+    "      kinds.push(guest.__rayn_test_trace_kind(j));\n" +
+    "    }\n" +
+    "  }\n" +
+    "  return {status, streams, vals, kinds, steps: 0n, replay: ''};\n" +
+    "}\n" +
+    "function smaller(a, b) {\n" +
+    "  if (a.length !== b.length) return a.length < b.length;\n" +
+    "  for (let i = 0; i < a.length; ++i) {\n" +
+    "    if (a[i] === b[i]) continue;\n" +
+    "    const x = a[i] > 0n ? -a[i] : a[i], y = b[i] > 0n ? -b[i] : b[i];\n" +
+    "    return x === y ? a[i] > b[i] : x > y;\n" +
+    "  }\n" +
+    "  return false;\n" +
+    "}\n" +
+    "function shrink(i, seed) {\n" +
+    "  let best = run(i, seed, [], true), steps = 0n, evals = 0n;\n" +
+    "  if (!best.status) throw Error('test failure did not reproduce during recording');\n" +
+    "  function evaluate(candidate) {\n" +
+    "    if (evals >= budget) return false;\n" +
+    "    ++evals;\n" +
+    "    const rec = run(i, seed, candidate, true);\n" +
+    "    if (!rec.status || !smaller(rec.vals, best.vals)) return false;\n" +
+    "    best = rec;\n" +
+    "    ++steps;\n" +
+    "    return true;\n" +
+    "  }\n" +
+    "  function replace(j, v) {\n" +
+    "    const candidate = best.vals.slice();\n" +
+    "    candidate[j] = v;\n" +
+    "    return evaluate(candidate);\n" +
+    "  }\n" +
+    "  function reduce() {\n" +
+    "    for (let chunk = best.vals.length >> 1; chunk && evals < budget; chunk >>= 1) {\n" +
+    "      let pos = 0;\n" +
+    "      while (pos + chunk <= best.vals.length && evals < budget) {\n" +
+    "        const candidate = best.vals.slice();\n" +
+    "        candidate.splice(pos, chunk);\n" +
+    "        if (evaluate(candidate)) continue;\n" +
+    "        if (pos > 0 && best.vals[0] >= BigInt(chunk)) {\n" +
+    "          candidate[0] -= BigInt(chunk);\n" +
+    "          if (evaluate(candidate)) continue;\n" +
+    "        }\n" +
+    "        pos += chunk;\n" +
+    "      }\n" +
+    "    }\n" +
+    "    for (let j = 0; j < best.vals.length && evals < budget; ++j) {\n" +
+    "      if (best.vals[j] !== 0n) replace(j, 0n);\n" +
+    "    }\n" +
+    "    for (let j = 0; j < best.vals.length && evals < budget; ++j) {\n" +
+    "      const v = best.vals[j], size = best.vals.length;\n" +
+    "      if (best.kinds[j] === 0n && v < 0n && v !== -9223372036854775808n) {\n" +
+    "        if (replace(j, -v) && best.vals.length < size) return;\n" +
+    "      }\n" +
+    "      let lo = 0n, hi = best.vals[j];\n" +
+    "      while (evals < budget) {\n" +
+    "        const mid = lo + (hi - lo) / 2n;\n" +
+    "        if (mid === lo || mid === hi) break;\n" +
+    "        if (replace(j, mid)) {\n" +
+    "          if (best.vals.length < size) return;\n" +
+    "          hi = mid;\n" +
+    "        } else lo = mid;\n" +
+    "      }\n" +
+    "    }\n" +
+    "  }\n" +
+    "  while (best.vals.length && evals < budget) {\n" +
+    "    const prev = steps;\n" +
+    "    reduce();\n" +
+    "    if (steps === prev) break;\n" +
+    "  }\n" +
+    "  const check = run(i, seed, best.vals, false);\n" +
+    "  if (check.status !== best.status || [1, 2].some(fd => !Buffer.concat(check.streams[fd]).equals(Buffer.concat(best.streams[fd]))))\n" +
+    "    throw Error('test replay did not reproduce the recorded failure');\n" +
+    "  return {...best, steps, replay: 'v1:' + seed + ':' + best.vals.join(',')};\n" +
     "}\n" +
     "for (let i = 0; i < mask.length; ++i) {\n" +
     "  const limit = mask[i] === '1' ? BigInt(cases) : 1n;\n" +
     "  for (let k = 0n; k < limit; ++k) {\n" +
     "    const seed = BigInt.asIntN(64, baseSeed + k);\n" +
-    "    const {status, streams} = run(i, seed);\n" +
-    "    if (status === 0 && k + 1n < limit) continue;\n" +
+    "    let result = run(i, seed, tape, false);\n" +
+    "    if (result.status === 0 && k + 1n < limit) continue;\n" +
+    "    if (budget && mask[i] === '1' && result.status) result = shrink(i, seed);\n" +
+    "    const {status, streams, steps, replay} = result;\n" +
     "    fs.writeFileSync(dir + '/o_' + i, Buffer.concat(streams[1]));\n" +
     "    fs.writeFileSync(dir + '/e_' + i, Buffer.concat(streams[2]));\n" +
-    "    fs.writeFileSync(dir + '/s_' + i, [status, status === 0 ? baseSeed : seed, k + 1n].join('\\n'));\n" +
+    "    fs.writeFileSync(dir + '/s_' + i, [status, status === 0 ? baseSeed : seed, k + 1n, steps, replay].join('\\n'));\n" +
     "    break;\n" +
     "  }\n" +
     "}\n"
 }
 
-fn read_case(s: str, mut fields: Vec[i64]) -> bool {
+fn read_case(s: str, mut fields: Vec[i64], mut replay: str) -> bool {
     var start = 0
     for i in 0..=s.len() {
         if i == s.len() || s.byte_at(i) == b'\n' {
             let n = parse_seed(s.slice(start, i))
-            if !n.ok || fields.len() == 3 { return false }
+            if !n.ok { return false }
             fields.push(n.value)
             start = i + 1
+            if fields.len() == 4 {
+                if start > s.len() || fields[2] < 1 || fields[3] < 0 { return false }
+                replay = s.slice(start, s.len())
+                if replay == "" { return fields[3] == 0 }
+                let token = parse_replay(replay)
+                return token.ok && token.seed == fields[1]
+            }
         }
     }
-    fields.len() == 3 && fields[2] >= 1
+    false
 }
 
 pub fn run_wasm_tests(mut p: Program, wasm_bin: str, dir: str, mut out: Vec[TestOutcome]) -> i64 {
@@ -148,6 +449,8 @@ pub fn run_wasm_tests(mut p: Program, wasm_bin: str, dir: str, mut out: Vec[Test
     var mask = Vec[u8].new()
     for t in p.test_selected { mask.push(if test_has_random(mut p, t) { b'1' } else { b'0' }) }
     args.push(str_from_bytes(mask))
+    args.push(if p.test_shrink { i64_to_str(p.test_max_shrinks) } else { "0" })
+    args.push(tape_csv(p.test_replay_tape))
     var status = exec(if p.json { "/bin/sh" } else { "node" }, args)
     // A failed batch may already have written a prefix of the files.
     for j in 0..p.test_selected.len() {
@@ -159,9 +462,15 @@ pub fn run_wasm_tests(mut p: Program, wasm_bin: str, dir: str, mut out: Vec[Test
             if !file_exists(code) || !file_exists(stdout) || !file_exists(stderr) { status = 1 }
             else {
                 var fields = Vec[i64].new()
-                if !read_case(read_file(code), mut fields) { status = 1 }
+                var replay = ""
+                let randomized = mask[j] == b'1'
+                if !read_case(read_file(code), mut fields, mut replay) || fields[3] > p.test_max_shrinks ||
+                    (replay != "") != (p.test_shrink && randomized && fields[0] != 0) { status = 1 }
                 else {
-                    out.push(outcome(mut p, j, fields[0], fields[1], fields[2], mask[j] == b'1', read_file(stdout), read_file(stderr)))
+                    var result = outcome(mut p, j, fields[0], fields[1], fields[2], randomized, read_file(stdout), read_file(stderr))
+                    result.shrink_steps = fields[3]
+                    result.replay = replay
+                    out.push(result)
                 }
             }
         }
@@ -186,12 +495,17 @@ fn indent(mut out: Vec[u8], s: str) {
     if s != "" && s.byte_at(s.len() - 1) != b'\n' { out.push(b'\n') }
 }
 
-pub fn format_test_text(file: str, target: str, seed: i64, cases: i64, has_cases: bool, filtered: i64, outcomes: Vec[TestOutcome]) -> str {
+pub fn format_test_text(mut p: Program, file: str, target: str, filtered: i64, outcomes: Vec[TestOutcome]) -> str {
     var out = Vec[u8].new()
+    let seed = p.test_seed
+    let cases = p.test_cases
+    let has_cases = p.test_has_cases
     let failed = failures(outcomes)
     vec_push_str(mut out, "running " + i64_to_str(outcomes.len()) + " tests from " + file +
         " (target=" + target + ", seed=" + i64_to_str(seed))
     if has_cases { vec_push_str(mut out, ", cases=" + i64_to_str(cases)) }
+    if p.test_shrink { vec_push_str(mut out, ", shrink=" + i64_to_str(p.test_max_shrinks)) }
+    if p.test_has_replay { vec_push_str(mut out, ", replay=" + p.test_replay_raw) }
     vec_push_str(mut out, ")\n")
     for t in outcomes {
         vec_push_str(mut out, "test " + json_quote(t.name) + " ... ")
@@ -208,10 +522,15 @@ pub fn format_test_text(file: str, target: str, seed: i64, cases: i64, has_cases
                 let planned = if t.randomized { cases } else { 1 }
                 vec_push_str(mut out, ", seed " + i64_to_str(t.seed) + ", case " + i64_to_str(t.cases_run) + "/" + i64_to_str(planned))
             }
+            if t.replay != "" {
+                let unit = if t.shrink_steps == 1 { " step" } else { " steps" }
+                vec_push_str(mut out, ", shrunk in " + i64_to_str(t.shrink_steps) + unit)
+            }
             vec_push_str(mut out, ")\n")
             indent(mut out, t.stdout)
             indent(mut out, t.stderr)
-            if has_cases && t.randomized { vec_push_str(mut out, "  replay: --seed " + i64_to_str(t.seed) + "\n") }
+            if t.replay != "" { vec_push_str(mut out, "  replay: --replay " + t.replay + "\n") }
+            else if has_cases && t.randomized { vec_push_str(mut out, "  replay: --seed " + i64_to_str(t.seed) + "\n") }
         }
     }
     let result = if failed == 0 { "ok" } else { "FAILED" }
@@ -222,12 +541,17 @@ pub fn format_test_text(file: str, target: str, seed: i64, cases: i64, has_cases
 
 fn boolean(b: bool) -> str { if b { "true" } else { "false" } }
 
-pub fn format_test_json(file: str, target: str, seed: i64, cases: i64, has_cases: bool, filter: str, filtered: i64, outcomes: Vec[TestOutcome]) -> str {
+pub fn format_test_json(mut p: Program, file: str, target: str, filter: str, filtered: i64, outcomes: Vec[TestOutcome]) -> str {
     var out = Vec[u8].new()
+    let seed = p.test_seed
+    let cases = p.test_cases
+    let has_cases = p.test_has_cases
     let failed = failures(outcomes)
     vec_push_str(mut out, "{\"version\":1,\"command\":\"test\",\"ok\":" + boolean(failed == 0) +
         ",\"file\":" + json_quote(file) + ",\"target\":" + json_quote(target) + ",\"seed\":" + i64_to_str(seed))
     if has_cases { vec_push_str(mut out, ",\"cases\":" + i64_to_str(cases)) }
+    if p.test_shrink { vec_push_str(mut out, ",\"shrink\":true,\"max_shrinks\":" + i64_to_str(p.test_max_shrinks)) }
+    if p.test_has_replay { vec_push_str(mut out, ",\"replay\":" + json_quote(p.test_replay_raw)) }
     vec_push_str(mut out, ",\"filter\":" + json_quote(filter) + ",\"total\":" + i64_to_str(outcomes.len()) +
         ",\"passed\":" + i64_to_str(outcomes.len() - failed) + ",\"failed\":" + i64_to_str(failed) +
         ",\"filtered\":" + i64_to_str(filtered) + ",\"tests\":[")
@@ -237,8 +561,10 @@ pub fn format_test_json(file: str, target: str, seed: i64, cases: i64, has_cases
         vec_push_str(mut out, "{\"name\":" + json_quote(t.name) + ",\"line\":" + i64_to_str(t.line) +
             ",\"end_line\":" + i64_to_str(t.end_line) + ",\"ok\":" + boolean(t.status == 0) +
             ",\"status\":" + i64_to_str(t.status))
-        if has_cases {
-            vec_push_str(mut out, ",\"seed\":" + i64_to_str(t.seed) + ",\"cases_run\":" + i64_to_str(t.cases_run))
+        if has_cases || p.test_shrink { vec_push_str(mut out, ",\"seed\":" + i64_to_str(t.seed)) }
+        if has_cases { vec_push_str(mut out, ",\"cases_run\":" + i64_to_str(t.cases_run)) }
+        if p.test_shrink {
+            vec_push_str(mut out, ",\"shrink_steps\":" + i64_to_str(t.shrink_steps) + ",\"replay\":" + json_quote(t.replay))
         }
         vec_push_str(mut out, ",\"stdout\":")
         push_json_str(mut out, t.stdout)

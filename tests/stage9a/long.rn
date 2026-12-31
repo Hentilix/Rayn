@@ -1,0 +1,8 @@
+test "long" with Random {
+    var last = 0
+    for i in 0..270 {
+        last = Random.next_i64()
+        if i == 0 || i >= 255 { println(i64_to_str(last)) }
+    }
+    panic("long")
+}

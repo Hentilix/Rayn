@@ -1,0 +1,17 @@
+use std.map.{Map}
+
+enum Payload { Bad(Vec[i64]) }
+
+test "unwind" throws Payload with Random {
+    var data = Vec[i64].new()
+    var cache = Map[i64, i64].new()
+    let x = Random.range(0, 1000)
+    data.push(x)
+    cache.set(1, x)
+    // An outward throw marks escaping handlers but must not turn this
+    // user simulation into a second test recorder.
+    with sim(99) {
+        assert(Random.next_i64() == 4824385676517010403, "nested seed")
+        if cache.get_or(1, 0) >= 17 { throw .Bad(data) }
+    }
+}

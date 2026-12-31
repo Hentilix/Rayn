@@ -1212,10 +1212,43 @@ fn synth_apply(mut p: Program, callee: i64, arg: i64) -> i64 {
     x
 }
 
+fn test_tape_type(mut p: Program) -> i64 {
+    let ty = p.add(.Type, 0, 1, 1, "Vec")
+    p.nodes[ty].b = p.add(.Type, 0, 1, 1, "i64")
+    ty
+}
+
+fn test_params(mut p: Program) -> i64 {
+    let seed = synth_i64_param(mut p, "__seed")
+    if !p.wasm {
+        let tape = p.add(.Param, 0, 1, 1, "__tape")
+        p.nodes[seed].next = tape
+        p.nodes[tape].writable = true
+        p.nodes[tape].a = test_tape_type(mut p)
+        let trace = p.add(.Param, 0, 1, 1, "__trace")
+        p.nodes[tape].next = trace
+        p.nodes[trace].a = p.add(.Type, 0, 1, 1, "str")
+    }
+    seed
+}
+
+fn test_args(mut p: Program, call: i64) {
+    if p.wasm { return }
+    var tail = p.nodes[call].list
+    while p.nodes[tail].next >= 0 { tail = p.nodes[tail].next }
+    let tape = p.add(.Arg, 0, 1, 1, "")
+    p.nodes[tail].next = tape
+    p.nodes[tape].writable = true
+    p.nodes[tape].a = p.add(.Name, 0, 1, 1, "__tape")
+    let trace = p.add(.Arg, 0, 1, 1, "")
+    p.nodes[tape].next = trace
+    p.nodes[trace].a = p.add(.Name, 0, 1, 1, "__trace")
+}
+
 fn test_wrapper(mut p: Program, mut mono: Mono, j: i64) -> i64 {
     let t = p.nodes[p.test_selected[j]]
     let f = synth_fn(mut p, "__test_wrap_" + i64_to_str(j))
-    p.nodes[f].list = synth_i64_param(mut p, "__seed")
+    p.nodes[f].list = test_params(mut p)
     var body = p.nodes[f].b
     var h = -1
     if t.throws >= 0 {
@@ -1227,6 +1260,11 @@ fn test_wrapper(mut p: Program, mut mono: Mono, j: i64) -> i64 {
     var inner = body
     if t.effs >= 0 {
         let sim = p.add(.Sim, 0, 1, 1, "with")
+        p.nodes[sim].state = 1
+        if !p.wasm {
+            p.nodes[sim].c = p.add(.Name, 0, 1, 1, "__tape")
+            p.nodes[sim].list = p.add(.Name, 0, 1, 1, "__trace")
+        }
         p.nodes[body].list = sim
         p.nodes[sim].b = p.add(.Name, 0, 1, 1, "__seed")
         inner = p.add(.Block, 0, 1, 1, "{")
@@ -1302,13 +1340,19 @@ fn test_seed_arg(mut p: Program) -> i64 {
     let raw = p.add(.Let, 0, 1, 1, "__raw")
     p.nodes[b].list = raw
     p.nodes[raw].a = synth_call(mut p, primitive(mut p, -1, "args_get"), synth_i64(mut p, 2))
+    test_signed_digits(mut p, raw, "__seed")
+    p.nodes[b].index = p.nodes.len()
+    branch
+}
+
+fn test_signed_digits(mut p: Program, raw: i64, dest: str) -> i64 {
     let first = p.add(.Let, 0, 1, 1, "__first")
     p.nodes[raw].next = first
     let byte = synth_method(mut p, "__raw", "byte_at", synth_i64(mut p, 0))
     p.nodes[first].a = synth_method(mut p, "i64", "from", byte)
     let reset = p.add(.Assign, 0, 1, 1, "=")
     p.nodes[first].next = reset
-    p.nodes[reset].a = p.add(.Name, 0, 1, 1, "__seed")
+    p.nodes[reset].a = p.add(.Name, 0, 1, 1, dest)
     p.nodes[reset].b = synth_i64(mut p, 0)
     let start = p.add(.If, 0, 1, 1, "if")
     let minus = synth_binary(mut p, "==", p.add(.Name, 0, 1, 1, "__first"), synth_i64(mut p, 45))
@@ -1322,7 +1366,7 @@ fn test_seed_arg(mut p: Program) -> i64 {
     p.nodes[start].c = no
     p.nodes[no].list = synth_i64(mut p, 0)
     p.nodes[no].index = p.nodes.len()
-    let loop = test_digits(mut p, "__raw", "__seed", start, "-")
+    let loop = test_digits(mut p, "__raw", dest, start, "-")
     p.nodes[reset].next = loop
     let positive = p.add(.If, 0, 1, 1, "if")
     p.nodes[loop].next = positive
@@ -1331,9 +1375,75 @@ fn test_seed_arg(mut p: Program) -> i64 {
     p.nodes[positive].b = flip
     let assign = p.add(.Assign, 0, 1, 1, "=")
     p.nodes[flip].list = assign
-    p.nodes[assign].a = p.add(.Name, 0, 1, 1, "__seed")
-    p.nodes[assign].b = synth_binary(mut p, "-", synth_i64(mut p, 0), p.add(.Name, 0, 1, 1, "__seed"))
+    p.nodes[assign].a = p.add(.Name, 0, 1, 1, dest)
+    p.nodes[assign].b = synth_binary(mut p, "-", synth_i64(mut p, 0), p.add(.Name, 0, 1, 1, dest))
     p.nodes[flip].index = p.nodes.len()
+    positive
+}
+
+// argv[3] has already been validated by the driver. Slice without allocating
+// strings and share the signed decimal parser with argv[2].
+fn test_tape_args(mut p: Program, tail: i64) -> i64 {
+    let branch = p.add(.If, 0, 1, 1, "if")
+    p.nodes[tail].next = branch
+    let argc = primitive(mut p, -1, "args_len")
+    let get = primitive(mut p, -1, "args_get")
+    p.nodes[branch].a = synth_binary(mut p, ">", synth_call(mut p, argc, -1), synth_i64(mut p, 3))
+    let b = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[branch].b = b
+    let csv = p.add(.Let, 0, 1, 1, "__csv")
+    p.nodes[b].list = csv
+    p.nodes[csv].a = synth_call(mut p, get, synth_i64(mut p, 3))
+    let start = p.add(.Let, 0, 1, 1, "__start")
+    p.nodes[csv].next = start
+    p.nodes[start].writable = true
+    p.nodes[start].a = synth_i64(mut p, 0)
+    let loop = p.add(.For, 0, 1, 1, "__end")
+    p.nodes[start].next = loop
+    p.nodes[loop].a = synth_i64(mut p, 0)
+    p.nodes[loop].b = synth_method(mut p, "__csv", "len", -1)
+    p.nodes[loop].inclusive = true
+    let body = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[loop].c = body
+    let split = p.add(.If, 0, 1, 1, "if")
+    p.nodes[body].list = split
+    let end = synth_binary(mut p, "==", p.add(.Name, 0, 1, 1, "__end"), synth_method(mut p, "__csv", "len", -1))
+    let byte = synth_method(mut p, "__csv", "byte_at", p.add(.Name, 0, 1, 1, "__end"))
+    let comma = synth_binary(mut p, "==", synth_method(mut p, "i64", "from", byte), synth_i64(mut p, 44))
+    let nonempty = synth_binary(mut p, ">", p.add(.Name, 0, 1, 1, "__end"), p.add(.Name, 0, 1, 1, "__start"))
+    p.nodes[split].a = synth_binary(mut p, "&&", nonempty, synth_binary(mut p, "||", end, comma))
+    let item = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[split].b = item
+    let val = p.add(.Let, 0, 1, 1, "__val")
+    p.nodes[item].list = val
+    p.nodes[val].writable = true
+    p.nodes[val].a = synth_i64(mut p, 0)
+    let raw = p.add(.Let, 0, 1, 1, "__raw")
+    p.nodes[val].next = raw
+    let slice = synth_method(mut p, "__csv", "slice", p.add(.Name, 0, 1, 1, "__start"))
+    p.nodes[raw].a = slice
+    let last = p.add(.Arg, 0, 1, 1, "")
+    p.nodes[p.nodes[slice].list].next = last
+    p.nodes[last].a = p.add(.Name, 0, 1, 1, "__end")
+    let parsed = test_signed_digits(mut p, raw, "__val")
+    let push = synth_method(mut p, "__tape", "push", p.add(.Name, 0, 1, 1, "__val"))
+    p.nodes[parsed].next = push
+    let advance = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[push].next = advance
+    p.nodes[advance].a = p.add(.Name, 0, 1, 1, "__start")
+    p.nodes[advance].b = synth_binary(mut p, "+", p.add(.Name, 0, 1, 1, "__end"), synth_i64(mut p, 1))
+    p.nodes[item].index = p.nodes.len()
+    p.nodes[body].index = p.nodes.len()
+    let trace = p.add(.If, 0, 1, 1, "if")
+    p.nodes[loop].next = trace
+    p.nodes[trace].a = synth_binary(mut p, ">", synth_call(mut p, argc, -1), synth_i64(mut p, 4))
+    let path = p.add(.Block, 0, 1, 1, "{")
+    p.nodes[trace].b = path
+    let assign = p.add(.Assign, 0, 1, 1, "=")
+    p.nodes[path].list = assign
+    p.nodes[assign].a = p.add(.Name, 0, 1, 1, "__trace")
+    p.nodes[assign].b = synth_call(mut p, get, synth_i64(mut p, 4))
+    p.nodes[path].index = p.nodes.len()
     p.nodes[b].index = p.nodes.len()
     branch
 }
@@ -1362,8 +1472,10 @@ fn test_index_branch(mut p: Program) -> i64 {
     let override = test_seed_arg(mut p)
     p.nodes[seed].next = override
     let ret = p.add(.Return, 0, 1, 1, "return")
-    p.nodes[override].next = ret
+    let parsed = test_tape_args(mut p, override)
+    p.nodes[parsed].next = ret
     p.nodes[ret].a = synth_call2(mut p, p.test_dispatch, p.add(.Name, 0, 1, 1, "__idx"), p.add(.Name, 0, 1, 1, "__seed"))
+    test_args(mut p, p.nodes[ret].a)
     p.nodes[b].index = p.nodes.len()
     branch
 }
@@ -1376,7 +1488,7 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
     p.test_dispatch = disp
     let param = synth_i64_param(mut p, "__idx")
     p.nodes[disp].list = param
-    p.nodes[param].next = synth_i64_param(mut p, "__seed")
+    p.nodes[param].next = test_params(mut p)
     let select = p.add(.Match, 0, 1, 1, "match")
     p.nodes[p.nodes[disp].b].list = select
     p.nodes[select].a = p.add(.Name, 0, 1, 1, "__idx")
@@ -1391,6 +1503,7 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
         } else {
             p.nodes[arm].a = synth_i64(mut p, j)
             p.nodes[arm].b = synth_call(mut p, wrappers[j], p.add(.Name, 0, 1, 1, "__seed"))
+            test_args(mut p, p.nodes[arm].b)
         }
     }
     finish_fn(mut p, mut mono, disp)
@@ -1403,8 +1516,18 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
     p.nodes[rc].a = synth_i64(mut p, 0)
     p.nodes[body].list = rc
     if !p.wasm {
+        let tape = p.add(.Let, 0, 1, 1, "__tape")
+        p.nodes[body].list = tape
+        p.nodes[tape].writable = true
+        let ctor = p.add(.Dot, 0, 1, 1, "new")
+        p.nodes[ctor].a = test_tape_type(mut p)
+        p.nodes[tape].a = synth_apply(mut p, ctor, -1)
+        let trace = p.add(.Let, 0, 1, 1, "__trace")
+        p.nodes[tape].next = trace
+        p.nodes[trace].writable = true
+        p.nodes[trace].a = p.add(.Literal, 0, 1, 1, "\"")
         let branch = test_index_branch(mut p)
-        p.nodes[body].list = branch
+        p.nodes[trace].next = branch
         p.nodes[branch].next = rc
     }
     let loop = p.add(.For, 0, 1, 1, "__i")
@@ -1416,6 +1539,7 @@ fn synthesize_test_harness(mut p: Program, mut mono: Mono) {
     let branch = p.add(.If, 0, 1, 1, "if")
     p.nodes[b].list = branch
     let result = synth_call2(mut p, disp, p.add(.Name, 0, 1, 1, "__i"), synth_i64(mut p, p.test_seed))
+    test_args(mut p, result)
     p.nodes[branch].a = synth_binary(mut p, "!=", result, synth_i64(mut p, 0))
     let fail = p.add(.Block, 0, 1, 1, "{")
     p.nodes[branch].b = fail
@@ -1941,7 +2065,9 @@ fn literal(mut p: Program, x: i64) -> i64 {
 }
 
 fn mark_escape(mut p: Program, h: i64) {
-    if p.nodes[h].state != 0 { return }
+    // Sim has only synchronous arms, hence no resume edges. Its state
+    // distinguishes a test wrapper from a user-written simulation.
+    if p.nodes[h].k == .Sim || p.nodes[h].state != 0 { return }
     p.nodes[h].state = 1
     var edge = p.nodes[h].prov
     while edge >= 0 {
@@ -2145,6 +2271,10 @@ impl Checker {
         if n.k == .Sim {
             simulation_effects(mut p)
             self.value(mut p, n.b, p.integer)
+            if n.c >= 0 {
+                self.value(mut p, n.c, vector(mut p, p.integer))
+                self.value(mut p, n.list, p.string)
+            }
         }
         while i >= 0 {
             let a = p.nodes[i]
@@ -3306,7 +3436,13 @@ impl Flow {
 
     fn handle_flow(mut self, mut p: Program, x: i64) -> Vec[Origin] {
         let n = p.nodes[x]
-        if n.k == .Sim { self.walk(mut p, n.b, .Read) }
+        if n.k == .Sim {
+            self.walk(mut p, n.b, .Read)
+            if n.c >= 0 {
+                self.walk(mut p, n.c, .Read)
+                self.walk(mut p, n.list, .Read)
+            }
+        }
         self.recording += 1
         let entry = self.state
         var empty = entry
@@ -3975,6 +4111,10 @@ impl Moves {
             }
             self.walk(mut p, n.a, false)
             self.walk(mut p, n.b, false)
+            if n.k == .Sim && n.c >= 0 {
+                self.walk(mut p, n.c, false)
+                self.walk(mut p, n.list, false)
+            }
         } else if n.k == .Let || n.k == .Return {
             let saved = self.live_start
             if n.k == .Return { self.live_start = self.live.len() }

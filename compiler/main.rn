@@ -3,7 +3,7 @@ use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use fmt.{run_fmt}
 use outline.{emit_outline}
-use test_runner.{TestOutcome, parse_seed, parse_cases, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
+use test_runner.{TestOutcome, parse_seed, parse_cases, parse_replay, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
 use checker.{check_program}
 use prover.{prove_program}
 use effects.{lower_effects}
@@ -16,7 +16,7 @@ fn usage(json: bool, cmd: str) -> i64 {
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
-    eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
+    eprintln("       rayn test [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
     eprintln("       rayn fmt [--check | --write] [--format=text|json] <input.rn>")
     2
 }
@@ -135,6 +135,11 @@ fn link_wasm(ir: str, rt: str, bin: str, json: bool, test_export: bool) -> i64 {
     if test_export {
         args.push("-Wl,--export=__rayn_run_test")
         args.push("-Wl,--export=__rayn_run_test_seed")
+        args.push("-Wl,--export=__rayn_test_tape_push")
+        args.push("-Wl,--export=__rayn_test_trace_enable")
+        args.push("-Wl,--export=__rayn_test_trace_len")
+        args.push("-Wl,--export=__rayn_test_trace_kind")
+        args.push("-Wl,--export=__rayn_test_trace_val")
     }
     // wasm-ld otherwise embeds the output basename in the name section.
     args.push("-Wl,--soname=rayn")
@@ -225,7 +230,10 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
                     status = emit_cli_error(p.json, p.cmd, "E0005", p.modules[0].path,
                         "wasm32 test runner failed (exit " + i64_to_str(rc) + ")", 1)
                 }
-            } else { run_native_tests(mut p, bin, dir, mut outcomes) }
+            } else {
+                let error = run_native_tests(mut p, bin, dir, mut outcomes)
+                if error != "" { status = emit_cli_error(p.json, p.cmd, "E0005", p.modules[0].path, error, 1) }
+            }
         } else if run {
             var args = Vec[str].new()
             for i in first..args_len() { args.push(args_get(i)) }
@@ -256,8 +264,8 @@ fn run_test_suite(mut p: Program, emit: str, has_emit: bool, llvm: bool) -> i64 
     let file = p.modules[0].path
     let target = if p.wasm { "wasm32" } else { "native" }
     if p.json {
-        println(format_test_json(file, target, p.test_seed, p.test_cases, p.test_has_cases, p.test_filter, p.test_filtered, outcomes))
-    } else { println(format_test_text(file, target, p.test_seed, p.test_cases, p.test_has_cases, p.test_filtered, outcomes)) }
+        println(format_test_json(mut p, file, target, p.test_filter, p.test_filtered, outcomes))
+    } else { println(format_test_text(mut p, file, target, p.test_filtered, outcomes)) }
     if failures(outcomes) == 0 { 0 } else { 1 }
 }
 
@@ -300,6 +308,11 @@ fn main() -> i64 {
     var has_seed = false
     var cases = 1
     var has_cases = false
+    var shrink = false
+    var has_max = false
+    var max_shrinks = 128
+    var replay = ""
+    var tape = Vec[i64].new()
     var arg = 1
     while arg < argc {
         let flag = args[arg]
@@ -350,6 +363,32 @@ fn main() -> i64 {
             let parsed = parse_cases(raw)
             if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid cases '" + raw + "'", 2) }
             cases = parsed.value
+        } else if flag == "--shrink" {
+            if !testing || shrink { return usage(json, cmd) }
+            shrink = true
+        } else if flag == "--max-shrinks" || (flag.len() >= 14 && flag.slice(0, 14) == "--max-shrinks=") {
+            if !testing || has_max { return usage(json, cmd) }
+            has_max = true
+            var raw = ""
+            if flag == "--max-shrinks" {
+                if arg == argc { return usage(json, cmd) }
+                raw = args[arg]
+                arg += 1
+            } else { raw = flag.slice(14, flag.len()) }
+            let parsed = parse_cases(raw)
+            if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid max-shrinks '" + raw + "'", 2) }
+            max_shrinks = parsed.value
+        } else if flag == "--replay" || (flag.len() >= 9 && flag.slice(0, 9) == "--replay=") {
+            if !testing || replay != "" { return usage(json, cmd) }
+            if flag == "--replay" {
+                if arg == argc { return usage(json, cmd) }
+                replay = args[arg]
+                arg += 1
+            } else { replay = flag.slice(9, flag.len()) }
+            let parsed = parse_replay(replay)
+            if !parsed.ok { return emit_cli_error(json, cmd, "E0001", "", "invalid replay '" + replay + "'", 2) }
+            seed = parsed.seed
+            tape = parsed.tape
         } else if flag == "--tier0" || flag == "--release" {
             if tier != "" || cmd == "check" || cmd == "outline" || formatting { return usage(json, cmd) }
             tier = flag
@@ -371,6 +410,7 @@ fn main() -> i64 {
             arg += 1
         }
     }
+    if replay != "" && (has_seed || has_cases || shrink || has_max) { return usage(json, cmd) }
     if !has_path { return usage(json, cmd) }
     if target == "wasm32" {
         if run { return emit_cli_error(json, cmd, "E0001", "", "run is not supported with --target=wasm32", 2) }
@@ -392,6 +432,11 @@ fn main() -> i64 {
     p.test_seed = seed
     p.test_cases = cases
     p.test_has_cases = has_cases
+    p.test_shrink = shrink || has_max
+    p.test_max_shrinks = max_shrinks
+    p.test_has_replay = replay != ""
+    p.test_replay_raw = replay
+    p.test_replay_tape = tape
     if testing && format != "" { p.entry = -2 }
     p.stage = 2
     if formatting || cmd == "outline" {

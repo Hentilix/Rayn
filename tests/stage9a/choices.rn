@@ -1,0 +1,46 @@
+test "scalar" with Random {
+    let x = Random.range(0, 1000)
+    println(i64_to_str(x))
+    assert(x < 17, "ge17")
+}
+
+test "either" with Random {
+    let x = Random.next_i64()
+    println(i64_to_str(x))
+    assert(x > -10 && x < 10, "absolute")
+}
+
+test "negative" with Random {
+    let x = Random.next_i64()
+    println(i64_to_str(x))
+    assert(x > -10, "negative")
+}
+
+test "pairs" with Random {
+    let n = Random.range(0, 32)
+    var xs = Vec[i64].new()
+    for i in 0..n { xs.push(Random.range(0, 100)) }
+    println(i64_to_str(n))
+    for i in 0..n {
+        for j in i + 1..n {
+            let sum = xs[i] + xs[j]
+            if sum >= 150 {
+                println(i64_to_str(sum))
+                panic("pair")
+            }
+        }
+    }
+}
+
+test "nested" with Random {
+    let x = with sim(99) { Random.next_i64() }
+    println(i64_to_str(x))
+    let y = Random.range(10, 110)
+    println(i64_to_str(y))
+    assert(y < 15, "nested")
+}
+
+test "empty" with Random { panic("empty") }
+test "pure" { panic("pure") }
+test "clock" with Clock { assert(Clock.now() != 0, "clock") }
+test "passing" with Random { assert(Random.range(8, 10) >= 8, "bounds") }

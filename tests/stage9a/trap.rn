@@ -1,0 +1,11 @@
+fn descend(n: i64) -> i64 {
+    if n == 0 { return 1 }
+    let x = descend(n - 1)
+    (x * x + n) % 997
+}
+
+test "trap" with Random {
+    let x = Random.range(0, 1000)
+    println(i64_to_str(x))
+    if x >= 17 { println(i64_to_str(descend(1000000))) }
+}

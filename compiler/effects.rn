@@ -605,6 +605,16 @@ impl Lower {
         if n.k == .Sim {
             p.nodes[env_ty].a = field(mut p, env_ty, p.integer, "time")
             p.nodes[env_ty].b = field(mut p, env_ty, p.integer, "state")
+            if n.state == 1 {
+                p.nodes[env_ty].c = field(mut p, env_ty, p.integer, "cursor")
+                if !p.wasm {
+                    let tape = field(mut p, env_ty, p.raw_ptr, "tape")
+                    p.nodes[tape].base = p.nodes[n.c].ty
+                    field(mut p, env_ty, p.string, "trace_path")
+                    let bytes = p.nodes[p.nodes[test_builtin(mut p, "str_from_bytes")].list].ty
+                    field(mut p, env_ty, bytes, "trace_buf")
+                }
+            }
             sim_arms(mut p, x, p.eff_clock)
             sim_arms(mut p, x, p.eff_random)
         } else {
@@ -630,6 +640,12 @@ impl Lower {
             if seed < 0 { return -1 }
             self.put(mut p, dot(mut p, env, p.nodes[env_ty].a), num(mut p, 0))
             self.put(mut p, dot(mut p, env, p.nodes[env_ty].b), seed)
+            // Slots are zero initialized, including cursor and trace_buf.
+            if n.state == 1 && !p.wasm {
+                let tape = p.nodes[p.nodes[env_ty].c].next
+                self.put(mut p, dot(mut p, env, tape), ptr(mut p, self.path(mut p, n.c)))
+                self.put(mut p, dot(mut p, env, p.nodes[tape].next), self.path(mut p, n.list))
+            }
         } else {
             var f = p.nodes[prev].next
             while f >= 0 {
@@ -929,6 +945,97 @@ fn splitmix(mut p: Program) -> i64 {
     f
 }
 
+fn test_builtin(mut p: Program, s: str) -> i64 {
+    for f in p.builtins {
+        if p.nodes[f].owner < 0 && p.nodes[f].s == s { return f }
+    }
+    panic("missing test builtin " + s)
+}
+
+fn test_len(mut p: Program, v: i64) -> i64 {
+    let f = p.add(.Builtin, 0, 1, 1, "len")
+    p.nodes[f].ty = p.integer
+    p.nodes[f].owner = p.nodes[v].ty
+    let c = call(mut p, f)
+    p.nodes[c].b = v
+    c
+}
+
+fn test_trace(mut p: Program, free: i64, b: i64, env: i64, path_field: i64, idx: i64, ranged: bool, value: i64) {
+    if p.wasm {
+        let f = p.add(.Builtin, 0, 1, 1, "test_trace_push")
+        p.nodes[f].ty = p.unit
+        let push = invoke(mut p, f, num(mut p, if ranged { 1 } else { 0 }))
+        arg(mut p, push, value)
+        append(mut p, b, push)
+        return
+    }
+    let path = dot(mut p, env, path_field)
+    let buf = dot(mut p, env, p.nodes[path_field].next)
+    let capped = when(mut p, b, binary(mut p, idx, "<", num(mut p, 256)))
+    let record = when(mut p, capped, binary(mut p, test_len(mut p, path), ">", num(mut p, 0)))
+    let digits = local(mut p, record, invoke(mut p, test_builtin(mut p, "i64_to_str"), value))
+    for i in 0..3 {
+        let push = invoke(mut p, test_builtin(mut p, "vec_push_str"), buf)
+        p.nodes[p.nodes[push].list].writable = true
+        if i == 1 { arg(mut p, push, digits) }
+        else {
+            let text = node(mut p, .Literal, p.string, -1, -1)
+            p.nodes[text].ir = if i == 2 { "\n" } else if ranged { "r" } else { "n" }
+            p.nodes[text].size = 1
+            arg(mut p, push, text)
+        }
+        append(mut p, record, push)
+    }
+    // i64_to_str owns a fresh allocation. vec_push_str has copied its bytes.
+    append(mut p, record, invoke(mut p, free, load(mut p, ptr(mut p, digits), p.raw_ptr)))
+    // Native Vec[u8] begins with the same {data, len} as str. Borrow that
+    // prefix only for this synchronous write, before the next buffer growth.
+    let write = invoke(mut p, test_builtin(mut p, "write_file"), path)
+    arg(mut p, write, load(mut p, ptr(mut p, buf), p.string))
+    require(mut p, record, write, "cannot write test trace")
+}
+
+fn test_draw(mut p: Program, free: i64, b: i64, env: i64, next: i64, a: i64, ranged: bool) {
+    let cursor_field = p.nodes[p.nodes[env].ty].c
+    let cursor = dot(mut p, env, cursor_field)
+    let raw = local(mut p, b, next)
+    var lo = -1
+    var hi = -1
+    if ranged {
+        lo = name(mut p, a)
+        hi = name(mut p, p.nodes[a].next)
+        require(mut p, b, binary(mut p, lo, "<", hi), "empty random range")
+    }
+    let idx = local(mut p, b, cursor)
+    assign(mut p, b, cursor, binary(mut p, idx, "+", num(mut p, 1)))
+    var path = -1
+    var len = -1
+    var choice = -1
+    if p.wasm {
+        let size = p.add(.Builtin, 0, 1, 1, "test_tape_len")
+        p.nodes[size].ty = p.integer
+        let get = p.add(.Builtin, 0, 1, 1, "test_tape_get")
+        p.nodes[get].ty = p.integer
+        len = call(mut p, size)
+        choice = invoke(mut p, get, idx)
+    } else {
+        let field_id = p.nodes[cursor_field].next
+        path = p.nodes[field_id].next
+        let tape = load(mut p, dot(mut p, env, field_id), p.nodes[field_id].base)
+        len = test_len(mut p, tape)
+        choice = node(mut p, .Index, p.integer, tape, idx)
+    }
+    let replay = when(mut p, b, binary(mut p, idx, "<", len))
+    assign(mut p, replay, raw, choice)
+    if ranged {
+        let bits = binary(mut p, raw, "&", num(mut p, 9223372036854775807))
+        assign(mut p, b, raw, binary(mut p, bits, "%", binary(mut p, hi, "-", lo)))
+    }
+    test_trace(mut p, free, b, env, path, idx, ranged, raw)
+    ret(mut p, b, if ranged { binary(mut p, lo, "+", raw) } else { raw })
+}
+
 fn simulate(mut p: Program, abi: ABI, f: i64, env: i64, s: str) {
     let b = block(mut p)
     p.nodes[f].b = b
@@ -945,7 +1052,8 @@ fn simulate(mut p: Program, abi: ABI, f: i64, env: i64, s: str) {
         assign(mut p, b, clock, binary(mut p, clock, "+", ms))
     } else {
         let next = invoke(mut p, abi.random, state)
-        if s == "next_i64" { ret(mut p, b, next) }
+        if ty.c >= 0 { test_draw(mut p, abi.free, b, env, next, a, s == "range") }
+        else if s == "next_i64" { ret(mut p, b, next) }
         else {
             let lo = name(mut p, a)
             let hi = name(mut p, p.nodes[a].next)
