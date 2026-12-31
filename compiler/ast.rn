@@ -32,7 +32,7 @@ pub struct FnOrigin { pub inst: i64, pub tmpl: i64, pub impl_node: i64, pub args
 pub struct Program {
     pub type_origins: Vec[TypeOrigin], pub fn_origins: Vec[FnOrigin],
     pub test_affected: bool, pub test_cache: str, pub test_cache_status: str, pub test_skipped: i64,
-    pub wasm: bool, pub json: bool, pub suggest_edits: bool, pub cmd: str, pub stage: i64,
+    pub wasm: bool, pub wasm_export_pub: bool, pub wasm_exports: Vec[i64], pub json: bool, pub suggest_edits: bool, pub cmd: str, pub stage: i64,
     pub modules: Vec[Module], pub nodes: Vec[Node], pub vectors: Vec[i64], pub refs: Vec[i64],
     pub soa_vecs: Vec[i64], pub simds: Vec[i64],
     pub builtins: Vec[i64], pub functions: Vec[i64], pub types: Vec[i64],
@@ -50,7 +50,7 @@ impl Program {
     pub fn new() -> Program {
         Program { type_origins: Vec.new(), fn_origins: Vec.new(),
             test_affected: false, test_cache: "", test_cache_status: "", test_skipped: 0,
-            wasm: false, json: false, suggest_edits: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
+            wasm: false, wasm_export_pub: false, wasm_exports: Vec.new(), json: false, suggest_edits: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
             soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
             traits: Vec.new(), impls: Vec.new(), vec_tmpl: -1,
             tests: Vec.new(), test_selected: Vec.new(), test_filtered: 0, test_filter: "", test_seed: 0, test_cases: 1, test_has_cases: false, test_dispatch: -1,

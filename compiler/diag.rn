@@ -170,12 +170,13 @@ pub fn classify_code(stage: i64, msg: str) -> str {
     if starts(msg, "method '") || starts(msg, "unknown ") || starts(msg, "expected fn main(") || msg == "expected module" ||
         msg == "missing argument" || msg == "too many arguments" || starts(msg, "missing trait method ") || starts(msg, "missing field ") { return "E0302" }
     if starts(msg, "duplicate ") && msg != "duplicate variant pattern" { return "E0303" }
-    if starts(msg, "builtin '") { return "E0701" }
+    if starts(msg, "builtin '") || starts(msg, "wasm export ") { return "E0701" }
     "E0301"
 }
 
 pub fn hint_for(code: str, msg: str) -> str {
     if msg == "throwing call requires ?" { return "Append ? to propagate the error." }
+    if starts(msg, "wasm export ") { return "Export only non-generic top-level pub functions with scalar types, no effects and no requires." }
     match code {
         "E0001" => "Check the command, input path and option combinations.",
         "E0002" => "Check the path and RAYN_STD_PATH for standard imports.",
@@ -262,6 +263,12 @@ pub fn format_error_json(cmd: str, path: str, line: i64, col: i64, code: str, ms
 pub fn format_ok_json(cmd: str, file: str, output: str) -> str {
     let extra = if cmd == "build" { ",\"output\":" + json_quote(output) } else { "" }
     "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
+}
+
+pub fn format_build_ok_json(file: str, output: str, dts: str) -> str {
+    let extra = ",\"output\":" + json_quote(output) +
+        if dts != "" { ",\"dts\":" + json_quote(dts) } else { "" }
+    "{\"version\":1,\"command\":\"build\",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
 }
 
 pub fn emit_error_with_edits(json: bool, suggest: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str, edits: Vec[SuggestedEdit]) -> str {

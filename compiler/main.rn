@@ -1,8 +1,9 @@
-use diag.{emit_cli_error, format_ok_json}
+use diag.{emit_cli_error, format_ok_json, format_build_ok_json}
 use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use fmt.{run_fmt}
 use outline.{emit_outline_with_hashes}
+use dts.{emit_dts}
 use test_runner.{TestOutcome, parse_seed, parse_cases, parse_replay, run_native_tests, run_wasm_tests, failures, format_test_text, format_test_json}
 use checker.{check_program, finalize_test_harness}
 use depgraph.{AffectedPlan, select_affected}
@@ -13,9 +14,9 @@ use x64_backend.{objgen}
 
 fn usage(json: bool, cmd: str) -> i64 {
     if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
-    eprintln("usage: rayn check [--target=native|wasm32] [--suggest-edits] [--format=text|json] <input.rn>")
+    eprintln("usage: rayn check [--target=native|wasm32] [--export-pub] [--suggest-edits] [--format=text|json] <input.rn>")
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
-    eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
+    eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--export-pub] [--emit-dts <out.d.ts>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
     eprintln("       rayn test [--affected [--cache <file>]] [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
     eprintln("       rayn outline [--hashes] [--format=text|json] <input.rn>")
@@ -62,12 +63,17 @@ fn std_root() -> str {
     ""
 }
 
+fn entry_error(mut p: Program, msg: str) -> str {
+    if p.entry >= 0 { return p.error(p.entry, msg) }
+    p.error_at(p.modules[0].path, 1, 1, msg)
+}
+
 fn runtime(mut p: Program) -> str {
     if p.wasm {
         if has_env("RAYN_WASM_RT_PATH") { return get_env("RAYN_WASM_RT_PATH") }
     } else if has_env("RAYN_RT_PATH") { return get_env("RAYN_RT_PATH") }
     let exe = read_link("/proc/self/exe")
-    if exe == "" || exe == "\0" { panic(p.error(p.entry, "cannot locate executable")) }
+    if exe == "" || exe == "\0" { panic(entry_error(mut p, "cannot locate executable")) }
     if p.wasm { return parent(exe) + "rayn_rt_wasm.o" }
     parent(exe) + "rayn_rt.o"
 }
@@ -123,7 +129,7 @@ fn link(ir: str, rt: str, bin: str, json: bool) -> i64 {
     invoke_linker("clang", args, json)
 }
 
-fn link_wasm(ir: str, rt: str, bin: str, json: bool, test_export: bool) -> i64 {
+fn link_wasm(ir: str, rt: str, bin: str, json: bool, test_export: bool, has_entry: bool) -> i64 {
     var args = Vec[str].new()
     args.push("--target=wasm32-unknown-unknown")
     args.push("-O2")
@@ -133,7 +139,7 @@ fn link_wasm(ir: str, rt: str, bin: str, json: bool, test_export: bool) -> i64 {
     args.push("-nostdlib")
     args.push("-Wno-override-module")
     args.push("-Wl,--no-entry")
-    args.push("-Wl,--export=_start")
+    if has_entry { args.push("-Wl,--export=_start") }
     if test_export {
         args.push("-Wl,--export=__rayn_run_test")
         args.push("-Wl,--export=__rayn_run_test_seed")
@@ -183,25 +189,31 @@ fn link_tier0(obj: str, rt: str, bin: str, json: bool) -> i64 {
     invoke_linker("ld.lld", args, json)
 }
 
-fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm: bool, first: i64, mut outcomes: Vec[TestOutcome]) -> i64 {
+fn build(mut p: Program, output: str, emit: str, dts: str, run: bool, has_emit: bool, has_dts: bool, llvm: bool, first: i64, mut outcomes: Vec[TestOutcome]) -> i64 {
     let testing = p.cmd == "test"
-    if (!run && output == "") || (has_emit && emit == "") {
-        panic(p.error(p.entry, "cannot write output: empty path"))
+    if (!run && output == "") || (has_emit && emit == "") || (has_dts && dts == "") {
+        panic(entry_error(mut p, "cannot write output: empty path"))
     }
     let rt = runtime(mut p)
     let rt_path = link_target(rt, p.json, p.cmd)
     let temporary = !has_emit
     let bin_path = if run { "" } else { link_target(output, p.json, p.cmd) }
     var artifact_path = if temporary { "" } else { link_target(emit, p.json, p.cmd) }
+    let dts_path = if !has_dts { "" } else { link_target(dts, p.json, p.cmd) }
     if !run && !temporary && same_file(artifact_path, bin_path) { return usage(p.json, p.cmd) }
+    if has_dts && ((!run && same_file(dts_path, bin_path)) || (!temporary && same_file(dts_path, artifact_path))) {
+        return usage(p.json, p.cmd)
+    }
     for m in p.modules {
-        if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(artifact_path, m.path)) {
+        if (!run && same_file(bin_path, m.path)) || (!temporary && same_file(artifact_path, m.path)) ||
+            (has_dts && same_file(dts_path, m.path)) {
             if m.items >= 0 { panic(p.error(m.items, "output would overwrite input")) }
             panic(p.error_at(m.path, 1, 1, "output would overwrite input"))
         }
     }
-    if (!run && same_file(bin_path, rt_path)) || (!temporary && same_file(artifact_path, rt_path)) {
-        panic(p.error(p.entry, "output would overwrite runtime input"))
+    if (!run && same_file(bin_path, rt_path)) || (!temporary && same_file(artifact_path, rt_path)) ||
+        (has_dts && same_file(dts_path, rt_path)) {
+        panic(entry_error(mut p, "output would overwrite runtime input"))
     }
     let created = !temporary && !file_exists(artifact_path)
     let code = if llvm { irgen(mut p) } else { objgen(mut p) }
@@ -217,13 +229,19 @@ fn build(mut p: Program, output: str, emit: str, run: bool, has_emit: bool, llvm
         if created { remove_file(artifact_path) }
         status = emit_cli_error(p.json, p.cmd, "E0004", bin, "conflicting output or runtime paths", 2)
     } else {
-        let linked = if p.wasm { link_wasm(artifact, rt, bin, p.json, testing) }
+        let linked = if p.wasm { link_wasm(artifact, rt, bin, p.json, testing, p.entry >= 0) }
             else if llvm { link(artifact, rt, bin, p.json) } else { link_tier0(artifact, rt, bin, p.json) }
         if linked != 0 {
             status = 1
             if linked < 0 || p.json {
                 let msg = if linked < 0 { "cannot locate Scrt1.o" } else { "linker failed" }
                 status = emit_cli_error(p.json, p.cmd, "E0005", p.modules[0].path, msg, 1)
+            }
+        } else if has_dts {
+            if same_inode(dts_path, bin) || same_inode(dts_path, rt) || same_inode(dts_path, artifact) {
+                status = emit_cli_error(p.json, p.cmd, "E0004", dts, "conflicting output or runtime paths", 2)
+            } else if !write_file(dts_path, emit_dts(mut p)) {
+                status = emit_cli_error(p.json, p.cmd, "E0004", dts, "cannot write " + dts, 1)
             }
         } else if testing {
             if p.wasm {
@@ -260,7 +278,7 @@ fn run_test_suite(mut p: Program, emit: str, has_emit: bool, llvm: bool, cache_t
     var outcomes = Vec[TestOutcome].new()
     if p.test_selected.len() > 0 || has_emit {
         lower_effects(mut p)
-        let rc = build(mut p, "", emit, true, has_emit, llvm, 0, mut outcomes)
+        let rc = build(mut p, "", emit, "", true, has_emit, false, llvm, 0, mut outcomes)
         if rc != 0 { return rc }
     }
     let failed = failures(outcomes)
@@ -310,7 +328,10 @@ fn main() -> i64 {
     var has_path = false
     var bin = ""
     var emit = ""
+    var dts = ""
     var has_out = false
+    var has_dts = false
+    var export_pub = false
     var format = ""
     var tier = ""
     var target = ""
@@ -347,6 +368,18 @@ fn main() -> i64 {
         } else if flag == "--suggest-edits" {
             if cmd != "check" || suggest_edits { return usage(json, cmd) }
             suggest_edits = true
+        } else if flag == "--export-pub" {
+            if (cmd != "build" && cmd != "check") || export_pub { return usage(json, cmd) }
+            export_pub = true
+        } else if flag == "--emit-dts" || (flag.len() >= 11 && flag.slice(0, 11) == "--emit-dts=") {
+            if cmd != "build" || has_dts { return usage(json, cmd) }
+            has_dts = true
+            if flag == "--emit-dts" {
+                if arg == argc { return usage(json, cmd) }
+                dts = args[arg]
+                if dts != "" && dts.byte_at(0) == b'-' { return usage(json, cmd) }
+                arg += 1
+            } else { dts = flag.slice(11, flag.len()) }
         } else if flag == "--check" || flag == "--write" {
             if !formatting || check_mode || write_mode { return usage(json, cmd) }
             check_mode = flag == "--check"
@@ -448,13 +481,18 @@ fn main() -> i64 {
         if tier == "--tier0" { return emit_cli_error(json, cmd, "E0001", "", "--tier0 is not supported with --target=wasm32", 2) }
         if format == "--emit-obj" { return emit_cli_error(json, cmd, "E0001", "", "--emit-obj is not supported with --target=wasm32", 2) }
         if cmd == "build" && !has_out { bin = default_wasm_out(path) }
-    } else if cmd == "build" && !has_out { return usage(json, cmd) }
+    } else {
+        if has_dts { return emit_cli_error(json, cmd, "E0001", "", "--emit-dts is only supported with --target=wasm32", 2) }
+        if export_pub { return emit_cli_error(json, cmd, "E0001", "", "--export-pub is only supported with --target=wasm32", 2) }
+        if cmd == "build" && !has_out { return usage(json, cmd) }
+    }
     if (tier == "--tier0" && (format == "--emit-llvm" || format == "--emit-ir")) ||
         (tier == "--release" && format == "--emit-obj") { return usage(json, cmd) }
     let i = split(path)
     let dir = if i == 0 { "." } else { path.slice(0, i - 1) }
     var p = Program.new()
     p.wasm = target == "wasm32"
+    p.wasm_export_pub = export_pub || has_dts
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
     p.suggest_edits = suggest_edits
@@ -519,7 +557,9 @@ fn main() -> i64 {
     if testing { return run_test_suite(mut p, emit, format != "", llvm, cache_target, plan, has_filter) }
     var outcomes = Vec[TestOutcome].new()
     lower_effects(mut p)
-    let status = build(mut p, bin, emit, run, format != "", llvm, first, mut outcomes)
-    if json && !run && status == 0 { println(format_ok_json(cmd, path, bin)) }
+    let status = build(mut p, bin, emit, dts, run, format != "", has_dts, llvm, first, mut outcomes)
+    if json && !run && status == 0 {
+        println(format_build_ok_json(path, bin, if has_dts { dts } else { "" }))
+    }
     status
 }

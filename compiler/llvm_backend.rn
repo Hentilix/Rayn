@@ -1359,47 +1359,117 @@ impl Emitter {
         if p.wasm { wasm_signatures(mut p, mut self.wasm_sigs) }
         if p.wasm && p.test_dispatch >= 0 { wasm_test_tape(mut self.out) }
         for f in p.functions { self.gen_fn(mut p, p.nodes[f]) }
-        let entry = p.nodes[p.entry]
         if p.wasm {
-            var args = Vec[u8].new()
-            var slot = 0
-            wasm_pad(mut self.wasm_sigs[entry.index], mut slot, "", mut args, " zeroinitializer")
-            let call = entry.ir + "(" + str_from_bytes(args) + ")"
-            vec_push_str(mut self.out, "define void @_start() {\n")
-            if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + call + "\n  ret void\n") }
-            else {
-                vec_push_str(mut self.out, "  %code = call i64 " + call + "\n  call void @rn_exit(i64 %code)\n  unreachable\n")
-            }
-            if p.test_dispatch >= 0 {
-                let disp = p.nodes[p.test_dispatch]
-                for variant in 0..2 {
-                    args.clear()
-                    slot = 0
-                    wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
-                    if args.len() > 0 { vec_push_str(mut args, ", ") }
-                    vec_push_str(mut args, "i64 %idx")
-                    wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
-                    if variant == 0 {
-                        vec_push_str(mut args, ", i64 " + i64_to_str(p.test_seed))
-                        vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test(i64 %idx) {\n")
-                    } else {
-                        vec_push_str(mut args, ", i64 %seed")
-                        vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test_seed(i64 %idx, i64 %seed) {\n")
-                    }
-                    wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "", mut args, " zeroinitializer")
-                    vec_push_str(mut self.out, "  %rc = call i64 " + disp.ir + "(" + str_from_bytes(args) + ")\n  ret i64 %rc\n")
+            if p.entry >= 0 {
+                let entry = p.nodes[p.entry]
+                var args = Vec[u8].new()
+                var slot = 0
+                wasm_pad(mut self.wasm_sigs[entry.index], mut slot, "", mut args, " zeroinitializer")
+                let call = entry.ir + "(" + str_from_bytes(args) + ")"
+                vec_push_str(mut self.out, "define void @_start() {\n")
+                if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + call + "\n  ret void\n") }
+                else {
+                    vec_push_str(mut self.out, "  %code = call i64 " + call + "\n  call void @rn_exit(i64 %code)\n  unreachable\n")
                 }
+                if p.test_dispatch >= 0 {
+                    let disp = p.nodes[p.test_dispatch]
+                    for variant in 0..2 {
+                        args.clear()
+                        slot = 0
+                        wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
+                        if args.len() > 0 { vec_push_str(mut args, ", ") }
+                        vec_push_str(mut args, "i64 %idx")
+                        wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "i64", mut args, " zeroinitializer")
+                        if variant == 0 {
+                            vec_push_str(mut args, ", i64 " + i64_to_str(p.test_seed))
+                            vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test(i64 %idx) {\n")
+                        } else {
+                            vec_push_str(mut args, ", i64 %seed")
+                            vec_push_str(mut self.out, "}\ndefine i64 @__rayn_run_test_seed(i64 %idx, i64 %seed) {\n")
+                        }
+                        wasm_pad(mut self.wasm_sigs[disp.index], mut slot, "", mut args, " zeroinitializer")
+                        vec_push_str(mut self.out, "  %rc = call i64 " + disp.ir + "(" + str_from_bytes(args) + ")\n  ret i64 %rc\n")
+                    }
+                }
+                vec_push_str(mut self.out, "}\n")
+            }
+            if p.wasm_export_pub && p.wasm_exports.len() > 0 {
+                self.gen_wasm_exports(mut p)
             }
         } else {
+            let entry = p.nodes[p.entry]
             vec_push_str(mut self.out, "define i32 @main(i32 %argc, ptr %argv) {\n  call void @rn_rt_init(i32 %argc, ptr %argv)\n")
             if entry.ty == p.unit { vec_push_str(mut self.out, "  call tailcc void " + entry.ir + "()\n  ret i32 0\n") }
             else {
                 vec_push_str(mut self.out, "  %code = call tailcc i64 " + entry.ir + "()\n  %rc = trunc i64 %code to i32\n  ret i32 %rc\n")
             }
+            vec_push_str(mut self.out, "}\n")
         }
-        vec_push_str(mut self.out, "}\n")
         str_from_bytes(self.out)
     }
+
+    fn gen_wasm_exports(mut self, mut p: Program) {
+        for idx in 0..p.wasm_exports.len() {
+            let f = p.nodes[p.wasm_exports[idx]]
+            let ret_abi = wasm_export_ir_type(mut p, f.ty)
+            var sig_params = Vec[u8].new()
+            var param = f.list
+            var k = 0
+            while param >= 0 {
+                if k > 0 { vec_push_str(mut sig_params, ", ") }
+                let pt = p.nodes[param].ty
+                vec_push_str(mut sig_params, wasm_export_ir_type(mut p, pt) + " %p" + i64_to_str(k))
+                k += 1
+                param = p.nodes[param].next
+            }
+            vec_push_str(mut self.out, "define " + ret_abi + " @__rayn_exp_" + f.s + "(" + str_from_bytes(sig_params) + ") #" + i64_to_str(idx) + " {\n")
+            var call_args = Vec[u8].new()
+            var slot = 0
+            param = f.list
+            k = 0
+            while param >= 0 {
+                let pt = p.nodes[param].ty
+                let ir_ty = p.nodes[pt].ir
+                let ks = i64_to_str(k)
+                var val = "%p" + ks
+                if pt == p.byte {
+                    val = "%c" + ks
+                    vec_push_str(mut self.out, "  " + val + " = trunc i32 %p" + ks + " to i8\n")
+                } else if pt == p.boolean {
+                    val = "%c" + ks
+                    vec_push_str(mut self.out, "  " + val + " = icmp ne i32 %p" + ks + ", 0\n")
+                }
+                wasm_pad(mut self.wasm_sigs[f.index], mut slot, ir_ty, mut call_args, " zeroinitializer")
+                if call_args.len() > 0 { vec_push_str(mut call_args, ", ") }
+                vec_push_str(mut call_args, ir_ty + " " + val)
+                k += 1
+                param = p.nodes[param].next
+            }
+            wasm_pad(mut self.wasm_sigs[f.index], mut slot, "", mut call_args, " zeroinitializer")
+            let call = f.ir + "(" + str_from_bytes(call_args) + ")"
+            if f.ty == p.unit {
+                vec_push_str(mut self.out, "  call void " + call + "\n  ret void\n")
+            } else if f.ty == p.byte {
+                vec_push_str(mut self.out, "  %raw = call i8 " + call + "\n  %res = zext i8 %raw to i32\n  ret i32 %res\n")
+            } else if f.ty == p.boolean {
+                vec_push_str(mut self.out, "  %raw = call i1 " + call + "\n  %res = zext i1 %raw to i32\n  ret i32 %res\n")
+            } else {
+                vec_push_str(mut self.out, "  %res = call " + ret_abi + " " + call + "\n  ret " + ret_abi + " %res\n")
+            }
+            vec_push_str(mut self.out, "}\n")
+        }
+        for idx in 0..p.wasm_exports.len() {
+            let f = p.nodes[p.wasm_exports[idx]]
+            vec_push_str(mut self.out, "attributes #" + i64_to_str(idx) + " = { \"wasm-export-name\"=\"" + f.s + "\" }\n")
+        }
+    }
+}
+
+fn wasm_export_ir_type(mut p: Program, t: i64) -> str {
+    if t == p.integer { return "i64" }
+    if t == p.float64 { return "double" }
+    if t == p.byte || t == p.boolean { return "i32" }
+    "void"
 }
 
 pub fn irgen(mut p: Program) -> str {

@@ -1700,8 +1700,10 @@ fn declare(mut p: Program, mut mono: Mono) {
         if !p.test_affected && (p.test_selected.len() > 0 || p.entry == -2) { synthesize_test_harness(mut p, mut mono) }
         return
     }
+    if p.wasm && p.wasm_export_pub { collect_wasm_exports(mut p) }
     let f = global(mut p, 0, "main")
     if tests > 0 && (f < 0 || p.nodes[f].file != 0 || p.nodes[f].k != .Fn) { return }
+    if p.wasm && p.wasm_export_pub && p.wasm_exports.len() > 0 && (f < 0 || p.nodes[f].file != 0 || p.nodes[f].k != .Fn) { return }
     if f >= 0 && p.nodes[f].k == .Fn && p.nodes[f].ty == p.float64 {
         panic(p.error(f, "invalid main return type: expected void or i64, got f64"))
     }
@@ -1712,6 +1714,47 @@ fn declare(mut p: Program, mut mono: Mono) {
     if p.nodes[f].req >= 0 { panic(p.error(f, "main cannot declare requires")) }
     if p.nodes[f].eff_kind != 0 { panic(p.error(f, "main cannot declare effects")) }
     p.entry = f
+}
+
+fn is_wasm_export_param_ty(mut p: Program, t: i64) -> bool {
+    t == p.integer || t == p.float64 || t == p.byte || t == p.boolean
+}
+
+fn is_wasm_export_ret_ty(mut p: Program, t: i64) -> bool {
+    t == p.unit || is_wasm_export_param_ty(mut p, t)
+}
+
+fn collect_wasm_exports(mut p: Program) {
+    var d = p.modules[0].items
+    while d >= 0 {
+        let n = p.nodes[d]
+        if n.k == .Fn && n.file == 0 && n.visible && n.owner < 0 {
+            if n.s == "memory" || n.s == "_start" || n.s == "__indirect_function_table" ||
+                (n.s.len() >= 7 && n.s.slice(0, 7) == "__rayn_") {
+                panic(p.error(d, "wasm export name '" + n.s + "' is reserved"))
+            }
+            if n.tparams >= 0 { panic(p.error(d, "wasm export '" + n.s + "' cannot be generic")) }
+            if n.eff_kind != 0 || n.effs >= 0 || n.throws >= 0 {
+                panic(p.error(d, "wasm export '" + n.s + "' cannot declare effects"))
+            }
+            if n.req >= 0 { panic(p.error(d, "wasm export '" + n.s + "' cannot declare requires")) }
+            var param = n.list
+            while param >= 0 {
+                let pn = p.nodes[param]
+                if pn.writable { panic(p.error(param, "wasm export '" + n.s + "' parameter '" + pn.s + "' cannot be mut")) }
+                if pn.take { panic(p.error(param, "wasm export '" + n.s + "' parameter '" + pn.s + "' cannot be take")) }
+                if !is_wasm_export_param_ty(mut p, pn.ty) {
+                    panic(p.error(param, "wasm export '" + n.s + "' has unsupported parameter type '" + p.nodes[pn.ty].s + "'"))
+                }
+                param = pn.next
+            }
+            if !is_wasm_export_ret_ty(mut p, n.ty) {
+                panic(p.error(d, "wasm export '" + n.s + "' has unsupported return type '" + p.nodes[n.ty].s + "'"))
+            }
+            p.wasm_exports.push(d)
+        }
+        d = n.next
+    }
 }
 
 fn builtin(mut p: Program, owner: i64, s: str, ret: i64, a: i64, b: i64, writable: bool) -> i64 {
