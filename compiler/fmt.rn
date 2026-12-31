@@ -62,7 +62,7 @@ fn scan(line: str, mut tokens: Vec[str]) -> str {
 }
 
 fn introduces(s: str) -> bool {
-    oneof(s, "if else while in match return throw become check requires ensures")
+    oneof(s, "if else while in match return throw become check requires ensures comptime")
 }
 
 fn prefix_position(prev: str) -> bool {

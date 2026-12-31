@@ -66,6 +66,7 @@ fn expression(mut p: Program, x: i64, min: i64) -> str {
     match n.k {
         .Name => n.s,
         .Literal => literal(n),
+        .Comptime => "comptime " + expression(mut p, n.a, 1),
         .Dot => {
             let base = if n.a < 0 { "" } else { expression(mut p, n.a, 11) }
             base + "." + n.s

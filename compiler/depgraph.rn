@@ -89,7 +89,7 @@ fn kind(k: NodeKind) -> i64 {
         .Proj => 31, .Effect => 32, .EffectOp => 33, .Handle => 34, .HandlerArm => 35,
         .Sim => 36, .Throw => 37, .Try => 38, .Resume => 39, .Deref => 40,
         .Zero => 41, .Check => 42, .Contract => 43, .Become => 44, .TypeParam => 45,
-        .Inst => 46, .Trait => 47, .TraitFn => 48, .Test => 49,
+        .Inst => 46, .Trait => 47, .TraitFn => 48, .Test => 49, .Comptime => 50,
         _ => panic("unexpected syntax in dependency graph")
     }
 }
@@ -161,6 +161,7 @@ fn tree(mut p: Program, mut g: Graph, mut h: Sip, x: i64) {
         }
         return
     }
+    if n.k == .Comptime && n.state == 1 { h.text(65, n.ir) }
     if n.k == .EffectOp { h.put(n.eff_kind) }
     if n.k == .Fn || n.k == .TraitFn || n.k == .Test {
         sequence(mut p, mut g, mut h, n.prov)

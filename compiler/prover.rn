@@ -360,8 +360,9 @@ impl Prover {
     fn eval_cond(mut self, mut p: Program, x: i64, no: i64) {
         if self.states[self.d].bottom { self.states[no].bottom = true; return }
         let n = p.nodes[x]
-        if n.k == .Literal {
-            if n.s == "true" { self.states[no].bottom = true }
+        if n.k == .Literal || n.k == .Comptime {
+            let truth = if n.k == .Literal { n.s == "true" } else { n.index != 0 }
+            if truth { self.states[no].bottom = true }
             else { self.copy_state(no, self.d); self.states[self.d].bottom = true }
             return
         }
@@ -751,6 +752,12 @@ impl Prover {
                     if v <= dbm_max() { value = number(v) }
                 } else if n.ty == p.string { value = number(n.size) }
                 else if n.ty == p.boolean { value = number(if n.s == "true" { 1 } else { 0 }) }
+            }
+            .Comptime => {
+                if n.ty == p.integer || n.ty == p.byte {
+                    if n.index >= -dbm_max() && n.index <= dbm_max() { value = number(n.index) }
+                } else if n.ty == p.string { value = number(n.size) }
+                else if n.ty == p.boolean { value = number(if n.index != 0 { 1 } else { 0 }) }
             }
             .Name => value = self.place(mut p, x)
             .Dot => {

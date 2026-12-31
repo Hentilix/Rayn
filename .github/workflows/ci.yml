@@ -54,3 +54,4 @@ jobs:
       - run: sh tests/stage10a/test_slice10a.sh
       - run: sh tests/stage10b/test_slice10b.sh
       - run: sh tests/stage10c/test_slice10c.sh
+      - run: sh tests/stage10d/test_slice10d.sh

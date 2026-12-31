@@ -11,6 +11,7 @@ fn is_safe_assume_expr(mut p: Program, x: i64) -> bool {
     let n = p.nodes[x]
     match n.k {
         .Literal => true
+        .Comptime => true
         .Name => true
         .Dot => {
             if n.sym < 0 { return false }
@@ -1253,6 +1254,11 @@ impl Emitter {
                 self.track(mut p, t, p.nodes[x].addr)
             }
             .Literal => {
+                if t == p.string { return "{ ptr " + self.constant(n.ir) + ", i64 " + i64_to_str(n.size) + " }" }
+                return n.ir
+            }
+            .Comptime => {
+                if t == p.unit { return "void" }
                 if t == p.string { return "{ ptr " + self.constant(n.ir) + ", i64 " + i64_to_str(n.size) + " }" }
                 return n.ir
             }

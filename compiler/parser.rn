@@ -302,6 +302,18 @@ impl Parser {
                 return x
             }
         }
+        if self.at("comptime") {
+            if next == "{" {
+                let x = self.node(mut p, .Comptime)
+                p.nodes[x].a = self.block(mut p)
+                return x
+            }
+            if next != "" && !oneof(next, ". ) [ ] } , ; ? .. ..= \n = += -= *= /= %= == != < <= > >= && || & | ^ << >> + * / %") {
+                let x = self.node(mut p, .Comptime)
+                p.nodes[x].a = self.expr(mut p, 1, head)
+                return x
+            }
+        }
         if self.eat("(") {
             let x = self.expr(mut p, 1, false)
             self.need(")")

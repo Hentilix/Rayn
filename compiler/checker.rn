@@ -1,8 +1,13 @@
 use lexer.{digit, oneof}
 use diag.{SuggestedEdit, diagnostic, edit_distance}
 use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence}
+use comptime.{eval_comptime_program}
 
-struct Checker { mono: Mono, tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
+struct Checker { mono: Mono, tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool, comptime_depth: i64, comptime_base: i64 }
+
+fn comptime_type(mut p: Program, t: i64) -> bool {
+    t == p.integer || t == p.byte || t == p.boolean || t == p.string || t == p.unit || t == p.never
+}
 
 fn scalar(mut p: Program, k: NodeKind, s: str, ir: str, size: i64) -> i64 {
     let t = p.add(k, 0, 1, 1, s)
@@ -2384,6 +2389,17 @@ impl Checker {
             }
             panic(suggest_typo(mut p, x, x, "unknown variable '" + p.nodes[x].s + "'", cands))
         }
+        if self.comptime_depth > 0 {
+            var v = self.locals
+            var inside = false
+            while v >= 0 && v != self.comptime_base {
+                if v == sym { inside = true; break }
+                v = p.nodes[v].scope
+            }
+            if !inside {
+                panic(p.error(x, "comptime cannot capture runtime variable '" + p.nodes[x].s + "'"))
+            }
+        }
         if self.contract && self.post && p.nodes[sym].take && p.nodes[p.nodes[sym].ty].is_must {
             panic(p.error(x, "cannot use consumed must parameter in ensures"))
         }
@@ -2412,6 +2428,7 @@ impl Checker {
         }
     }
     fn require_effect(mut self, mut p: Program, x: i64, e: i64, flags: i64, direct: i64) {
+        if self.comptime_depth > 0 { panic(p.error(x, "comptime cannot perform effect '" + p.nodes[e].s + "'")) }
         if self.sync && (flags & 5) != 0 { panic(p.error(x, "sync arm cannot abort or suspend")) }
         p.nodes[self.current].arms = x
         var h = self.handler
@@ -2843,13 +2860,26 @@ impl Checker {
             if s == "abs" { p.nodes[p.float64].state = p.nodes[p.float64].state | 1 }
             if s == "sqrt" { p.nodes[p.float64].state = p.nodes[p.float64].state | 2 }
         }
-        if fn_node.owner == p.integer {
-            if s == "saturating_add" { p.nodes[p.integer].state = p.nodes[p.integer].state | 1 }
-            if s == "saturating_sub" { p.nodes[p.integer].state = p.nodes[p.integer].state | 2 }
+        if self.comptime_depth == 0 {
+            if fn_node.owner == p.integer {
+                if s == "saturating_add" { p.nodes[p.integer].state = p.nodes[p.integer].state | 1 }
+                if s == "saturating_sub" { p.nodes[p.integer].state = p.nodes[p.integer].state | 2 }
+            }
+            if fn_node.owner == p.byte {
+                if s == "saturating_add" { p.nodes[p.byte].state = p.nodes[p.byte].state | 1 }
+                if s == "saturating_sub" { p.nodes[p.byte].state = p.nodes[p.byte].state | 2 }
+            }
         }
-        if fn_node.owner == p.byte {
-            if s == "saturating_add" { p.nodes[p.byte].state = p.nodes[p.byte].state | 1 }
-            if s == "saturating_sub" { p.nodes[p.byte].state = p.nodes[p.byte].state | 2 }
+        if self.comptime_depth > 0 {
+            if fn_node.k == .EffectOp {
+                panic(p.error(x, "comptime cannot perform effect operation '" + fn_node.s + "'"))
+            }
+            if fn_node.throws >= 0 {
+                panic(p.error(x, "comptime cannot call throwing function '" + fn_node.s + "'"))
+            }
+            if fn_node.effs >= 0 {
+                panic(p.error(x, "comptime cannot call effectful function '" + fn_node.s + "'"))
+            }
         }
         if fn_node.k == .EffectOp {
             self.require_effect(mut p, x, fn_node.owner, 1 << (fn_node.eff_kind - 1), f)
@@ -3119,19 +3149,63 @@ impl Checker {
         let b = n.b
         let save = self.locals
         if self.contract && n.k != .Name && n.k != .Literal && n.k != .Dot &&
-            n.k != .Unary && n.k != .Binary && n.k != .Call {
+            n.k != .Unary && n.k != .Binary && n.k != .Call && n.k != .Comptime {
             panic(p.error(x, "impure expression in contract"))
         }
         match n.k {
+            .Comptime => {
+                let old_depth = self.comptime_depth
+                let old_base = self.comptime_base
+                let old_contract = self.contract
+                let old_post = self.post
+                let old_loops = self.loops
+                let old_tail = self.tail
+                let old_handler = self.handler
+                let old_arm = self.arm
+                let old_sync = self.sync
+                let old_boundary = self.boundary
+                self.comptime_base = self.locals
+                self.comptime_depth = old_depth + 1
+                self.contract = false
+                self.post = false
+                self.loops = 0
+                self.tail = false
+                self.handler = -1
+                self.arm = -1
+                self.sync = false
+                self.boundary = false
+                let t = self.check(mut p, a, want)
+                self.comptime_depth = old_depth
+                self.comptime_base = old_base
+                self.contract = old_contract
+                self.post = old_post
+                self.loops = old_loops
+                self.tail = old_tail
+                self.handler = old_handler
+                self.arm = old_arm
+                self.sync = old_sync
+                self.boundary = old_boundary
+                if !comptime_type(mut p, t) {
+                    panic(p.error(x, "comptime unsupported result type '" + p.nodes[t].s + "'"))
+                }
+                t
+            }
             .Check => {
                 self.value(mut p, a, p.boolean)
                 let t = self.check(mut p, b, p.unit)
                 if t != p.never { panic(p.error(x, "check else branch must diverge")) }
                 if p.nodes[a].ty == p.never { p.never } else { p.unit }
             }
-            .Handle => self.check_handler(mut p, x, want)
-            .Sim => self.check_handler(mut p, x, want)
+            .Handle => {
+                if self.comptime_depth > 0 { panic(p.error(x, "comptime cannot use effect handler")) }
+                self.check_handler(mut p, x, want)
+            }
+            .Sim => {
+                if self.comptime_depth > 0 { panic(p.error(x, "comptime cannot use effect handler")) }
+                self.check_handler(mut p, x, want)
+            }
             .Try => {
+                if self.comptime_depth > 0 { panic(p.error(x, "comptime cannot use '?'")) }
                 self.resolve_throw(mut p, a)
                 if p.nodes[a].k != .Call { panic(suggest_remove_try(mut p, x, x)) }
                 p.nodes[a].throws = x
@@ -3140,6 +3214,7 @@ impl Checker {
                 t
             }
             .Throw => {
+                if self.comptime_depth > 0 { panic(p.error(x, "comptime cannot use throw")) }
                 self.resolve_throw(mut p, a)
                 var e = p.nodes[self.current].throws
                 var h = self.handler
@@ -3281,6 +3356,7 @@ impl Checker {
                 if rhs == p.never { p.never } else { p.unit }
             }
             .Become => {
+                if self.comptime_depth > 0 { panic(p.error(x, "become is not allowed directly inside comptime")) }
                 if self.handler >= 0 || self.arm >= 0 || self.boundary { panic(p.error(x, "become cannot cross handler")) }
                 if !self.tail { panic(p.error(x, "become must be in tail position")) }
                 self.resolve_throw(mut p, a)
@@ -3293,6 +3369,7 @@ impl Checker {
                 p.never
             }
             .Return => {
+                if self.comptime_depth > 0 { panic(p.error(x, "return is not allowed directly inside comptime")) }
                 if self.boundary { panic(p.error(x, "return escapes handler")) }
                 let t = p.nodes[self.current].ty
                 if a >= 0 {
@@ -4311,6 +4388,7 @@ impl Moves {
     fn walk(mut self, mut p: Program, x: i64, consume: bool) {
         if x < 0 { return }
         let n = p.nodes[x]
+        if n.k == .Comptime { return }
         if n.k == .Name {
             if n.sym < 0 { return }
             if consume && self.candidate(mut p, x) { p.nodes[x].move_val = true }
@@ -4437,7 +4515,7 @@ fn new_checker() -> Checker {
     Checker {
         mono: Mono { binds: Vec.new(), type_insts: Vec.new(), fn_insts: Vec.new(), type_depth: 0, cur_fn_depth: 0 },
         tail: true, contract: true, post: false, locals: -1, current: -1, loops: 0,
-        handler: -1, arm: -1, sync: false, boundary: false
+        handler: -1, arm: -1, sync: false, boundary: false, comptime_depth: 0, comptime_base: -1
     }
 }
 
@@ -4496,6 +4574,7 @@ pub fn check_program(mut p: Program) {
     var checker = new_checker()
     declare(mut p, mut checker.mono)
     check_fn_range(mut p, mut checker, 0)
+    eval_comptime_program(mut p)
     let ptr_size = if p.wasm { 4 } else { 8 }
     p.raw_ptr = scalar(mut p, .Ptr, "RawPtr", "ptr", ptr_size)
     if !p.test_affected { mark_moves(mut p) }

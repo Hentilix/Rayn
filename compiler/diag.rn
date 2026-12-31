@@ -164,6 +164,14 @@ pub fn classify_code(stage: i64, msg: str) -> str {
     if starts(msg, "private member ") { return "E0304" }
     if starts(msg, "recursive value type ") || starts(msg, "cannot store ") || starts(msg, "soa struct ") ||
         msg == "must field requires must struct" || msg == "nested ref type" || msg == "trait bound depth limit exceeded" || msg == "generic instantiation depth limit exceeded" { return "E0305" }
+    if starts(msg, "comptime step limit exceeded") { return "E0802" }
+    if starts(msg, "comptime recursion depth limit exceeded") { return "E0803" }
+    if msg == "comptime division by zero" || msg == "comptime modulo by zero" ||
+        msg == "comptime division overflow" || msg == "comptime invalid shift count" ||
+        msg == "comptime string index out of bounds" || msg == "comptime string slice out of bounds" { return "E0804" }
+    if starts(msg, "comptime assertion failed") || starts(msg, "comptime panic") { return "E0805" }
+    if starts(msg, "comptime ") || msg == "return is not allowed directly inside comptime" ||
+        msg == "become is not allowed directly inside comptime" { return "E0801" }
     if starts(msg, "become ") || starts(msg, "check else ") || msg == "break outside loop" ||
         msg == "continue outside loop" { return "E0306" }
     if starts(msg, "immutable ") || msg == "expected mut argument" || msg == "expected non-mut argument" ||
@@ -218,6 +226,11 @@ pub fn hint_for(code: str, msg: str) -> str {
         "E0602" => "Establish the callee's requires clauses before the call.",
         "E0603" => "Establish the ensures clauses on every return path.",
         "E0701" => "Remove host OS calls or build for --target=native.",
+        "E0801" => "Keep comptime expressions pure, self-contained and within supported scalar/str/void types.",
+        "E0802" => "Reduce comptime loop iterations or check for an infinite loop.",
+        "E0803" => "Reduce comptime recursion depth or check for missing base cases.",
+        "E0804" => "Check comptime divisors, shift counts and string bounds.",
+        "E0805" => "Fix the failing comptime assert condition or remove the panic.",
         _ => "Report this compiler error with a minimal reproducer."
     }
 }

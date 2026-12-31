@@ -294,6 +294,7 @@ impl Lower {
         if p.place(x) || n.k == .Index { return self.snapshot(mut p, self.path(mut p, x)) }
         match n.k {
             .Literal => return x
+            .Comptime => return x
             .Dot => {
                 if p.nodes[n.sym].k != .Field { return x }
                 let a = self.expr(mut p, n.a)

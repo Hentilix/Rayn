@@ -1515,6 +1515,19 @@ impl Emitter {
                 self.local_off[x] = v
             }
             .Literal => return self.literal(mut p, n)
+            .Comptime => {
+                if t == p.unit { return 0 }
+                if t == p.string {
+                    let dest = self.slot(16)
+                    self.constant(0, n.ir)
+                    self.store(0, dest)
+                    self.imm(0, n.size)
+                    self.store(0, dest + 8)
+                    return dest
+                }
+                self.imm(0, n.index)
+                return self.save()
+            }
             .Call => return self.invoke(mut p, n, false)
             .Become => return self.invoke(mut p, p.nodes[n.a], true)
             .Init => return self.construct(mut p, n)

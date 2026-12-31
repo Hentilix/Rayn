@@ -1,0 +1,610 @@
+use ast.{Program, NodeKind}
+
+enum ValKind { VInt, VByte, VBool, VStr, VVoid }
+enum FlowKind { Normal, Break, Continue, Return }
+
+struct Value { k: ValKind, iv: i64, sv: str }
+struct Binding { sym: i64, val: Value }
+
+struct Eval {
+    steps: i64,
+    depth: i64,
+    frame_base: i64,
+    env: Vec[Binding],
+    flow: FlowKind,
+    ret: Value
+}
+
+fn i64_min() -> i64 { -9223372036854775807 - 1 }
+fn i64_max() -> i64 { 9223372036854775807 }
+
+fn v_int(v: i64) -> Value { Value { k: .VInt, iv: v, sv: "" } }
+fn v_byte(v: i64) -> Value { Value { k: .VByte, iv: v & 255, sv: "" } }
+fn v_bool(b: bool) -> Value { Value { k: .VBool, iv: if b { 1 } else { 0 }, sv: "" } }
+fn v_str(s: str) -> Value { Value { k: .VStr, iv: 0, sv: s } }
+fn v_void() -> Value { Value { k: .VVoid, iv: 0, sv: "" } }
+
+fn supported_type(mut p: Program, t: i64) -> bool {
+    t == p.integer || t == p.byte || t == p.boolean || t == p.string || t == p.unit
+}
+
+fn supported_value_type(mut p: Program, t: i64) -> bool {
+    t == p.integer || t == p.byte || t == p.boolean || t == p.string
+}
+
+fn parse_nonneg_dec(s: str) -> i64 {
+    var v = 0
+    for i in 0..s.len() {
+        v = v * 10 + (i64.from(s.byte_at(i)) - 48)
+    }
+    v
+}
+
+fn u8_sat(v: i64) -> i64 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > i64_max() - b { return i64_max() }
+    if b < 0 && a < i64_min() - b { return i64_min() }
+    a + b
+}
+
+fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0 && a > i64_max() + b { return i64_max() }
+    if b > 0 && a < i64_min() + b { return i64_min() }
+    a - b
+}
+
+fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return 0 }
+    if a == i64_min() { return if b > 0 { i64_min() } else { i64_max() } }
+    if b == i64_min() { return if a > 0 { i64_min() } else { i64_max() } }
+    let neg = (a < 0) != (b < 0)
+    let aa = if a < 0 { -a } else { a }
+    let bb = if b < 0 { -b } else { b }
+    if aa > i64_max() / bb { return if neg { i64_min() } else { i64_max() } }
+    a * b
+}
+
+fn read_folded(mut p: Program, x: i64) -> Value {
+    let n = p.nodes[x]
+    let t = n.ty
+    if t == p.integer { return v_int(n.index) }
+    if t == p.byte { return v_byte(n.index) }
+    if t == p.boolean { return v_bool(n.index != 0) }
+    if t == p.string { return v_str(n.ir) }
+    v_void()
+}
+
+fn write_folded(mut p: Program, x: i64, val: Value) {
+    let t = p.nodes[x].ty
+    p.nodes[x].state = 1
+    if t == p.integer {
+        p.nodes[x].index = val.iv
+        p.nodes[x].ir = i64_to_str(val.iv)
+    } else if t == p.byte {
+        let b = val.iv & 255
+        p.nodes[x].index = b
+        p.nodes[x].ir = i64_to_str(b)
+    } else if t == p.boolean {
+        p.nodes[x].index = if val.iv != 0 { 1 } else { 0 }
+        p.nodes[x].ir = if val.iv != 0 { "true" } else { "false" }
+    } else if t == p.string {
+        p.nodes[x].ir = val.sv
+        p.nodes[x].size = val.sv.len()
+    } else {
+        p.nodes[x].ir = ""
+    }
+}
+
+fn eval_comptime_node(mut p: Program, x: i64) -> Value {
+    if p.nodes[x].state == 1 { return read_folded(mut p, x) }
+    if p.nodes[x].state == 2 {
+        panic(p.error(x, "comptime recursion depth limit exceeded (64 frames)"))
+    }
+    p.nodes[x].state = 2
+    var ev = Eval { steps: 0, depth: 0, frame_base: 0, env: Vec[Binding].new(), flow: .Normal, ret: v_void() }
+    let val = ev.eval_expr(mut p, p.nodes[x].a)
+    write_folded(mut p, x, val)
+    val
+}
+
+impl Eval {
+    fn tick(mut self, mut p: Program, x: i64) {
+        self.steps += 1
+        if self.steps > 100000 {
+            panic(p.error(x, "comptime step limit exceeded (100000 steps)"))
+        }
+    }
+
+    fn find_var(mut self, sym: i64) -> i64 {
+        var i = self.env.len() - 1
+        while i >= self.frame_base {
+            if self.env[i].sym == sym { return i }
+            i -= 1
+        }
+        -1
+    }
+
+    fn apply_binary(mut self, mut p: Program, x: i64, op: str, a: Value, b: Value) -> Value {
+        if a.k == .VStr {
+            if op == "+" { return v_str(a.sv + b.sv) }
+            if op == "==" { return v_bool(a.sv == b.sv) }
+            if op == "!=" { return v_bool(a.sv != b.sv) }
+            panic(p.error(x, "comptime unsupported string operator '" + op + "'"))
+        }
+        if a.k == .VBool {
+            if op == "==" { return v_bool(a.iv == b.iv) }
+            if op == "!=" { return v_bool(a.iv != b.iv) }
+            panic(p.error(x, "comptime unsupported bool operator '" + op + "'"))
+        }
+        if a.k == .VByte {
+            let x0 = a.iv & 255
+            let y0 = b.iv & 255
+            if op == "+" { return v_byte(x0 + y0) }
+            if op == "-" { return v_byte(x0 - y0) }
+            if op == "*" { return v_byte(x0 * y0) }
+            if op == "/" {
+                if y0 == 0 { panic(p.error(x, "comptime division by zero")) }
+                return v_byte(x0 / y0)
+            }
+            if op == "%" {
+                if y0 == 0 { panic(p.error(x, "comptime modulo by zero")) }
+                return v_byte(x0 % y0)
+            }
+            if op == "&" { return v_byte(x0 & y0) }
+            if op == "|" { return v_byte(x0 | y0) }
+            if op == "^" { return v_byte(x0 ^ y0) }
+            if op == "<<" {
+                if y0 < 0 || y0 >= 8 { panic(p.error(x, "comptime invalid shift count")) }
+                return v_byte(x0 << y0)
+            }
+            if op == ">>" {
+                if y0 < 0 || y0 >= 8 { panic(p.error(x, "comptime invalid shift count")) }
+                return v_byte(x0 >> y0)
+            }
+            if op == "==" { return v_bool(x0 == y0) }
+            if op == "!=" { return v_bool(x0 != y0) }
+            if op == "<" { return v_bool(x0 < y0) }
+            if op == "<=" { return v_bool(x0 <= y0) }
+            if op == ">" { return v_bool(x0 > y0) }
+            if op == ">=" { return v_bool(x0 >= y0) }
+            panic(p.error(x, "comptime unsupported u8 operator '" + op + "'"))
+        }
+        if a.k == .VInt {
+            let x0 = a.iv
+            let y0 = b.iv
+            if op == "+" { return v_int(x0 + y0) }
+            if op == "-" { return v_int(x0 - y0) }
+            if op == "*" { return v_int(x0 * y0) }
+            if op == "/" {
+                if y0 == 0 { panic(p.error(x, "comptime division by zero")) }
+                if x0 == i64_min() && y0 == -1 { panic(p.error(x, "comptime division overflow")) }
+                return v_int(x0 / y0)
+            }
+            if op == "%" {
+                if y0 == 0 { panic(p.error(x, "comptime modulo by zero")) }
+                if x0 == i64_min() && y0 == -1 { return v_int(0) }
+                return v_int(x0 % y0)
+            }
+            if op == "&" { return v_int(x0 & y0) }
+            if op == "|" { return v_int(x0 | y0) }
+            if op == "^" { return v_int(x0 ^ y0) }
+            if op == "<<" {
+                if y0 < 0 || y0 >= 64 { panic(p.error(x, "comptime invalid shift count")) }
+                return v_int(x0 << y0)
+            }
+            if op == ">>" {
+                if y0 < 0 || y0 >= 64 { panic(p.error(x, "comptime invalid shift count")) }
+                return v_int(x0 >> y0)
+            }
+            if op == "==" { return v_bool(x0 == y0) }
+            if op == "!=" { return v_bool(x0 != y0) }
+            if op == "<" { return v_bool(x0 < y0) }
+            if op == "<=" { return v_bool(x0 <= y0) }
+            if op == ">" { return v_bool(x0 > y0) }
+            if op == ">=" { return v_bool(x0 >= y0) }
+            panic(p.error(x, "comptime unsupported i64 operator '" + op + "'"))
+        }
+        panic(p.error(x, "comptime unsupported binary operand"))
+    }
+
+    fn eval_builtin(mut self, mut p: Program, x: i64, fn_node_id: i64, has_recv: bool, recv: Value, args: Vec[Value]) -> Value {
+        let fn_node = p.nodes[fn_node_id]
+        let s = fn_node.s
+        let owner = fn_node.owner
+        if owner < 0 {
+            if s == "i64_to_str" { return v_str(i64_to_str(args[0].iv)) }
+            if s == "assert" {
+                if args[0].iv == 0 {
+                    panic(p.error(x, "comptime assertion failed: " + args[1].sv))
+                }
+                return v_void()
+            }
+            if s == "panic" {
+                panic(p.error(x, "comptime panic: " + args[0].sv))
+            }
+            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+        }
+        if owner == p.integer {
+            if s == "from" { return v_int(args[0].iv & 255) }
+            if has_recv {
+                if s == "wrapping_add" { return v_int(recv.iv + args[0].iv) }
+                if s == "wrapping_sub" { return v_int(recv.iv - args[0].iv) }
+                if s == "wrapping_mul" { return v_int(recv.iv * args[0].iv) }
+                if s == "saturating_add" { return v_int(sat_add_i64(recv.iv, args[0].iv)) }
+                if s == "saturating_sub" { return v_int(sat_sub_i64(recv.iv, args[0].iv)) }
+                if s == "saturating_mul" { return v_int(sat_mul_i64(recv.iv, args[0].iv)) }
+            }
+            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+        }
+        if owner == p.byte {
+            if s == "truncate" { return v_byte(args[0].iv) }
+            if s == "saturate" { return v_byte(u8_sat(args[0].iv)) }
+            if has_recv {
+                let a = recv.iv & 255
+                let b = args[0].iv & 255
+                if s == "wrapping_add" { return v_byte(a + b) }
+                if s == "wrapping_sub" { return v_byte(a - b) }
+                if s == "wrapping_mul" { return v_byte(a * b) }
+                if s == "saturating_add" { return v_byte(u8_sat(a + b)) }
+                if s == "saturating_sub" { return v_byte(u8_sat(a - b)) }
+                if s == "saturating_mul" { return v_byte(u8_sat(a * b)) }
+            }
+            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+        }
+        if owner == p.string && has_recv {
+            if s == "len" { return v_int(recv.sv.len()) }
+            if s == "byte_at" {
+                let idx = args[0].iv
+                if idx < 0 || idx >= recv.sv.len() {
+                    panic(p.error(x, "comptime string index out of bounds"))
+                }
+                return v_byte(i64.from(recv.sv.byte_at(idx)))
+            }
+            if s == "slice" {
+                let lo = args[0].iv
+                let hi = args[1].iv
+                if lo < 0 || hi < lo || hi > recv.sv.len() {
+                    panic(p.error(x, "comptime string slice out of bounds"))
+                }
+                return v_str(recv.sv.slice(lo, hi))
+            }
+            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+        }
+        panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+    }
+
+    fn eval_call(mut self, mut p: Program, x: i64) -> Value {
+        self.tick(mut p, x)
+        let n = p.nodes[x]
+        let f = n.sym
+        if f < 0 { panic(p.error(x, "comptime cannot resolve call target")) }
+        let fn_node = p.nodes[f]
+        if fn_node.k != .Builtin && fn_node.k != .Fn {
+            panic(p.error(x, "comptime cannot call non-pure target '" + fn_node.s + "'"))
+        }
+        if fn_node.k == .Fn {
+            if fn_node.effs >= 0 || fn_node.throws >= 0 || fn_node.arms >= 0 {
+                panic(p.error(x, "comptime cannot call impure function '" + fn_node.s + "'"))
+            }
+            if !supported_type(mut p, fn_node.ty) {
+                panic(p.error(x, "comptime unsupported return type in '" + fn_node.s + "'"))
+            }
+            var pi = fn_node.list
+            while pi >= 0 {
+                let param = p.nodes[pi]
+                if param.writable || param.take || p.nodes[param.ty].k == .Ref {
+                    panic(p.error(x, "comptime cannot call function '" + fn_node.s + "' with mut/ref/take parameter"))
+                }
+                if !supported_value_type(mut p, param.ty) {
+                    panic(p.error(x, "comptime unsupported parameter type in '" + fn_node.s + "'"))
+                }
+                pi = param.next
+            }
+        }
+        var has_recv = false
+        var recv = v_void()
+        if n.b >= 0 {
+            has_recv = true
+            recv = self.eval_expr(mut p, n.b)
+            if self.flow != .Normal { return recv }
+        }
+        var args = Vec[Value].new()
+        var ai = n.list
+        while ai >= 0 {
+            let av = self.eval_expr(mut p, p.nodes[ai].a)
+            if self.flow != .Normal { return av }
+            args.push(av)
+            ai = p.nodes[ai].next
+        }
+        if fn_node.k == .Builtin {
+            return self.eval_builtin(mut p, x, f, has_recv, recv, args)
+        }
+        if self.depth >= 64 {
+            panic(p.error(x, "comptime recursion depth limit exceeded (64 frames)"))
+        }
+        let old_base = self.frame_base
+        let mark = self.env.len()
+        self.frame_base = mark
+        self.depth += 1
+        var pi = fn_node.list
+        var idx = 0
+        if has_recv && pi >= 0 {
+            self.env.push(Binding { sym: pi, val: recv })
+            pi = p.nodes[pi].next
+        }
+        while pi >= 0 {
+            self.env.push(Binding { sym: pi, val: args[idx] })
+            idx += 1
+            pi = p.nodes[pi].next
+        }
+        var res = self.eval_expr(mut p, fn_node.b)
+        if self.flow == .Return {
+            res = self.ret
+            self.flow = .Normal
+            self.ret = v_void()
+        }
+        while self.env.len() > mark { self.env.pop() }
+        self.frame_base = old_base
+        self.depth -= 1
+        if fn_node.ty == p.unit { return v_void() }
+        res
+    }
+
+    fn eval_expr(mut self, mut p: Program, x: i64) -> Value {
+        if x < 0 { return v_void() }
+        self.tick(mut p, x)
+        let n = p.nodes[x]
+        match n.k {
+            .Comptime => return eval_comptime_node(mut p, x),
+            .Literal => {
+                if n.ty == p.integer { return v_int(n.index) }
+                if n.ty == p.byte { return v_byte(parse_nonneg_dec(n.ir)) }
+                if n.ty == p.boolean { return v_bool(n.s == "true") }
+                if n.ty == p.string { return v_str(n.ir) }
+                panic(p.error(x, "comptime unsupported literal type"))
+            }
+            .Name => {
+                let idx = self.find_var(n.sym)
+                if idx < 0 {
+                    panic(p.error(x, "comptime cannot capture runtime variable '" + n.s + "'"))
+                }
+                return self.env[idx].val
+            }
+            .Unary => {
+                if n.s == "-" && p.nodes[n.a].k == .Literal && p.nodes[n.a].s == "9223372036854775808" {
+                    return v_int(i64_min())
+                }
+                let a = self.eval_expr(mut p, n.a)
+                if self.flow != .Normal { return a }
+                if n.s == "!" { return v_bool(a.iv == 0) }
+                if n.s == "-" {
+                    if n.ty == p.byte { return v_byte(0 - a.iv) }
+                    if n.ty == p.integer { return v_int(0 - a.iv) }
+                    panic(p.error(x, "comptime unsupported unary '-'"))
+                }
+                if n.s == "~" {
+                    if n.ty == p.byte { return v_byte(a.iv ^ -1) }
+                    if n.ty == p.integer { return v_int(a.iv ^ -1) }
+                    panic(p.error(x, "comptime unsupported unary '~'"))
+                }
+                panic(p.error(x, "comptime unsupported unary operator '" + n.s + "'"))
+            }
+            .Binary => {
+                if n.s == "&&" {
+                    let a = self.eval_expr(mut p, n.a)
+                    if self.flow != .Normal { return a }
+                    if a.iv == 0 { return v_bool(false) }
+                    let b = self.eval_expr(mut p, n.b)
+                    if self.flow != .Normal { return b }
+                    return v_bool(b.iv != 0)
+                }
+                if n.s == "||" {
+                    let a = self.eval_expr(mut p, n.a)
+                    if self.flow != .Normal { return a }
+                    if a.iv != 0 { return v_bool(true) }
+                    let b = self.eval_expr(mut p, n.b)
+                    if self.flow != .Normal { return b }
+                    return v_bool(b.iv != 0)
+                }
+                let a = self.eval_expr(mut p, n.a)
+                if self.flow != .Normal { return a }
+                let b = self.eval_expr(mut p, n.b)
+                if self.flow != .Normal { return b }
+                return self.apply_binary(mut p, x, n.s, a, b)
+            }
+            .Block => {
+                let mark = self.env.len()
+                var val = v_void()
+                var i = n.list
+                while i >= 0 {
+                    val = self.eval_expr(mut p, i)
+                    if self.flow != .Normal { break }
+                    i = p.nodes[i].next
+                }
+                while self.env.len() > mark { self.env.pop() }
+                if self.flow != .Normal { return val }
+                if n.ty == p.unit { return v_void() }
+                return val
+            }
+            .Let => {
+                if !supported_type(mut p, n.ty) {
+                    panic(p.error(x, "comptime unsupported local type"))
+                }
+                let val = self.eval_expr(mut p, n.a)
+                if self.flow != .Normal { return val }
+                self.env.push(Binding { sym: x, val: val })
+                return v_void()
+            }
+            .Assign => {
+                if p.nodes[n.a].k != .Name {
+                    panic(p.error(x, "comptime unsupported assignment target"))
+                }
+                let rhs = self.eval_expr(mut p, n.b)
+                if self.flow != .Normal { return rhs }
+                let sym = p.nodes[n.a].sym
+                let idx = self.find_var(sym)
+                if idx < 0 {
+                    panic(p.error(n.a, "comptime cannot capture runtime variable '" + p.nodes[n.a].s + "'"))
+                }
+                if n.s == "=" {
+                    self.env[idx].val = rhs
+                } else {
+                    let op = n.s.slice(0, n.s.len() - 1)
+                    self.env[idx].val = self.apply_binary(mut p, x, op, self.env[idx].val, rhs)
+                }
+                return v_void()
+            }
+            .If => {
+                let cond = self.eval_expr(mut p, n.a)
+                if self.flow != .Normal { return cond }
+                if cond.iv != 0 { return self.eval_expr(mut p, n.b) }
+                if n.c >= 0 { return self.eval_expr(mut p, n.c) }
+                return v_void()
+            }
+            .While => {
+                while true {
+                    self.tick(mut p, x)
+                    let cond = self.eval_expr(mut p, n.a)
+                    if self.flow != .Normal { break }
+                    if cond.iv == 0 { break }
+                    let _ = self.eval_expr(mut p, n.c)
+                    if self.flow == .Break {
+                        self.flow = .Normal
+                        break
+                    }
+                    if self.flow == .Continue {
+                        self.flow = .Normal
+                    } else if self.flow != .Normal {
+                        break
+                    }
+                }
+                return v_void()
+            }
+            .For => {
+                if n.b < 0 {
+                    panic(p.error(x, "comptime unsupported for-in collection"))
+                }
+                let lo = self.eval_expr(mut p, n.a)
+                if self.flow != .Normal { return lo }
+                let hi = self.eval_expr(mut p, n.b)
+                if self.flow != .Normal { return hi }
+                var cur = lo.iv
+                let end = hi.iv
+                let mark = self.env.len()
+                self.env.push(Binding { sym: x, val: v_int(cur) })
+                while true {
+                    if n.inclusive {
+                        if cur > end { break }
+                    } else {
+                        if cur >= end { break }
+                    }
+                    self.tick(mut p, x)
+                    self.env[mark].val = v_int(cur)
+                    let _ = self.eval_expr(mut p, n.c)
+                    if self.flow == .Break {
+                        self.flow = .Normal
+                        break
+                    }
+                    if self.flow == .Continue {
+                        self.flow = .Normal
+                    } else if self.flow != .Normal {
+                        break
+                    }
+                    if n.inclusive && cur == end { break }
+                    cur += 1
+                }
+                while self.env.len() > mark { self.env.pop() }
+                return v_void()
+            }
+            .Break => {
+                self.flow = .Break
+                return v_void()
+            }
+            .Continue => {
+                self.flow = .Continue
+                return v_void()
+            }
+            .Return => {
+                let val = if n.a >= 0 { self.eval_expr(mut p, n.a) } else { v_void() }
+                if self.flow != .Normal { return val }
+                self.ret = val
+                self.flow = .Return
+                return val
+            }
+            .Become => {
+                let val = self.eval_call(mut p, n.a)
+                if self.flow != .Normal { return val }
+                self.ret = val
+                self.flow = .Return
+                return val
+            }
+            .Match => {
+                let scrut = self.eval_expr(mut p, n.a)
+                if self.flow != .Normal { return scrut }
+                var arm = n.list
+                while arm >= 0 {
+                    let pat = p.nodes[arm].a
+                    let pn = p.nodes[pat]
+                    var matched = false
+                    if pn.k == .Name && pn.s == "_" {
+                        matched = true
+                    } else if pn.k == .Literal || (pn.k == .Unary && pn.s == "-" && p.nodes[pn.a].k == .Literal) {
+                        let pv = self.eval_expr(mut p, pat)
+                        if self.flow != .Normal { return pv }
+                        if scrut.k == .VStr { matched = scrut.sv == pv.sv }
+                        else { matched = scrut.iv == pv.iv }
+                    } else {
+                        panic(p.error(pat, "comptime unsupported match pattern"))
+                    }
+                    if matched { return self.eval_expr(mut p, p.nodes[arm].b) }
+                    arm = p.nodes[arm].next
+                }
+                return v_void()
+            }
+            .Call => return self.eval_call(mut p, x),
+            _ => panic(p.error(x, "comptime unsupported expression"))
+        }
+    }
+}
+
+fn walk_comptime_seq(mut p: Program, head: i64) {
+    var x = head
+    while x >= 0 {
+        walk_comptime(mut p, x)
+        x = p.nodes[x].next
+    }
+}
+
+fn walk_comptime(mut p: Program, x: i64) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    if n.k == .Comptime {
+        let _ = eval_comptime_node(mut p, x)
+        return
+    }
+    if n.k == .Literal { return }
+    if n.k == .Handle { walk_comptime_seq(mut p, n.arms) }
+    walk_comptime_seq(mut p, n.list)
+    if n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block {
+        walk_comptime(mut p, n.a)
+    }
+    if n.k == .Call && n.b >= 0 {
+        let callee = if p.nodes[n.a].k == .Inst { p.nodes[n.a].a } else { n.a }
+        if p.nodes[callee].a != n.b { walk_comptime(mut p, n.b) }
+    } else {
+        walk_comptime(mut p, n.b)
+    }
+    if n.k != .Throw { walk_comptime(mut p, n.c) }
+}
+
+pub fn eval_comptime_program(mut p: Program) {
+    for f in p.functions {
+        let fn_node = p.nodes[f]
+        walk_comptime_seq(mut p, fn_node.req)
+        walk_comptime_seq(mut p, fn_node.ens)
+        walk_comptime(mut p, fn_node.b)
+    }
+}
