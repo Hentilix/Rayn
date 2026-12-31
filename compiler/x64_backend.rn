@@ -1005,6 +1005,92 @@ impl Emitter {
             self.extend()
             return self.save()
         }
+        if s == "saturate" {
+            let nonneg = self.label()
+            let done = self.label()
+            self.load(0, a)
+            self.three(0x48, 0x85, 0xc0)
+            self.jcc(9, nonneg)
+            self.two(0x31, 0xc0)
+            self.jump(done)
+            self.bind(nonneg)
+            self.two(0x48, 0x3d)
+            self.word(255)
+            self.jcc(6, done)
+            self.imm(0, 255)
+            self.bind(done)
+            return self.save()
+        }
+        if s == "wrapping_add" || s == "wrapping_sub" || s == "wrapping_mul" {
+            self.load(0, v)
+            self.load(1, a)
+            if s == "wrapping_add" { self.three(0x48, 0x01, 0xc8) }
+            else if s == "wrapping_sub" { self.three(0x48, 0x29, 0xc8) }
+            else { self.three(0x48, 0x0f, 0xaf); self.byte(0xc1) }
+            if f.owner == p.byte { self.extend() }
+            return self.save()
+        }
+        if s == "saturating_add" {
+            let ok = self.label()
+            self.load(0, v)
+            self.load(1, a)
+            self.three(0x48, 0x01, 0xc8)
+            if f.owner == p.byte {
+                self.two(0x48, 0x3d)
+                self.word(255)
+                self.jcc(6, ok)
+                self.imm(0, 255)
+            } else {
+                self.jcc(1, ok)
+                self.three(0x48, 0xc1, 0xf8)
+                self.byte(0x3f)
+                self.imm(2, -9223372036854775808)
+                self.three(0x48, 0x31, 0xd0)
+            }
+            self.bind(ok)
+            return self.save()
+        }
+        if s == "saturating_sub" {
+            let ok = self.label()
+            self.load(0, v)
+            self.load(1, a)
+            self.three(0x48, 0x29, 0xc8)
+            if f.owner == p.byte {
+                self.jcc(3, ok)
+                self.two(0x31, 0xc0)
+            } else {
+                self.jcc(1, ok)
+                self.three(0x48, 0xc1, 0xf8)
+                self.byte(0x3f)
+                self.imm(2, -9223372036854775808)
+                self.three(0x48, 0x31, 0xd0)
+            }
+            self.bind(ok)
+            return self.save()
+        }
+        if s == "saturating_mul" {
+            let ok = self.label()
+            self.load(0, v)
+            self.load(1, a)
+            self.three(0x48, 0x0f, 0xaf)
+            self.byte(0xc1)
+            if f.owner == p.byte {
+                self.two(0x48, 0x3d)
+                self.word(255)
+                self.jcc(6, ok)
+                self.imm(0, 255)
+            } else {
+                self.jcc(1, ok)
+                self.load(0, v)
+                self.three(0x48, 0x31, 0xc8)
+                self.three(0x48, 0xc1, 0xf8)
+                self.byte(0x3f)
+                self.imm(2, 9223372036854775807)
+                self.three(0x48, 0x31, 0xd0)
+            }
+            self.bind(ok)
+            return self.save()
+        }
         if s == "len" { return v + 8 }
         if s == "byte_at" {
             self.lea(7, v)

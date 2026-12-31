@@ -20,7 +20,7 @@ pub struct Node {
     pub module: i64, pub ty: i64, pub sym: i64, pub owner: i64, pub base: i64, pub scope: i64,
     pub index: i64, pub state: i64, pub size: i64, pub align: i64,
     pub eff_kind: i64, pub effs: i64, pub throws: i64, pub arms: i64,
-    // proof bits: bounds 1, nonzero 2, safe signed division 4, no signed wrap 8.
+    // proof bits: bounds 1, nonzero 2, safe signed division 4, no signed wrap 8, no unsigned wrap 16.
     pub req: i64, pub ens: i64, pub proof: i64,
     pub move_val: bool, pub has_drop: bool,
     pub ir: str, pub addr: str, pub copy_fn: str

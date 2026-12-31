@@ -276,6 +276,9 @@ impl Prover {
         self.fresh(i) && self.fresh(len) && self.states[self.d].get(0, i.v) <= i.c &&
             self.states[self.d].get(i.v, len.v) <= len.c - i.c - width
     }
+    fn non_neg(mut self, e: LinearExpr) -> bool {
+        self.fresh(e) && self.states[self.d].get(0, e.v) <= e.c
+    }
     // A vector with a multi-byte stride can never exceed INT64_MAX/2
     // elements. Widening can drop i's absolute bound while retaining i <= len.
     fn room_to_add(mut self, mut p: Program, x: i64) -> bool {
@@ -304,7 +307,38 @@ impl Prover {
                 (self.fresh(left) && self.states[self.d].get(0, left.v) < dbm_inf()) { self.mark(mut p, x, 4) }
             return unknown()
         }
+        if op == "*" {
+            if self.fresh(left) && self.fresh(right) {
+                let lo_l_raw = self.states[self.d].get(0, left.v)
+                let hi_l_raw = self.states[self.d].get(left.v, 0)
+                let lo_r_raw = self.states[self.d].get(0, right.v)
+                let hi_r_raw = self.states[self.d].get(right.v, 0)
+                if lo_l_raw < dbm_inf() && hi_l_raw < dbm_inf() && lo_r_raw < dbm_inf() && hi_r_raw < dbm_inf() {
+                    let lo_l = -lo_l_raw + left.c
+                    let hi_l = hi_l_raw + left.c
+                    let lo_r = -lo_r_raw + right.c
+                    let hi_r = hi_r_raw + right.c
+                    let al = if lo_l < 0 { -lo_l } else { lo_l }
+                    let bl = if hi_l < 0 { -hi_l } else { hi_l }
+                    let ml = if al > bl { al } else { bl }
+                    let ar = if lo_r < 0 { -lo_r } else { lo_r }
+                    let br = if hi_r < 0 { -hi_r } else { hi_r }
+                    let mr = if ar > br { ar } else { br }
+                    if ml == 0 || mr <= 9223372036854775807 / ml {
+                        self.mark(mut p, x, if lo_l >= 0 && lo_r >= 0 { 24 } else { 8 })
+                    }
+                }
+            }
+            return unknown()
+        }
         if (op != "+" && op != "-") || !self.fresh(left) || !self.fresh(right) { return unknown() }
+        if op == "+" && self.non_neg(left) && self.non_neg(right) {
+            self.mark(mut p, x, 16)
+        }
+        if op == "-" && self.non_neg(left) && self.non_neg(right) &&
+            self.states[self.d].get(right.v, left.v) <= left.c - right.c {
+            self.mark(mut p, x, 24)
+        }
         var a = left
         var b = right
         if op == "+" && a.v == 0 { a = right; b = left }
@@ -435,6 +469,9 @@ impl Prover {
         if s == "byte_at" || s == "get" || s == "set" {
             if self.bounds(first, receiver) { self.mark(mut p, x, 1) }
         }
+        if f.owner == p.byte && s == "try_from" {
+            if self.bounds(first, number(256)) { self.mark(mut p, x, 1) }
+        }
         let v = receiver.v
         if v > 0 {
             if s == "clear" { self.assign_linear(v, number(0)) }
@@ -522,7 +559,10 @@ impl Prover {
             if p.nodes[i].writable { self.kill_place(mut p, p.nodes[i].a) }
             i = p.nodes[i].next
         }
-        if f.k == .Builtin { return self.builtin(mut p, x, receiver, first) }
+        if f.k == .Builtin {
+            if f.throws >= 0 { self.effect(mut p, f.throws, -1) }
+            return self.builtin(mut p, x, receiver, first)
+        }
         if f.k == .EffectOp { self.effect(mut p, f.owner, n.sym) }
         var eff = f.effs
         while eff >= 0 {

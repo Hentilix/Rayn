@@ -125,6 +125,18 @@ fn invoke(mut p: Program, f: i64, a: i64) -> i64 {
     arg(mut p, x, a)
     x
 }
+fn find_builtin(mut p: Program, owner: i64, s: str) -> i64 {
+    for f in p.builtins {
+        if p.nodes[f].owner == owner && p.nodes[f].s == s { return f }
+    }
+    panic("missing builtin " + s)
+}
+fn float_bits(mut p: Program, hex: str, bits: i64) -> i64 {
+    let x = node(mut p, .Literal, p.float64, -1, -1)
+    p.nodes[x].ir = hex
+    p.nodes[x].index = bits
+    x
+}
 fn forever(mut p: Program, b: i64, body: i64) {
     let yes = node(mut p, .Literal, p.boolean, -1, -1)
     p.nodes[yes].ir = "true"
@@ -537,6 +549,33 @@ impl Lower {
             p.nodes[p.nodes[c].scope].writable = a.writable
             formal = p.nodes[formal].next
             i = a.next
+        }
+        if f.k == .Builtin && f.s == "try_from" {
+            let arg_val = p.nodes[p.nodes[c].list].a
+            let trunc_fn = find_builtin(mut p, f.owner, "truncate")
+            if f.owner == p.byte && (n.proof & 1) != 0 {
+                return self.snapshot(mut p, invoke(mut p, trunc_fn, arg_val))
+            }
+            let val = self.snapshot(mut p, arg_val)
+            let ok = self.label(mut p)
+            var in_range = -1
+            var msg = ""
+            if f.owner == p.byte {
+                in_range = binary(mut p, binary(mut p, val, ">=", num(mut p, 0)), "&&", binary(mut p, val, "<=", num(mut p, 255)))
+                msg = "u8.try_from: out of range"
+            } else {
+                let lo = float_bits(mut p, "0xC3E0000000000000", -4332462841530417152)
+                let hi = float_bits(mut p, "0x43E0000000000000", 4890909195324358656)
+                in_range = binary(mut p, binary(mut p, val, ">=", lo), "&&", binary(mut p, val, "<", hi))
+                msg = "i64.try_from: out of range"
+            }
+            self.branch(mut p, in_range, ok)
+            let text = node(mut p, .Literal, p.string, -1, -1)
+            p.nodes[text].ir = msg
+            p.nodes[text].size = msg.len()
+            self.perform(mut p, invoke(mut p, p.nodes[f.throws].list, text))
+            self.b = ok
+            return self.snapshot(mut p, invoke(mut p, trunc_fn, val))
         }
         if f.k == .EffectOp { return self.perform(mut p, c) }
         if f.k == .Fn && (f.eff_kind & 4) != 0 { return self.child_call(mut p, c) }
@@ -1311,6 +1350,9 @@ pub fn lower_effects(mut p: Program) {
         if n.k == .HandlerArm && n.owner >= 0 { p.nodes[n.owner].payload = true }
         if n.k == .Call && n.sym >= 0 && p.nodes[n.sym].k == .EffectOp {
             p.nodes[p.nodes[n.sym].owner].payload = true
+        }
+        if n.k == .Call && n.sym >= 0 && p.nodes[n.sym].k == .Builtin && p.nodes[n.sym].throws >= 0 {
+            p.nodes[p.nodes[n.sym].throws].payload = true
         }
         if n.k == .Throw && n.sym >= 0 { p.nodes[p.nodes[n.sym].owner].payload = true }
         if (n.k == .Handle && n.eff_kind == 3) || (n.k == .Fn && (n.eff_kind & 4) != 0) { ctl = true }

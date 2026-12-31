@@ -6,6 +6,55 @@ fn needs_drop(mut p: Program, t: i64) -> bool {
     p.nodes[t].copy_fn != "" || p.nodes[t].has_drop
 }
 
+fn is_safe_assume_expr(mut p: Program, x: i64) -> bool {
+    if x < 0 { return false }
+    let n = p.nodes[x]
+    match n.k {
+        .Literal => true
+        .Name => true
+        .Dot => {
+            if n.sym < 0 { return false }
+            let k = p.nodes[n.sym].k
+            (k == .Field || k == .SoaCol) && is_safe_assume_expr(mut p, n.a)
+        }
+        .Unary => (n.s == "!" || n.s == "-" || n.s == "~") && is_safe_assume_expr(mut p, n.a)
+        .Binary => {
+            if n.s == "/" || n.s == "%" { return false }
+            if n.a < 0 || n.b < 0 { return false }
+            if p.nodes[n.a].ty == p.string || p.nodes[n.b].ty == p.string { return false }
+            is_safe_assume_expr(mut p, n.a) && is_safe_assume_expr(mut p, n.b)
+        }
+        .Call => {
+            if n.sym < 0 { return false }
+            let f = p.nodes[n.sym]
+            if f.k != .Builtin { return false }
+            if f.s != "len" && f.s != "from" && !(f.s == "truncate" && f.owner == p.byte) { return false }
+            if n.b >= 0 && !is_safe_assume_expr(mut p, n.b) { return false }
+            var i = n.list
+            while i >= 0 {
+                if !is_safe_assume_expr(mut p, p.nodes[i].a) { return false }
+                i = p.nodes[i].next
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn has_safe_assume(mut p: Program) -> bool {
+    for id in p.functions {
+        let f = p.nodes[id]
+        if f.req >= 0 && (f.eff_kind & 4) == 0 {
+            var c = f.req
+            while c >= 0 {
+                if is_safe_assume_expr(mut p, p.nodes[c].a) { return true }
+                c = p.nodes[c].next
+            }
+        }
+    }
+    false
+}
+
 struct Emitter {
     drops: Vec[DropSlot], loop_mark: i64,
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
@@ -566,7 +615,11 @@ impl Emitter {
                 }
             }
         }
-        let flags = if t == p.integer && (op == "+" || op == "-") && (proof & 8) != 0 { " nsw" } else { "" }
+        var flags = ""
+        if t == p.integer && (op == "+" || op == "-" || op == "*") {
+            if (proof & 16) != 0 { flags += " nuw" }
+            if (proof & 8) != 0 { flags += " nsw" }
+        }
         self.ins(opcode(op, t == p.byte) + flags + " " + ty + " " + a + ", " + b)
     }
     fn logic(mut self, mut p: Program, n: Node, a: str) -> str {
@@ -806,6 +859,67 @@ impl Emitter {
         }
         if s == "from" { return self.ins("zext i8 " + a + " to i64") }
         if s == "truncate" { return self.ins("trunc i64 " + a + " to i8") }
+        if s == "saturate" {
+            let neg = self.ins("icmp slt i64 " + a + ", 0")
+            let c0 = self.ins("select i1 " + neg + ", i64 0, i64 " + a)
+            let hi = self.ins("icmp sgt i64 " + c0 + ", 255")
+            let c1 = self.ins("select i1 " + hi + ", i64 255, i64 " + c0)
+            return self.ins("trunc i64 " + c1 + " to i8")
+        }
+        if s == "wrapping_add" || s == "wrapping_sub" || s == "wrapping_mul" {
+            let ty = p.nodes[f.owner].ir
+            let op = if s == "wrapping_add" { "add" } else if s == "wrapping_sub" { "sub" } else { "mul" }
+            return self.ins(op + " " + ty + " " + v + ", " + a)
+        }
+        if s == "saturating_add" {
+            if f.owner == p.integer { return self.ins("call i64 @llvm.sadd.sat.i64(i64 " + v + ", i64 " + a + ")") }
+            return self.ins("call i8 @llvm.uadd.sat.i8(i8 " + v + ", i8 " + a + ")")
+        }
+        if s == "saturating_sub" {
+            if f.owner == p.integer { return self.ins("call i64 @llvm.ssub.sat.i64(i64 " + v + ", i64 " + a + ")") }
+            return self.ins("call i8 @llvm.usub.sat.i8(i8 " + v + ", i8 " + a + ")")
+        }
+        if s == "saturating_mul" {
+            if f.owner == p.byte {
+                let lv = self.ins("zext i8 " + v + " to i32")
+                let rv = self.ins("zext i8 " + a + " to i32")
+                let prod = self.ins("mul nuw i32 " + lv + ", " + rv)
+                let ov = self.ins("icmp ugt i32 " + prod + ", 255")
+                let clamped = self.ins("select i1 " + ov + ", i32 255, i32 " + prod)
+                return self.ins("trunc i32 " + clamped + " to i8")
+            }
+            let v_neg = self.ins("icmp slt i64 " + v + ", 0")
+            let v_abs_neg = self.ins("sub i64 0, " + v)
+            let uv = self.ins("select i1 " + v_neg + ", i64 " + v_abs_neg + ", i64 " + v)
+            let a_neg = self.ins("icmp slt i64 " + a + ", 0")
+            let a_abs_neg = self.ins("sub i64 0, " + a)
+            let ua = self.ins("select i1 " + a_neg + ", i64 " + a_abs_neg + ", i64 " + a)
+            let vh = self.ins("lshr i64 " + uv + ", 32")
+            let vl = self.ins("and i64 " + uv + ", 4294967295")
+            let ah = self.ins("lshr i64 " + ua + ", 32")
+            let al = self.ins("and i64 " + ua + ", 4294967295")
+            let p0 = self.ins("mul nuw i64 " + vl + ", " + al)
+            let p1 = self.ins("mul nuw i64 " + vh + ", " + al)
+            let p2 = self.ins("mul nuw i64 " + vl + ", " + ah)
+            let vh_nz = self.ins("icmp ne i64 " + vh + ", 0")
+            let ah_nz = self.ins("icmp ne i64 " + ah + ", 0")
+            let both_hi = self.ins("and i1 " + vh_nz + ", " + ah_nz)
+            let mid = self.ins("add i64 " + p1 + ", " + p2)
+            let mid_hi = self.ins("lshr i64 " + mid + ", 32")
+            let mid_ov = self.ins("icmp ne i64 " + mid_hi + ", 0")
+            let mid_lo = self.ins("shl i64 " + mid + ", 32")
+            let low_sum = self.ins("add i64 " + p0 + ", " + mid_lo)
+            let carry = self.ins("icmp ult i64 " + low_sum + ", " + p0)
+            let ov1 = self.ins("or i1 " + both_hi + ", " + mid_ov)
+            let ov_hi = self.ins("or i1 " + ov1 + ", " + carry)
+            let xored = self.ins("xor i64 " + v + ", " + a)
+            let sign_neg = self.ins("icmp slt i64 " + xored + ", 0")
+            let limit = self.ins("select i1 " + sign_neg + ", i64 -9223372036854775808, i64 9223372036854775807")
+            let over_lim = self.ins("icmp ugt i64 " + low_sum + ", " + limit)
+            let ov = self.ins("or i1 " + ov_hi + ", " + over_lim)
+            let prod = self.ins("mul i64 " + v + ", " + a)
+            return self.ins("select i1 " + ov + ", i64 " + limit + ", i64 " + prod)
+        }
         if s == "len" { return self.extract("%rn.str", v, 1) }
         if s == "byte_at" { return self.load(mut p, p.byte, self.element(mut p, p.string, v, a, (n.proof & 1) != 0)) }
         if s == "slice" {
@@ -1273,11 +1387,28 @@ impl Emitter {
             if !param.writable && !param.by_ptr { self.track(mut p, param.ty, p.nodes[i].addr) }
             i = param.next
         }
+        if f.req >= 0 && (f.eff_kind & 4) == 0 {
+            var c = f.req
+            while c >= 0 {
+                if is_safe_assume_expr(mut p, p.nodes[c].a) { self.emit_assume(mut p, p.nodes[c].a) }
+                c = p.nodes[c].next
+            }
+        }
         let v = self.gen_owned(mut p, f.b)
         if f.ty == p.unit { self.unwind(mut p, 0); self.emit("ret void") }
         else if !self.terminated { self.return_value(mut p, f.ty, v) }
         self.drops.clear()
         self.finish()
+    }
+    fn emit_assume(mut self, mut p: Program, x: i64) {
+        let n = p.nodes[x]
+        if n.k == .Binary && n.s == "&&" {
+            self.emit_assume(mut p, n.a)
+            self.emit_assume(mut p, n.b)
+            return
+        }
+        let cond = self.generate(mut p, x)
+        if !self.terminated { self.emit("call void @llvm.assume(i1 " + cond + ")") }
     }
 
     fn module(mut self, mut p: Program) -> str {
@@ -1339,6 +1470,13 @@ impl Emitter {
         let float_ops = p.nodes[p.float64].state
         if (float_ops & 1) != 0 { vec_push_str(mut self.out, "declare double @llvm.fabs.f64(double)\n") }
         if (float_ops & 2) != 0 { vec_push_str(mut self.out, "declare double @llvm.sqrt.f64(double)\n") }
+        let int_ops = p.nodes[p.integer].state
+        if (int_ops & 1) != 0 { vec_push_str(mut self.out, "declare i64 @llvm.sadd.sat.i64(i64, i64)\n") }
+        if (int_ops & 2) != 0 { vec_push_str(mut self.out, "declare i64 @llvm.ssub.sat.i64(i64, i64)\n") }
+        let byte_ops = p.nodes[p.byte].state
+        if (byte_ops & 1) != 0 { vec_push_str(mut self.out, "declare i8 @llvm.uadd.sat.i8(i8, i8)\n") }
+        if (byte_ops & 2) != 0 { vec_push_str(mut self.out, "declare i8 @llvm.usub.sat.i8(i8, i8)\n") }
+        if has_safe_assume(mut p) { vec_push_str(mut self.out, "declare void @llvm.assume(i1)\n") }
         for t in p.simds {
             let ty = p.nodes[t]
             let init = if ty.a == p.float64 { "double, " } else { "" }

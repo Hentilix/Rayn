@@ -1819,6 +1819,19 @@ fn primitives(mut p: Program) {
     builtin(mut p, p.float64, "abs", p.float64, -1, -1, false)
     builtin(mut p, p.float64, "sqrt", p.float64, -1, -1, false)
     builtin(mut p, p.byte, "truncate", p.byte, p.integer, -1, false)
+    builtin(mut p, p.byte, "saturate", p.byte, p.integer, -1, false)
+    builtin(mut p, p.integer, "wrapping_add", p.integer, p.integer, -1, false)
+    builtin(mut p, p.integer, "wrapping_sub", p.integer, p.integer, -1, false)
+    builtin(mut p, p.integer, "wrapping_mul", p.integer, p.integer, -1, false)
+    builtin(mut p, p.integer, "saturating_add", p.integer, p.integer, -1, false)
+    builtin(mut p, p.integer, "saturating_sub", p.integer, p.integer, -1, false)
+    builtin(mut p, p.integer, "saturating_mul", p.integer, p.integer, -1, false)
+    builtin(mut p, p.byte, "wrapping_add", p.byte, p.byte, -1, false)
+    builtin(mut p, p.byte, "wrapping_sub", p.byte, p.byte, -1, false)
+    builtin(mut p, p.byte, "wrapping_mul", p.byte, p.byte, -1, false)
+    builtin(mut p, p.byte, "saturating_add", p.byte, p.byte, -1, false)
+    builtin(mut p, p.byte, "saturating_sub", p.byte, p.byte, -1, false)
+    builtin(mut p, p.byte, "saturating_mul", p.byte, p.byte, -1, false)
     builtin(mut p, p.string, "len", p.integer, -1, -1, false)
     builtin(mut p, p.string, "byte_at", p.byte, p.integer, -1, false)
     builtin(mut p, p.string, "slice", p.string, p.integer, p.integer, false)
@@ -1829,6 +1842,16 @@ fn primitive(mut p: Program, owner: i64, s: str) -> i64 {
         if p.nodes[f].owner == owner && p.nodes[f].s == s { return f }
     }
     if owner < 0 { return -1 }
+    if owner == p.byte && s == "try_from" {
+        let f = builtin(mut p, p.byte, "try_from", p.byte, p.integer, -1, false)
+        p.nodes[f].throws = throwing(mut p, p.string, f)
+        return f
+    }
+    if owner == p.integer && s == "try_from" {
+        let f = builtin(mut p, p.integer, "try_from", p.integer, p.float64, -1, false)
+        p.nodes[f].throws = throwing(mut p, p.string, f)
+        return f
+    }
     let ty = p.nodes[owner]
     if ty.k == .SoaCol && s == "len" { return builtin(mut p, owner, s, p.integer, -1, -1, false) }
     if ty.k == .Simd {
@@ -2701,7 +2724,7 @@ impl Checker {
             if f < 0 { f = primitive(mut p, -1, s) }
         } else if callee.k == .Dot {
             let left = callee.a
-            let static = s == "from_i64" || s == "from_u8" || s == "from_bits" || s == "from" || s == "truncate" || s == "new"
+            let static = s == "from_i64" || s == "from_u8" || s == "from_bits" || s == "from" || s == "try_from" || s == "truncate" || s == "saturate" || s == "new"
             if left < 0 { f = variant(mut p, key, want) }
             else {
                 // Only a variant necessarily returns its owner. Static methods
@@ -2819,6 +2842,14 @@ impl Checker {
         if fn_node.owner == p.float64 {
             if s == "abs" { p.nodes[p.float64].state = p.nodes[p.float64].state | 1 }
             if s == "sqrt" { p.nodes[p.float64].state = p.nodes[p.float64].state | 2 }
+        }
+        if fn_node.owner == p.integer {
+            if s == "saturating_add" { p.nodes[p.integer].state = p.nodes[p.integer].state | 1 }
+            if s == "saturating_sub" { p.nodes[p.integer].state = p.nodes[p.integer].state | 2 }
+        }
+        if fn_node.owner == p.byte {
+            if s == "saturating_add" { p.nodes[p.byte].state = p.nodes[p.byte].state | 1 }
+            if s == "saturating_sub" { p.nodes[p.byte].state = p.nodes[p.byte].state | 2 }
         }
         if fn_node.k == .EffectOp {
             self.require_effect(mut p, x, fn_node.owner, 1 << (fn_node.eff_kind - 1), f)
