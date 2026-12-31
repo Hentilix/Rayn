@@ -41,7 +41,7 @@ fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_import
     var ignored = Vec[str].new()
     while !parser.at("") {
         let d = parser.declaration(mut p)
-        if p.nodes[d].k == .Test && (id != 0 || (p.cmd != "test" && p.cmd != "check" && p.cmd != "outline" && p.cmd != "fmt")) {
+        if p.nodes[d].k == .Test && (id != 0 || (p.cmd != "test" && p.cmd != "check" && p.cmd != "lint" && p.cmd != "outline" && p.cmd != "fmt")) {
             // Even unused arena slots change production symbol numbers. Keep
             // just the names for duplicate diagnostics in this module.
             let t = p.nodes[d]

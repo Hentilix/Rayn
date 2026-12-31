@@ -22,6 +22,18 @@ pub fn offset_to_line_col(src: str, offset: i64) -> LineCol {
     LineCol { line: line, col: col }
 }
 
+pub fn line_col_to_offset(src: str, line: i64, col: i64) -> i64 {
+    if line < 1 || col < 1 { return -1 }
+    var cur_line = 1
+    var cur_col = 1
+    for i in 0..src.len() {
+        if cur_line == line && cur_col == col { return i }
+        if src.byte_at(i) == b'\n' { cur_line += 1; cur_col = 1 } else { cur_col += 1 }
+    }
+    if cur_line == line && cur_col == col { return src.len() }
+    -1
+}
+
 pub fn edit_distance(a: str, b: str, limit: i64) -> i64 {
     let m = a.len()
     let n = b.len()
@@ -247,6 +259,17 @@ pub fn format_edits_json(edits: Vec[SuggestedEdit]) -> str {
             ",\"applicability\":" + json_quote(e.applicability) + "}"
     }
     out + "]"
+}
+
+pub fn format_diag_entry_json(severity: str, code: str, path: str, line: i64, col: i64, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit]) -> str {
+    let extra = if include_edits { ",\"suggested_edits\":" + format_edits_json(edits) } else { "" }
+    "{\"severity\":" + json_quote(severity) +
+        ",\"code\":" + json_quote(code) +
+        ",\"file\":" + json_quote(path) +
+        ",\"line\":" + i64_to_str(line) +
+        ",\"col\":" + i64_to_str(col) +
+        ",\"message\":" + json_quote(msg) +
+        ",\"hint\":" + json_quote(hint) + extra + "}"
 }
 
 pub fn format_error_json_with_edits(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit]) -> str {

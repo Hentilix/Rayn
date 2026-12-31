@@ -1,0 +1,569 @@
+use ast.{Program, Node, NodeKind}
+use diag.{SuggestedEdit, line_col_to_offset, json_quote, format_diag_entry_json}
+
+struct LocalState {
+    start_byte: i64,
+    end_byte: i64,
+    line: i64,
+    col: i64,
+    name: str,
+    writable: bool,
+    read: bool,
+    written: bool
+}
+
+struct ImportState {
+    node: i64,
+    sym: i64,
+    module: i64,
+    name: str,
+    line: i64,
+    col: i64,
+    whole_mod: bool,
+    used: bool
+}
+
+struct UnreachableHit {
+    line: i64,
+    col: i64
+}
+
+struct LintDiag {
+    code: str,
+    line: i64,
+    col: i64,
+    message: str,
+    hint: str,
+    edits: Vec[SuggestedEdit]
+}
+
+struct LintCtx {
+    locals: Vec[LocalState],
+    imports: Vec[ImportState],
+    unreach: Vec[UnreachableHit]
+}
+
+fn str_lt(a: str, b: str) -> bool {
+    var i = 0
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) { return a.byte_at(i) < b.byte_at(i) }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+fn diag_lt(a: LintDiag, b: LintDiag) -> bool {
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    if a.code != b.code { return str_lt(a.code, b.code) }
+    str_lt(a.message, b.message)
+}
+
+fn sort_diags(mut diags: Vec[LintDiag]) {
+    var i = 1
+    while i < diags.len() {
+        let cur = diags[i]
+        var j = i
+        while j > 0 && diag_lt(cur, diags[j - 1]) {
+            diags[j] = diags[j - 1]
+            j -= 1
+        }
+        diags[j] = cur
+        i += 1
+    }
+}
+
+fn find_or_add_local(mut ctx: LintCtx, n: Node) -> i64 {
+    if n.file != 0 { return -1 }
+    for i in 0..ctx.locals.len() {
+        if ctx.locals[i].start_byte == n.start_byte { return i }
+    }
+    ctx.locals.push(LocalState {
+        start_byte: n.start_byte,
+        end_byte: n.end_byte,
+        line: n.line,
+        col: n.col,
+        name: n.s,
+        writable: n.writable,
+        read: false,
+        written: false
+    })
+    ctx.locals.len() - 1
+}
+
+fn mark_local_read(mut p: Program, mut ctx: LintCtx, sym: i64) {
+    if sym < 0 { return }
+    let n = p.nodes[sym]
+    if n.k != .Let || n.file != 0 { return }
+    let idx = find_or_add_local(mut ctx, n)
+    if idx >= 0 { ctx.locals[idx].read = true }
+}
+
+fn mark_local_written(mut p: Program, mut ctx: LintCtx, sym: i64) {
+    if sym < 0 { return }
+    let n = p.nodes[sym]
+    if n.k != .Let || n.file != 0 { return }
+    let idx = find_or_add_local(mut ctx, n)
+    if idx >= 0 { ctx.locals[idx].written = true }
+}
+
+fn root_var(mut p: Program, expr: i64) -> i64 {
+    if expr < 0 { return -1 }
+    let b = p.nodes[expr].base
+    if b >= 0 { return b }
+    var cur = expr
+    while cur >= 0 {
+        let k = p.nodes[cur].k
+        if k == .Dot || k == .Index || k == .Deref {
+            cur = p.nodes[cur].a
+        } else {
+            break
+        }
+    }
+    if cur >= 0 && p.nodes[cur].k == .Name { return p.nodes[cur].sym }
+    -1
+}
+
+fn record_unreachable(mut ctx: LintCtx, line: i64, col: i64) {
+    for i in 0..ctx.unreach.len() {
+        if ctx.unreach[i].line == line && ctx.unreach[i].col == col { return }
+    }
+    ctx.unreach.push(UnreachableHit { line: line, col: col })
+}
+
+fn is_diverging_stmt(mut p: Program, stmt: i64) -> bool {
+    let k = p.nodes[stmt].k
+    if k == .Return || k == .Break || k == .Continue || k == .Become || k == .Throw {
+        return true
+    }
+    k != .Let && k != .For && p.nodes[stmt].ty == p.never
+}
+
+fn mark_import_by_sym(mut ctx: LintCtx, sym: i64) {
+    if sym < 0 { return }
+    for i in 0..ctx.imports.len() {
+        if (!ctx.imports[i].whole_mod && ctx.imports[i].sym == sym) ||
+            (ctx.imports[i].whole_mod && ctx.imports[i].node == sym) {
+            ctx.imports[i].used = true
+        }
+    }
+}
+
+fn mark_import_by_name(mut ctx: LintCtx, name: str, allow_whole: bool, allow_selective: bool) {
+    for i in 0..ctx.imports.len() {
+        if ctx.imports[i].name != name { continue }
+        if ctx.imports[i].whole_mod && allow_whole { ctx.imports[i].used = true }
+        if !ctx.imports[i].whole_mod && allow_selective { ctx.imports[i].used = true }
+    }
+}
+
+fn mark_import_trait(mut p: Program, mut ctx: LintCtx, trait_node: i64) {
+    if trait_node < 0 { return }
+    let tfile = p.nodes[trait_node].file
+    for i in 0..ctx.imports.len() {
+        if !ctx.imports[i].whole_mod && ctx.imports[i].sym == trait_node {
+            ctx.imports[i].used = true
+        } else if ctx.imports[i].whole_mod && ctx.imports[i].module == tfile {
+            ctx.imports[i].used = true
+        }
+    }
+}
+
+fn mark_import_type(mut p: Program, mut ctx: LintCtx, ty: i64) {
+    if ty < 0 { return }
+    var cur = ty
+    var depth = 0
+    while cur >= 0 && depth < 16 {
+        mark_import_by_sym(mut ctx, cur)
+        let n = p.nodes[cur]
+        if n.owner >= 0 { mark_import_by_sym(mut ctx, n.owner) }
+        if n.k == .Ref || n.k == .Vector || n.k == .SoaVec || n.k == .Simd {
+            cur = n.a
+            depth += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn mark_semantic_node(mut p: Program, mut ctx: LintCtx, x: i64) {
+    let n = p.nodes[x]
+    if n.ty >= 0 { mark_import_type(mut p, mut ctx, n.ty) }
+    if n.sym >= 0 {
+        mark_import_by_sym(mut ctx, n.sym)
+        let sn = p.nodes[n.sym]
+        if sn.owner >= 0 {
+            mark_import_by_sym(mut ctx, sn.owner)
+            let so = p.nodes[sn.owner]
+            if so.owner >= 0 { mark_import_by_sym(mut ctx, so.owner) }
+        }
+    }
+    if n.owner >= 0 {
+        mark_import_by_sym(mut ctx, n.owner)
+    }
+    if n.k == .Call && n.sym >= 0 && p.nodes[n.sym].k == .Fn {
+        let f = n.sym
+        var trait_node = -1
+        let fo = p.nodes[f].owner
+        if fo >= 0 && p.nodes[fo].k == .Impl && p.nodes[fo].b >= 0 {
+            trait_node = p.nodes[fo].sym
+        }
+        if trait_node < 0 {
+            for i in 0..p.fn_origins.len() {
+                let orig = p.fn_origins[i]
+                if orig.inst == f && orig.impl_node >= 0 && p.nodes[orig.impl_node].b >= 0 {
+                    trait_node = p.nodes[orig.impl_node].sym
+                    break
+                }
+            }
+        }
+        if trait_node < 0 {
+            for i in 0..p.impls.len() {
+                let imp_node = p.impls[i]
+                var mf = p.nodes[imp_node].list
+                while mf >= 0 {
+                    if mf == f {
+                        trait_node = p.nodes[imp_node].sym
+                        break
+                    }
+                    mf = p.nodes[mf].next
+                }
+                if trait_node >= 0 { break }
+            }
+        }
+        if trait_node >= 0 { mark_import_trait(mut p, mut ctx, trait_node) }
+    }
+}
+
+fn walk_syntax_seq(mut p: Program, mut ctx: LintCtx, head: i64) {
+    var x = head
+    while x >= 0 {
+        walk_syntax_imports(mut p, mut ctx, x)
+        x = p.nodes[x].next
+    }
+}
+
+fn walk_syntax_imports(mut p: Program, mut ctx: LintCtx, x: i64) {
+    if x < 0 { return }
+    let n = p.nodes[x]
+    if n.k == .Literal { return }
+    if n.k == .Type {
+        if n.a >= 0 {
+            mark_import_by_name(mut ctx, p.nodes[n.a].s, true, false)
+        } else {
+            mark_import_by_name(mut ctx, n.s, false, true)
+        }
+        walk_syntax_seq(mut p, mut ctx, n.list)
+        return
+    }
+    if n.k == .Dot && n.a >= 0 {
+        let lhs = p.nodes[n.a]
+        if lhs.k == .Name && lhs.sym < 0 {
+            mark_import_by_name(mut ctx, lhs.s, true, true)
+        }
+    }
+    if n.k == .Name {
+        if n.sym >= 0 {
+            let sk = p.nodes[n.sym].k
+            if sk != .Let && sk != .Param && sk != .For && sk != .Name {
+                mark_import_by_sym(mut ctx, n.sym)
+            }
+        } else {
+            mark_import_by_name(mut ctx, n.s, false, true)
+        }
+    }
+    if n.k == .Fn || n.k == .TraitFn || n.k == .Test {
+        walk_syntax_seq(mut p, mut ctx, n.prov)
+        if n.throws >= 0 && p.nodes[n.throws].k == .Effect {
+            mark_import_type(mut p, mut ctx, p.nodes[n.throws].ty)
+        } else {
+            walk_syntax_imports(mut p, mut ctx, n.throws)
+        }
+        walk_syntax_seq(mut p, mut ctx, n.effs)
+        walk_syntax_seq(mut p, mut ctx, n.req)
+        walk_syntax_seq(mut p, mut ctx, n.ens)
+    }
+    if n.k == .Handle { walk_syntax_seq(mut p, mut ctx, n.arms) }
+    walk_syntax_seq(mut p, mut ctx, n.tparams)
+    walk_syntax_seq(mut p, mut ctx, n.list)
+    if n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block {
+        walk_syntax_imports(mut p, mut ctx, n.a)
+    }
+    if n.k == .Call && n.b >= 0 {
+        let callee = if p.nodes[n.a].k == .Inst { p.nodes[n.a].a } else { n.a }
+        if p.nodes[callee].a != n.b { walk_syntax_imports(mut p, mut ctx, n.b) }
+    } else {
+        walk_syntax_imports(mut p, mut ctx, n.b)
+    }
+    if n.k != .Throw { walk_syntax_imports(mut p, mut ctx, n.c) }
+}
+
+fn walk_assign_lhs(mut p: Program, mut ctx: LintCtx, x: i64) {
+    if x < 0 { return }
+    mark_semantic_node(mut p, mut ctx, x)
+    let n = p.nodes[x]
+    if n.k == .Name { return }
+    if n.k == .Dot {
+        walk_assign_lhs(mut p, mut ctx, n.a)
+        return
+    }
+    if n.k == .Index {
+        walk_assign_lhs(mut p, mut ctx, n.a)
+        walk_checked(mut p, mut ctx, n.b)
+        return
+    }
+    walk_checked(mut p, mut ctx, x)
+}
+
+fn walk_checked_seq(mut p: Program, mut ctx: LintCtx, head: i64) {
+    var x = head
+    while x >= 0 {
+        walk_checked(mut p, mut ctx, x)
+        x = p.nodes[x].next
+    }
+}
+
+fn walk_checked(mut p: Program, mut ctx: LintCtx, x: i64) {
+    if x < 0 { return }
+    mark_semantic_node(mut p, mut ctx, x)
+    let n = p.nodes[x]
+    if n.k == .Literal { return }
+    if n.k == .Let {
+        let _ = find_or_add_local(mut ctx, n)
+        walk_checked(mut p, mut ctx, n.b)
+        walk_checked(mut p, mut ctx, n.a)
+        return
+    }
+    if n.k == .Name {
+        if n.sym >= 0 { mark_local_read(mut p, mut ctx, n.sym) }
+        return
+    }
+    if n.k == .Assign {
+        let target = if p.nodes[n.a].k == .Index && !p.place(n.a) { p.nodes[n.a].a } else { n.a }
+        mark_local_written(mut p, mut ctx, root_var(mut p, target))
+        if n.s == "=" {
+            walk_assign_lhs(mut p, mut ctx, n.a)
+        } else {
+            walk_checked(mut p, mut ctx, n.a)
+        }
+        walk_checked(mut p, mut ctx, n.b)
+        return
+    }
+    if n.k == .Call {
+        let receiver = n.b
+        let f = n.sym
+        if receiver >= 0 && f >= 0 {
+            let fn_node = p.nodes[f]
+            if fn_node.k == .Fn {
+                let param = fn_node.list
+                if param >= 0 && p.nodes[param].a < 0 {
+                    var writes_recv = p.nodes[param].writable
+                    var pi = p.nodes[param].list
+                    while pi >= 0 {
+                        if p.nodes[pi].k == .Proj && p.nodes[pi].writable { writes_recv = true }
+                        pi = p.nodes[pi].next
+                    }
+                    if writes_recv { mark_local_written(mut p, mut ctx, root_var(mut p, receiver)) }
+                }
+            } else if fn_node.k == .Builtin &&
+                (fn_node.s == "push" || fn_node.s == "pop" || fn_node.s == "set" || fn_node.s == "clear") {
+                mark_local_written(mut p, mut ctx, root_var(mut p, receiver))
+            }
+        }
+        var ai = n.list
+        while ai >= 0 {
+            if p.nodes[ai].writable {
+                mark_local_written(mut p, mut ctx, root_var(mut p, p.nodes[ai].a))
+            }
+            ai = p.nodes[ai].next
+        }
+        walk_checked(mut p, mut ctx, n.a)
+        if receiver >= 0 {
+            let callee = if p.nodes[n.a].k == .Inst { p.nodes[n.a].a } else { n.a }
+            if p.nodes[callee].a != receiver { walk_checked(mut p, mut ctx, receiver) }
+        }
+        walk_checked_seq(mut p, mut ctx, n.list)
+        return
+    }
+    if n.k == .Block {
+        var diverged = false
+        var reported = false
+        var stmt = n.list
+        while stmt >= 0 {
+            if diverged && !reported {
+                record_unreachable(mut ctx, p.nodes[stmt].line, p.nodes[stmt].col)
+                reported = true
+            }
+            walk_checked(mut p, mut ctx, stmt)
+            if !diverged && is_diverging_stmt(mut p, stmt) {
+                diverged = true
+            }
+            stmt = p.nodes[stmt].next
+        }
+        return
+    }
+    if n.k == .Handle { walk_checked_seq(mut p, mut ctx, n.arms) }
+    walk_checked_seq(mut p, mut ctx, n.list)
+    if n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block {
+        walk_checked(mut p, mut ctx, n.a)
+    }
+    walk_checked(mut p, mut ctx, n.b)
+    if n.k != .Throw { walk_checked(mut p, mut ctx, n.c) }
+}
+
+pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
+    var ctx = LintCtx { locals: Vec.new(), imports: Vec.new(), unreach: Vec.new() }
+    var d = p.modules[0].items
+    while d >= 0 {
+        let n = p.nodes[d]
+        if n.k == .Use {
+            if n.list >= 0 {
+                var item = n.list
+                while item >= 0 {
+                    let it = p.nodes[item]
+                    ctx.imports.push(ImportState {
+                        node: item,
+                        sym: it.sym,
+                        module: n.module,
+                        name: it.s,
+                        line: it.line,
+                        col: it.col,
+                        whole_mod: false,
+                        used: false
+                    })
+                    item = it.next
+                }
+            } else {
+                ctx.imports.push(ImportState {
+                    node: d,
+                    sym: -1,
+                    module: n.module,
+                    name: n.s,
+                    line: n.line,
+                    col: n.col,
+                    whole_mod: true,
+                    used: false
+                })
+            }
+        } else {
+            walk_syntax_imports(mut p, mut ctx, d)
+        }
+        d = n.next
+    }
+    for i in 0..p.functions.len() {
+        let f = p.functions[i]
+        let fn_node = p.nodes[f]
+        if fn_node.file != 0 { continue }
+        mark_semantic_node(mut p, mut ctx, f)
+        walk_checked_seq(mut p, mut ctx, fn_node.list)
+        walk_checked(mut p, mut ctx, fn_node.a)
+        walk_checked_seq(mut p, mut ctx, fn_node.req)
+        walk_checked_seq(mut p, mut ctx, fn_node.ens)
+        walk_checked(mut p, mut ctx, fn_node.b)
+    }
+    let path = p.modules[0].path
+    let src = if p.suggest_edits { read_file(path) } else { "" }
+    var diags = Vec[LintDiag].new()
+    for i in 0..ctx.locals.len() {
+        let loc = ctx.locals[i]
+        if loc.name.len() > 0 && loc.name.byte_at(0) == b'_' { continue }
+        if !loc.read {
+            var edits = Vec[SuggestedEdit].new()
+            if p.suggest_edits && !loc.written {
+                let off = line_col_to_offset(src, loc.line, loc.col)
+                if off >= 0 && off + loc.name.len() <= src.len() && src.slice(off, off + loc.name.len()) == loc.name {
+                    edits.push(SuggestedEdit {
+                        file: path,
+                        start_byte: off,
+                        end_byte: off,
+                        replacement: "_",
+                        description: "prefix '" + loc.name + "' with '_'",
+                        applicability: "machine-applicable"
+                    })
+                }
+            }
+            diags.push(LintDiag {
+                code: "W0001",
+                line: loc.line,
+                col: loc.col,
+                message: "unused local variable '" + loc.name + "'",
+                hint: "Prefix with '_' or remove the unused binding.",
+                edits: edits
+            })
+        } else if loc.writable && !loc.written {
+            var edits = Vec[SuggestedEdit].new()
+            if p.suggest_edits && loc.start_byte >= 0 && loc.end_byte > loc.start_byte &&
+                loc.end_byte <= src.len() && src.slice(loc.start_byte, loc.end_byte) == "var" {
+                edits.push(SuggestedEdit {
+                    file: path,
+                    start_byte: loc.start_byte,
+                    end_byte: loc.end_byte,
+                    replacement: "let",
+                    description: "change 'var' to 'let' for '" + loc.name + "'",
+                    applicability: "machine-applicable"
+                })
+            }
+            diags.push(LintDiag {
+                code: "W0002",
+                line: loc.line,
+                col: loc.col,
+                message: "variable '" + loc.name + "' does not need to be mutable",
+                hint: "Change 'var' to 'let'.",
+                edits: edits
+            })
+        }
+    }
+    for i in 0..ctx.imports.len() {
+        let imp = ctx.imports[i]
+        if !imp.used {
+            let msg = if imp.whole_mod {
+                "unused module import '" + imp.name + "'"
+            } else {
+                "unused import '" + imp.name + "'"
+            }
+            diags.push(LintDiag {
+                code: "W0003",
+                line: imp.line,
+                col: imp.col,
+                message: msg,
+                hint: "Remove the unused import.",
+                edits: Vec.new()
+            })
+        }
+    }
+    for i in 0..ctx.unreach.len() {
+        let hit = ctx.unreach[i]
+        diags.push(LintDiag {
+            code: "W0004",
+            line: hit.line,
+            col: hit.col,
+            message: "unreachable statement",
+            hint: "Remove the unreachable statement or check preceding control flow.",
+            edits: Vec.new()
+        })
+    }
+    sort_diags(mut diags)
+    let ok = !(deny_warnings && diags.len() > 0)
+    if p.json {
+        var out = "{\"version\":1,\"command\":\"lint\",\"ok\":" + (if ok { "true" } else { "false" }) +
+            ",\"file\":" + json_quote(path) + ",\"diagnostics\":["
+        for i in 0..diags.len() {
+            if i > 0 { out += "," }
+            let item = diags[i]
+            out += format_diag_entry_json("warning", item.code, path, item.line, item.col, item.message, item.hint, p.suggest_edits, item.edits)
+        }
+        out += "]}"
+        println(out)
+    } else {
+        for i in 0..diags.len() {
+            let item = diags[i]
+            eprintln(path + ":" + i64_to_str(item.line) + ":" + i64_to_str(item.col) + ": warning[" + item.code + "]: " + item.message)
+            if p.suggest_edits {
+                for j in 0..item.edits.len() {
+                    eprintln("help: " + item.edits[j].description)
+                }
+            }
+        }
+    }
+    if ok { 0 } else { 1 }
+}

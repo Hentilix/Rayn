@@ -2,6 +2,7 @@ use diag.{emit_cli_error, format_ok_json, format_build_ok_json}
 use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use fmt.{run_fmt}
+use lint.{run_lint}
 use outline.{emit_outline_with_hashes}
 use dts.{emit_dts}
 use esm.{emit_esm}
@@ -16,6 +17,7 @@ use x64_backend.{objgen}
 fn usage(json: bool, cmd: str) -> i64 {
     if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
     eprintln("usage: rayn check [--target=native|wasm32] [--export-pub] [--suggest-edits] [--format=text|json] <input.rn>")
+    eprintln("       rayn lint [--target=native|wasm32] [--export-pub] [--deny-warnings] [--suggest-edits] [--format=text|json] <input.rn>")
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--export-pub] [--emit-dts <out.d.ts>] [--emit-esm <out.mjs>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
@@ -333,13 +335,15 @@ fn main() -> i64 {
     if first == 0 { first = args_len() }
     let testing = cmd == "test"
     let formatting = cmd == "fmt"
+    let linting = cmd == "lint"
     var affected = false
     var cache = ""
     var hashes = false
     var suggest_edits = false
+    var deny_warnings = false
     var check_mode = false
     var write_mode = false
-    if !formatting && cmd != "build" && !testing && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
+    if !formatting && cmd != "build" && !testing && !run && cmd != "check" && !linting && cmd != "outline" { return usage(json, cmd) }
     var path = ""
     var has_path = false
     var bin = ""
@@ -384,10 +388,13 @@ fn main() -> i64 {
             if hashes || cmd != "outline" { return usage(json, cmd) }
             hashes = true
         } else if flag == "--suggest-edits" {
-            if cmd != "check" || suggest_edits { return usage(json, cmd) }
+            if (cmd != "check" && !linting) || suggest_edits { return usage(json, cmd) }
             suggest_edits = true
+        } else if flag == "--deny-warnings" {
+            if !linting || deny_warnings { return usage(json, cmd) }
+            deny_warnings = true
         } else if flag == "--export-pub" {
-            if (cmd != "build" && cmd != "check") || export_pub { return usage(json, cmd) }
+            if (cmd != "build" && cmd != "check" && !linting) || export_pub { return usage(json, cmd) }
             export_pub = true
         } else if flag == "--emit-dts" || (flag.len() >= 11 && flag.slice(0, 11) == "--emit-dts=") {
             if cmd != "build" || has_dts { return usage(json, cmd) }
@@ -480,7 +487,7 @@ fn main() -> i64 {
             seed = parsed.seed
             tape = parsed.tape
         } else if flag == "--tier0" || flag == "--release" {
-            if tier != "" || cmd == "check" || cmd == "outline" || formatting { return usage(json, cmd) }
+            if tier != "" || cmd == "check" || linting || cmd == "outline" || formatting { return usage(json, cmd) }
             tier = flag
         } else if flag == "" || flag.byte_at(0) != b'-' {
             if has_path { return usage(json, cmd) }
@@ -581,6 +588,7 @@ fn main() -> i64 {
         if json { println(format_ok_json(cmd, path, "")) }
         return 0
     }
+    if linting { return run_lint(mut p, deny_warnings) }
     p.stage = 5
     if testing { return run_test_suite(mut p, emit, format != "", llvm, cache_target, plan, has_filter) }
     var outcomes = Vec[TestOutcome].new()
