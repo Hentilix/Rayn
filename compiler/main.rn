@@ -13,7 +13,7 @@ use x64_backend.{objgen}
 
 fn usage(json: bool, cmd: str) -> i64 {
     if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
-    eprintln("usage: rayn check [--target=native|wasm32] <input.rn>")
+    eprintln("usage: rayn check [--target=native|wasm32] [--suggest-edits] [--format=text|json] <input.rn>")
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
@@ -302,6 +302,7 @@ fn main() -> i64 {
     var affected = false
     var cache = ""
     var hashes = false
+    var suggest_edits = false
     var check_mode = false
     var write_mode = false
     if !formatting && cmd != "build" && !testing && !run && cmd != "check" && cmd != "outline" { return usage(json, cmd) }
@@ -343,6 +344,9 @@ fn main() -> i64 {
         } else if flag == "--hashes" {
             if hashes || cmd != "outline" { return usage(json, cmd) }
             hashes = true
+        } else if flag == "--suggest-edits" {
+            if cmd != "check" || suggest_edits { return usage(json, cmd) }
+            suggest_edits = true
         } else if flag == "--check" || flag == "--write" {
             if !formatting || check_mode || write_mode { return usage(json, cmd) }
             check_mode = flag == "--check"
@@ -453,6 +457,7 @@ fn main() -> i64 {
     p.wasm = target == "wasm32"
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
+    p.suggest_edits = suggest_edits
     p.cmd = cmd
     p.test_affected = affected
     if affected { p.test_cache = if cache == "" { path + ".rayn-cache" } else { cache } }

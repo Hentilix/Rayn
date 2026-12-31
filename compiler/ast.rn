@@ -1,4 +1,4 @@
-use diag.{emit_error}
+use diag.{SuggestedEdit, emit_error_with_edits}
 
 pub struct Module { pub path: str, pub loading: bool, pub items: i64 }
 
@@ -13,6 +13,7 @@ pub enum NodeKind {
 // Declarations are also symbols. All edges are arena indices, with -1 for absent.
 pub struct Node {
     pub k: NodeKind, pub file: i64, pub line: i64, pub end_line: i64, pub col: i64, pub s: str,
+    pub start_byte: i64, pub end_byte: i64, pub eff_insert_byte: i64,
     pub a: i64, pub b: i64, pub c: i64, pub list: i64, pub tparams: i64, pub next: i64,
     pub writable: bool, pub visible: bool, pub semi: bool, pub inclusive: bool, pub payload: bool,
     pub is_soa: bool, pub is_must: bool, pub take: bool, pub by_ptr: bool, pub coerce: i64, pub prov: i64,
@@ -31,7 +32,7 @@ pub struct FnOrigin { pub inst: i64, pub tmpl: i64, pub impl_node: i64, pub args
 pub struct Program {
     pub type_origins: Vec[TypeOrigin], pub fn_origins: Vec[FnOrigin],
     pub test_affected: bool, pub test_cache: str, pub test_cache_status: str, pub test_skipped: i64,
-    pub wasm: bool, pub json: bool, pub cmd: str, pub stage: i64,
+    pub wasm: bool, pub json: bool, pub suggest_edits: bool, pub cmd: str, pub stage: i64,
     pub modules: Vec[Module], pub nodes: Vec[Node], pub vectors: Vec[i64], pub refs: Vec[i64],
     pub soa_vecs: Vec[i64], pub simds: Vec[i64],
     pub builtins: Vec[i64], pub functions: Vec[i64], pub types: Vec[i64],
@@ -49,7 +50,7 @@ impl Program {
     pub fn new() -> Program {
         Program { type_origins: Vec.new(), fn_origins: Vec.new(),
             test_affected: false, test_cache: "", test_cache_status: "", test_skipped: 0,
-            wasm: false, json: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
+            wasm: false, json: false, suggest_edits: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
             soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
             traits: Vec.new(), impls: Vec.new(), vec_tmpl: -1,
             tests: Vec.new(), test_selected: Vec.new(), test_filtered: 0, test_filter: "", test_seed: 0, test_cases: 1, test_has_cases: false, test_dispatch: -1,
@@ -60,6 +61,7 @@ impl Program {
 
     pub fn add(mut self, k: NodeKind, file: i64, line: i64, col: i64, s: str) -> i64 {
         self.nodes.push(Node { k: k, file: file, line: line, end_line: line, col: col, s: s,
+            start_byte: 0, end_byte: 0, eff_insert_byte: -1,
             a: -1, b: -1, c: -1, list: -1, tparams: -1, next: -1,
             writable: false, visible: false, semi: false, inclusive: false, payload: false,
             is_soa: false, is_must: false, take: false, by_ptr: false, coerce: 0, prov: -1,
@@ -70,12 +72,20 @@ impl Program {
     }
 
     pub fn error_at(mut self, path: str, line: i64, col: i64, msg: str) -> str {
-        emit_error(self.json, self.cmd, self.stage, path, line, col, msg)
+        emit_error_with_edits(self.json, self.suggest_edits, self.cmd, self.stage, path, line, col, msg, Vec.new())
     }
 
     pub fn error(mut self, x: i64, msg: str) -> str {
         let n = self.nodes[x]
         self.error_at(self.modules[n.file].path, n.line, n.col, msg)
+    }
+
+    pub fn error_with_edit(mut self, x: i64, msg: str, edit: SuggestedEdit) -> str {
+        if !self.suggest_edits { return self.error(x, msg) }
+        let n = self.nodes[x]
+        var edits = Vec[SuggestedEdit].new()
+        edits.push(edit)
+        emit_error_with_edits(self.json, true, self.cmd, self.stage, self.modules[n.file].path, n.line, n.col, msg, edits)
     }
 
     pub fn place(mut self, x: i64) -> bool {

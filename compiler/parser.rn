@@ -1,9 +1,9 @@
-use diag.{emit_error}
+use diag.{emit_error_with_edits}
 use ast.{Program, Module, NodeKind, precedence}
-use lexer.{Token, lex_with_mode, alpha, digit, oneof}
+use lexer.{Token, lex_with_options, alpha, digit, oneof}
 
 struct Parser {
-    json: bool, cmd: str, follow_imports: bool,
+    json: bool, suggest: bool, cmd: str, follow_imports: bool,
     tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str, std_dir: str,
     ident_mask: i64, throw_mask: i64, deferred_ambig: i64
 }
@@ -31,11 +31,11 @@ fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_import
     let id = p.modules.len()
     p.modules.push(Module { path: path, loading: true, items: -1 })
     var parser = Parser {
-        json: p.json, cmd: p.cmd, follow_imports: follow_imports,
+        json: p.json, suggest: p.suggest_edits, cmd: p.cmd, follow_imports: follow_imports,
         tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir, std_dir: std_dir,
         ident_mask: 0, throw_mask: 0, deferred_ambig: 0
     }
-    lex_with_mode(path, mut parser.tokens, p.json, p.cmd)
+    lex_with_options(path, mut parser.tokens, p.json, p.suggest_edits, p.cmd)
     parser.lines()
     var tail = -1
     var ignored = Vec[str].new()
@@ -47,7 +47,7 @@ fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_import
             let t = p.nodes[d]
             for name in ignored {
                 if name == t.s {
-                    panic(emit_error(p.json, p.cmd, 3, path, t.line, t.col, "duplicate test '" + name + "'"))
+                    panic(emit_error_with_edits(p.json, p.suggest_edits, p.cmd, 3, path, t.line, t.col, "duplicate test '" + name + "'", Vec.new()))
                 }
             }
             ignored.push(t.s)
@@ -84,7 +84,7 @@ impl Parser {
     }
     fn fail(mut self, msg: str) {
         let t = self.tokens[self.pos]
-        panic(emit_error(self.json, self.cmd, 2, self.path, t.line, t.col, msg))
+        panic(emit_error_with_edits(self.json, self.suggest, self.cmd, 2, self.path, t.line, t.col, msg, Vec.new()))
     }
     fn need(mut self, s: str) {
         if !self.eat(s) { self.fail("expected '" + s + "'") }
@@ -97,7 +97,10 @@ impl Parser {
     fn node(mut self, mut p: Program, k: NodeKind) -> i64 {
         let t = self.tokens[self.pos]
         self.pos += 1
-        p.add(k, self.file, t.line, t.col, t.s)
+        let id = p.add(k, self.file, t.line, t.col, t.s)
+        p.nodes[id].start_byte = t.start
+        p.nodes[id].end_byte = t.end
+        id
     }
     fn name(mut self, mut p: Program, k: NodeKind) -> i64 {
         if !identifier(self.peek()) { self.fail("expected identifier") }
@@ -443,10 +446,15 @@ impl Parser {
                     var arg = -1
                     if call {
                         arg = p.add(.Arg, self.file, t.line, t.col, t.s)
+                        p.nodes[arg].start_byte = t.start
+                        p.nodes[arg].end_byte = t.end
                         p.nodes[arg].writable = self.eat("mut")
                         if !p.nodes[arg].writable && self.at("take") && identifier(self.tokens[self.pos + 1].s) {
                             self.pos += 1
                             p.nodes[arg].take = true
+                        }
+                        if (p.nodes[arg].writable || p.nodes[arg].take) && self.tokens[self.pos].line == t.line {
+                            p.nodes[arg].end_byte = self.tokens[self.pos].start
                         }
                     } else {
                         arg = self.name(mut p, .Arg)
@@ -456,6 +464,7 @@ impl Parser {
                     append(mut p, y, mut tail, arg)
                     self.separator(end)
                 }
+                if call { p.nodes[y].end_byte = self.tokens[self.pos - 1].end }
                 x = y
             } else { break }
         }
@@ -515,8 +524,11 @@ impl Parser {
             p.nodes[x].b = if self.at("{") { self.block(mut p) } else { self.statement(mut p) }
             return x
         }
+        let kw = self.tokens[self.pos]
         if self.eat("let") || self.eat("var") {
             let x = self.name(mut p, .Let)
+            p.nodes[x].start_byte = kw.start
+            p.nodes[x].end_byte = kw.end
             p.nodes[x].writable = s == "var"
             if self.eat(":") { p.nodes[x].b = self.typename(mut p) }
             self.need("=")
@@ -571,8 +583,10 @@ impl Parser {
     fn effect_clause(mut self, mut p: Program, f: i64) {
         if self.eat("throws") { p.nodes[f].throws = self.typename(mut p) }
         if self.eat("with") {
-            if self.eat("{") { self.need("}") }
-            else {
+            if self.eat("{") {
+                self.need("}")
+                p.nodes[f].eff_insert_byte = -1
+            } else {
                 var last = -1
                 while true {
                     let e = self.typename(mut p)
@@ -580,7 +594,10 @@ impl Parser {
                     last = e
                     if !self.eat(",") { break }
                 }
+                p.nodes[f].eff_insert_byte = self.tokens[self.pos - 1].end
             }
+        } else {
+            p.nodes[f].eff_insert_byte = self.tokens[self.pos - 1].end
         }
     }
     fn function(mut self, mut p: Program, method: bool, has_body: bool) -> i64 {

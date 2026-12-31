@@ -1,5 +1,5 @@
 use lexer.{digit, oneof}
-use diag.{diagnostic}
+use diag.{SuggestedEdit, diagnostic, edit_distance}
 use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence}
 
 struct Checker { mono: Mono, tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool }
@@ -1142,6 +1142,7 @@ fn declare_tests(mut p: Program, mut mono: Mono) -> i64 {
         p.nodes[f].end_line = n.end_line
         p.nodes[f].throws = n.throws
         p.nodes[f].effs = n.effs
+        p.nodes[f].eff_insert_byte = n.eff_insert_byte
         signature(mut p, mut mono, f, -1)
         var i = n.effs
         while i >= 0 {
@@ -1657,6 +1658,7 @@ fn declare(mut p: Program, mut mono: Mono) {
                     if n.b >= 0 {
                         distinct(mut p, n.list, f)
                         trait_signature(mut p, mut mono, d, f)
+                        p.nodes[f].eff_insert_byte = -1
                     } else {
                         if method(mut p, t, p.nodes[f].s) != f { panic(p.error(f, "duplicate method")) }
                         check_tparams(mut p, f, n.tparams)
@@ -1853,6 +1855,140 @@ fn receiver_write(mut p: Program, x: i64, param: i64) -> bool {
     write
 }
 
+fn suggest_let_to_var(mut p: Program, x: i64, base: i64) -> str {
+    if base >= 0 && p.nodes[base].k == .Let && p.nodes[base].ty >= 0 &&
+        p.nodes[p.nodes[base].ty].k != .Ref && !p.nodes[base].writable &&
+        p.nodes[base].end_byte > p.nodes[base].start_byte {
+        return p.error_with_edit(x, "immutable or non-addressable target", SuggestedEdit {
+            file: p.modules[p.nodes[base].file].path,
+            start_byte: p.nodes[base].start_byte, end_byte: p.nodes[base].end_byte,
+            replacement: "var", description: "change 'let' to 'var' for '" + p.nodes[base].s + "'",
+            applicability: "machine-applicable"
+        })
+    }
+    p.error(x, "immutable or non-addressable target")
+}
+
+fn suggest_effect(mut p: Program, x: i64, cur: i64, e: i64) -> str {
+    let msg = "unhandled effect " + p.nodes[e].s
+    if cur >= 0 {
+        let f = p.nodes[cur]
+        let is_trait_impl = f.owner >= 0 && p.nodes[f.owner].k == .Impl && p.nodes[f.owner].b >= 0
+        var test_node = -1
+        if f.k == .Test {
+            test_node = cur
+        } else {
+            for t in p.tests {
+                if p.nodes[t].sym == cur { test_node = t; break }
+            }
+        }
+        let is_test = test_node >= 0
+        let test_ok = !is_test || e == p.eff_clock || e == p.eff_random
+        if (f.k == .Fn || f.k == .Test) && !(f.k == .Fn && f.s == "main") &&
+            p.nodes[e].ty < 0 && f.eff_insert_byte > 0 && !is_trait_impl && test_ok &&
+            global(mut p, f.file, p.nodes[e].s) == e {
+            let rep = if f.effs >= 0 { ", " + p.nodes[e].s } else { " with " + p.nodes[e].s }
+            let target_desc = if is_test { "test '" + p.nodes[test_node].s + "'" } else { "'" + f.s + "'" }
+            return p.error_with_edit(x, msg, SuggestedEdit {
+                file: p.modules[f.file].path,
+                start_byte: f.eff_insert_byte, end_byte: f.eff_insert_byte,
+                replacement: rep, description: "declare effect '" + p.nodes[e].s + "' on " + target_desc,
+                applicability: "machine-applicable"
+            })
+        }
+    }
+    p.error(x, msg)
+}
+
+fn best_typo(target: str, candidates: Vec[str]) -> str {
+    if target == "" { return "" }
+    let limit = if target.len() <= 3 { 1 } else { 2 }
+    var best_d = limit + 1
+    var best_s = ""
+    var ties = 0
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand == "" || cand == target { continue }
+        let d = edit_distance(target, cand, limit)
+        if d < best_d {
+            best_d = d
+            best_s = cand
+            ties = 1
+        } else if d == best_d && cand != best_s {
+            ties += 1
+        }
+    }
+    if best_d <= limit && ties == 1 { best_s } else { "" }
+}
+
+fn suggest_typo(mut p: Program, err_node: i64, edit_node: i64, msg: str, candidates: Vec[str]) -> str {
+    let target = p.nodes[edit_node].s
+    if p.nodes[edit_node].end_byte > p.nodes[edit_node].start_byte {
+        let match_name = best_typo(target, candidates)
+        if match_name != "" {
+            return p.error_with_edit(err_node, msg, SuggestedEdit {
+                file: p.modules[p.nodes[edit_node].file].path,
+                start_byte: p.nodes[edit_node].start_byte, end_byte: p.nodes[edit_node].end_byte,
+                replacement: match_name, description: "replace '" + target + "' with '" + match_name + "'",
+                applicability: "maybe-incorrect"
+            })
+        }
+    }
+    p.error(err_node, msg)
+}
+
+fn suggest_struct_field(mut p: Program, x: i64, st: i64) -> str {
+    var cands = Vec[str].new()
+    var fld = p.nodes[st].list
+    while fld >= 0 {
+        if p.nodes[fld].file == p.nodes[x].file || p.nodes[fld].visible { cands.push(p.nodes[fld].s) }
+        fld = p.nodes[fld].next
+    }
+    suggest_typo(mut p, x, x, "unknown member '" + p.nodes[x].s + "'", cands)
+}
+
+fn suggest_remove_try(mut p: Program, x: i64, try_id: i64) -> str {
+    if try_id >= 0 && p.nodes[try_id].end_byte > p.nodes[try_id].start_byte {
+        return p.error_with_edit(x, "? requires throwing call", SuggestedEdit {
+            file: p.modules[p.nodes[try_id].file].path,
+            start_byte: p.nodes[try_id].start_byte, end_byte: p.nodes[try_id].end_byte,
+            replacement: "", description: "remove unnecessary '?'",
+            applicability: "machine-applicable"
+        })
+    }
+    p.error(x, "? requires throwing call")
+}
+
+fn suggest_arg_kw(mut p: Program, arg_id: i64, kw: str, present: bool, msg: str) -> str {
+    let arg = p.nodes[arg_id]
+    if present {
+        if arg.end_byte > arg.start_byte {
+            return p.error_with_edit(arg_id, msg, SuggestedEdit {
+                file: p.modules[arg.file].path, start_byte: arg.start_byte, end_byte: arg.end_byte,
+                replacement: "", description: "remove '" + kw + "' from argument",
+                applicability: "machine-applicable"
+            })
+        }
+    } else if arg.writable || arg.take {
+        let opp = if arg.take { "take" } else { "mut" }
+        let end_kw = arg.start_byte + opp.len()
+        if arg.end_byte >= end_kw {
+            return p.error_with_edit(arg_id, msg, SuggestedEdit {
+                file: p.modules[arg.file].path, start_byte: arg.start_byte, end_byte: end_kw,
+                replacement: kw, description: "replace '" + opp + "' with '" + kw + "' on argument",
+                applicability: "machine-applicable"
+            })
+        }
+    } else if arg.end_byte > arg.start_byte {
+        return p.error_with_edit(arg_id, msg, SuggestedEdit {
+            file: p.modules[arg.file].path, start_byte: arg.start_byte, end_byte: arg.start_byte,
+            replacement: kw + " ", description: "add '" + kw + "' to argument",
+            applicability: "machine-applicable"
+        })
+    }
+    p.error(arg_id, msg)
+}
+
 fn writable(mut p: Program, x: i64) {
     let base = p.nodes[x].base
     if base >= 0 && p.nodes[base].k == .Param && p.nodes[base].list >= 0 {
@@ -1864,7 +2000,7 @@ fn writable(mut p: Program, x: i64) {
         }
         panic(p.error(x, "whole self outside projection"))
     }
-    if base < 0 || p.nodes[p.nodes[base].ty].k == .Ref || !p.nodes[base].writable { panic(p.error(x, "immutable or non-addressable target")) }
+    if base < 0 || p.nodes[p.nodes[base].ty].k == .Ref || !p.nodes[base].writable { panic(suggest_let_to_var(mut p, x, base)) }
 }
 
 fn expected_instance(mut p: Program, t: i64, want: i64) -> i64 {
@@ -2173,7 +2309,15 @@ impl Checker {
     fn subject(mut self, mut p: Program, x: i64) -> i64 {
         if p.nodes[x].k != .Name { return self.value(mut p, x, -1) }
         let sym = self.local(mut p, p.nodes[x].s)
-        if sym < 0 { panic(p.error(x, "unknown variable '" + p.nodes[x].s + "'")) }
+        if sym < 0 {
+            var cands = Vec[str].new()
+            var v = self.locals
+            while v >= 0 {
+                if p.nodes[v].s != "_" { cands.push(p.nodes[v].s) }
+                v = p.nodes[v].scope
+            }
+            panic(suggest_typo(mut p, x, x, "unknown variable '" + p.nodes[x].s + "'", cands))
+        }
         if self.contract && self.post && p.nodes[sym].take && p.nodes[p.nodes[sym].ty].is_must {
             panic(p.error(x, "cannot use consumed must parameter in ensures"))
         }
@@ -2255,7 +2399,7 @@ impl Checker {
             if p.nodes[i].sym == e { return }
             i = p.nodes[i].next
         }
-        panic(p.error(x, "unhandled effect " + p.nodes[e].s))
+        panic(suggest_effect(mut p, x, self.current, e))
     }
 
     fn check_handler(mut self, mut p: Program, x: i64, want: i64) -> i64 {
@@ -2529,10 +2673,10 @@ impl Checker {
                         if n.list < 0 { panic(p.error(key, "missing argument")) }
                         let arg = p.nodes[n.list]
                         if arg.writable != p.nodes[param].writable {
-                            panic(p.error(n.list, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
+                            panic(suggest_arg_kw(mut p, n.list, "mut", arg.writable, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
                         }
                         if arg.take != p.nodes[param].take {
-                            panic(p.error(n.list, if arg.take { "unexpected take argument" } else { "expected take argument" }))
+                            panic(suggest_arg_kw(mut p, n.list, "take", arg.take, if arg.take { "unexpected take argument" } else { "expected take argument" }))
                         }
                         receiver = arg.a
                         owner = p.unwrap_ref(self.subject(mut p, receiver))
@@ -2579,6 +2723,27 @@ impl Checker {
             }
         }
         if f < 0 || (p.nodes[f].k != .Fn && p.nodes[f].k != .Builtin && p.nodes[f].k != .EffectOp && p.nodes[f].k != .Variant) {
+            if callee.k == .Name {
+                var cands = Vec[str].new()
+                var d = p.modules[n.file].items
+                while d >= 0 {
+                    let dn = p.nodes[d]
+                    if dn.k == .Fn { cands.push(dn.s) }
+                    else if dn.k == .Use && dn.list >= 0 {
+                        var u = dn.list
+                        while u >= 0 {
+                            let target_sym = p.nodes[u].sym
+                            if target_sym >= 0 && p.nodes[target_sym].k == .Fn { cands.push(p.nodes[u].s) }
+                            u = p.nodes[u].next
+                        }
+                    }
+                    d = dn.next
+                }
+                for b in p.builtins {
+                    if p.nodes[b].owner < 0 { cands.push(p.nodes[b].s) }
+                }
+                panic(suggest_typo(mut p, n.a, key, "unknown function '" + s + "'", cands))
+            }
             panic(p.error(n.a, "unknown function '" + s + "'"))
         }
         let target = p.nodes[f]
@@ -2616,9 +2781,19 @@ impl Checker {
             self.require_effect(mut p, x, fn_node.owner, 1 << (fn_node.eff_kind - 1), f)
         }
         if fn_node.throws >= 0 {
-            if n.throws < 0 { panic(p.error(x, "throwing call requires ?")) }
+            if n.throws < 0 {
+                if p.nodes[x].end_byte > 0 {
+                    panic(p.error_with_edit(x, "throwing call requires ?", SuggestedEdit {
+                        file: p.modules[p.nodes[x].file].path,
+                        start_byte: p.nodes[x].end_byte, end_byte: p.nodes[x].end_byte,
+                        replacement: "?", description: "append '?' to propagate the error",
+                        applicability: "machine-applicable"
+                    }))
+                }
+                panic(p.error(x, "throwing call requires ?"))
+            }
             self.require_effect(mut p, x, fn_node.throws, 1, -1)
-        } else if n.throws >= 0 { panic(p.error(x, "? requires throwing call")) }
+        } else if n.throws >= 0 { panic(suggest_remove_try(mut p, x, n.throws)) }
         var eff = fn_node.effs
         while eff >= 0 {
             let e = p.nodes[eff].sym
@@ -2656,7 +2831,7 @@ impl Checker {
             let arg = p.nodes[i]
             if param < 0 { panic(p.error(i, "too many arguments")) }
             if p.nodes[param].writable != arg.writable {
-                panic(p.error(i, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
+                panic(suggest_arg_kw(mut p, i, "mut", arg.writable, if arg.writable { "expected non-mut argument" } else { "expected mut argument" }))
             }
             let formal = p.nodes[param]
             let window = i == n.list && fn_node.k == .Builtin && fn_node.owner >= 0 &&
@@ -2669,9 +2844,9 @@ impl Checker {
                     (source.k == .SoaCol && source.ty == formal.ty)) { panic(p.error(i, "Simd element type mismatch")) }
             } else if generic { actual = coerce(mut p, arg.a, p.nodes[arg.a].ty, formal.ty) }
             else { actual = self.value(mut p, arg.a, formal.ty) }
-            if arg.take && !formal.take { panic(p.error(i, "unexpected take argument")) }
+            if arg.take && !formal.take { panic(suggest_arg_kw(mut p, i, "take", true, "unexpected take argument")) }
             if formal.take && !arg.take && p.nodes[formal.ty].is_must && p.place(arg.a) {
-                panic(p.error(i, "expected take argument"))
+                panic(suggest_arg_kw(mut p, i, "take", false, "expected take argument"))
             }
             if actual == p.never { stops = true }
             if formal.by_ptr && p.nodes[arg.a].coerce == 2 {
@@ -2884,10 +3059,10 @@ impl Checker {
             .Sim => self.check_handler(mut p, x, want)
             .Try => {
                 self.resolve_throw(mut p, a)
-                if p.nodes[a].k != .Call { panic(p.error(x, "? requires throwing call")) }
+                if p.nodes[a].k != .Call { panic(suggest_remove_try(mut p, x, x)) }
                 p.nodes[a].throws = x
                 let t = self.check(mut p, a, want)
-                if p.nodes[a].k != .Call { panic(p.error(x, "? requires throwing call")) }
+                if p.nodes[a].k != .Call { panic(suggest_remove_try(mut p, x, x)) }
                 t
             }
             .Throw => {
@@ -2942,13 +3117,18 @@ impl Checker {
                     t = p.unwrap_ref(self.subject(mut p, a))
                     projection(mut p, a, x, false)
                     if p.nodes[t].k == .SoaVec {
-                        sym = visible(mut p, x, lookup(mut p, p.nodes[p.nodes[t].a].list, n.s))
+                        let st = p.nodes[t].a
+                        let found = lookup(mut p, p.nodes[st].list, n.s)
+                        if found < 0 { panic(suggest_struct_field(mut p, x, st)) }
+                        sym = visible(mut p, x, found)
                         p.nodes[x].sym = sym
                         p.nodes[x].base = p.nodes[a].base
                         return soa_col(mut p, t, sym)
                     }
                     if p.nodes[t].k != .Struct { panic(p.error(x, "expected struct")) }
-                    sym = visible(mut p, x, lookup(mut p, p.nodes[t].list, n.s))
+                    let found = lookup(mut p, p.nodes[t].list, n.s)
+                    if found < 0 { panic(suggest_struct_field(mut p, x, t)) }
+                    sym = visible(mut p, x, found)
                     p.nodes[x].base = p.nodes[a].base
                 }
                 p.nodes[x].sym = sym

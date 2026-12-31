@@ -2,6 +2,57 @@ pub fn diagnostic(path: str, line: i64, col: i64, message: str) -> str {
     path + ":" + i64_to_str(line) + ":" + i64_to_str(col) + ": error: " + message
 }
 
+pub struct SuggestedEdit {
+    pub file: str,
+    pub start_byte: i64,
+    pub end_byte: i64,
+    pub replacement: str,
+    pub description: str,
+    pub applicability: str
+}
+
+pub struct LineCol { pub line: i64, pub col: i64 }
+
+pub fn offset_to_line_col(src: str, offset: i64) -> LineCol {
+    var line = 1
+    var col = 1
+    for i in 0..offset {
+        if src.byte_at(i) == b'\n' { line += 1; col = 1 } else { col += 1 }
+    }
+    LineCol { line: line, col: col }
+}
+
+pub fn edit_distance(a: str, b: str, limit: i64) -> i64 {
+    let m = a.len()
+    let n = b.len()
+    let diff = if m > n { m - n } else { n - m }
+    if diff > limit { return limit + 1 }
+    var prev = Vec[i64].new()
+    var curr = Vec[i64].new()
+    for j in 0..=n {
+        prev.push(j)
+        curr.push(0)
+    }
+    for i in 1..=m {
+        curr[0] = i
+        var row_min = i
+        let ca = a.byte_at(i - 1)
+        for j in 1..=n {
+            let cost = if ca == b.byte_at(j - 1) { 0 } else { 1 }
+            var best = prev[j] + 1
+            let ins = curr[j - 1] + 1
+            if ins < best { best = ins }
+            let sub = prev[j - 1] + cost
+            if sub < best { best = sub }
+            curr[j] = best
+            if best < row_min { row_min = best }
+        }
+        if row_min > limit { return limit + 1 }
+        for j in 0..=n { prev[j] = curr[j] }
+    }
+    prev[n]
+}
+
 // Byte length of one Unicode scalar, or zero for an invalid leading byte,
 // truncated sequence, overlong encoding, surrogate or out-of-range value.
 pub fn utf8_width(s: str, i: i64) -> i64 {
@@ -158,10 +209,54 @@ pub fn hint_for(code: str, msg: str) -> str {
     }
 }
 
-pub fn format_error_json(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str) -> str {
+pub fn format_edits_json(edits: Vec[SuggestedEdit]) -> str {
+    for i in 0..edits.len() {
+        let a = edits[i]
+        for j in (i + 1)..edits.len() {
+            let b = edits[j]
+            if a.file == b.file {
+                let disjoint = a.end_byte <= b.start_byte || b.end_byte <= a.start_byte
+                let dup_insert = a.start_byte == a.end_byte && b.start_byte == b.end_byte && a.start_byte == b.start_byte
+                if !disjoint || dup_insert { panic("overlapping suggested edits") }
+            }
+        }
+    }
+    var out = "["
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.file == "" || !file_exists(e.file) || file_exists(e.file + "/.") {
+            panic("invalid suggested edit span")
+        }
+        let src = read_file(e.file)
+        if e.start_byte < 0 || e.start_byte > e.end_byte || e.end_byte > src.len() {
+            panic("invalid suggested edit span")
+        }
+        let start_lc = offset_to_line_col(src, e.start_byte)
+        let end_lc = offset_to_line_col(src, e.end_byte)
+        if i > 0 { out += "," }
+        out += "{\"file\":" + json_quote(e.file) +
+            ",\"start_byte\":" + i64_to_str(e.start_byte) +
+            ",\"end_byte\":" + i64_to_str(e.end_byte) +
+            ",\"line\":" + i64_to_str(start_lc.line) +
+            ",\"col\":" + i64_to_str(start_lc.col) +
+            ",\"end_line\":" + i64_to_str(end_lc.line) +
+            ",\"end_col\":" + i64_to_str(end_lc.col) +
+            ",\"replacement\":" + json_quote(e.replacement) +
+            ",\"description\":" + json_quote(e.description) +
+            ",\"applicability\":" + json_quote(e.applicability) + "}"
+    }
+    out + "]"
+}
+
+pub fn format_error_json_with_edits(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit]) -> str {
+    let extra = if include_edits { ",\"suggested_edits\":" + format_edits_json(edits) } else { "" }
     "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":false,\"diagnostics\":[{\"severity\":\"error\",\"code\":" +
         json_quote(code) + ",\"file\":" + json_quote(path) + ",\"line\":" + i64_to_str(line) + ",\"col\":" + i64_to_str(col) +
-        ",\"message\":" + json_quote(msg) + ",\"hint\":" + json_quote(hint) + "}]}"
+        ",\"message\":" + json_quote(msg) + ",\"hint\":" + json_quote(hint) + extra + "}]}"
+}
+
+pub fn format_error_json(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str) -> str {
+    format_error_json_with_edits(cmd, path, line, col, code, msg, hint, false, Vec.new())
 }
 
 pub fn format_ok_json(cmd: str, file: str, output: str) -> str {
@@ -169,13 +264,23 @@ pub fn format_ok_json(cmd: str, file: str, output: str) -> str {
     "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
 }
 
-pub fn emit_error(json: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str) -> str {
+pub fn emit_error_with_edits(json: bool, suggest: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str, edits: Vec[SuggestedEdit]) -> str {
     if json {
         let code = classify_code(stage, msg)
-        println(format_error_json(cmd, path, line, col, code, msg, hint_for(code, msg)))
+        println(format_error_json_with_edits(cmd, path, line, col, code, msg, hint_for(code, msg), suggest, edits))
         exit(1)
     }
-    diagnostic(path, line, col, msg)
+    var out = diagnostic(path, line, col, msg)
+    if suggest {
+        for i in 0..edits.len() {
+            out += "\nhelp: " + edits[i].description
+        }
+    }
+    out
+}
+
+pub fn emit_error(json: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str) -> str {
+    emit_error_with_edits(json, false, cmd, stage, path, line, col, msg, Vec.new())
 }
 
 pub fn emit_cli_error(json: bool, cmd: str, code: str, path: str, msg: str, status: i64) -> i64 {
