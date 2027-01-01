@@ -11,6 +11,13 @@ pub struct SuggestedEdit {
     pub applicability: str
 }
 
+pub struct RelatedSpan {
+    pub file: str,
+    pub start_byte: i64,
+    pub end_byte: i64,
+    pub label: str
+}
+
 pub struct LineCol { pub line: i64, pub col: i64 }
 
 pub fn offset_to_line_col(src: str, offset: i64) -> LineCol {
@@ -280,8 +287,36 @@ pub fn format_edits_json(edits: Vec[SuggestedEdit]) -> str {
     out + "]"
 }
 
-pub fn format_diag_entry_json(severity: str, code: str, path: str, line: i64, col: i64, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit]) -> str {
-    let extra = if include_edits { ",\"suggested_edits\":" + format_edits_json(edits) } else { "" }
+pub fn format_related_json(related: Vec[RelatedSpan]) -> str {
+    var out = "["
+    for i in 0..related.len() {
+        let r = related[i]
+        if r.file == "" || !file_exists(r.file) || file_exists(r.file + "/.") {
+            panic("invalid related span")
+        }
+        let src = read_file(r.file)
+        if r.start_byte < 0 || r.start_byte > r.end_byte || r.end_byte > src.len() {
+            panic("invalid related span")
+        }
+        let start_lc = offset_to_line_col(src, r.start_byte)
+        let end_lc = offset_to_line_col(src, r.end_byte)
+        if i > 0 { out += "," }
+        out += "{\"file\":" + json_quote(r.file) +
+            ",\"start_byte\":" + i64_to_str(r.start_byte) +
+            ",\"end_byte\":" + i64_to_str(r.end_byte) +
+            ",\"line\":" + i64_to_str(start_lc.line) +
+            ",\"col\":" + i64_to_str(start_lc.col) +
+            ",\"end_line\":" + i64_to_str(end_lc.line) +
+            ",\"end_col\":" + i64_to_str(end_lc.col) +
+            ",\"label\":" + json_quote(r.label) + "}"
+    }
+    out + "]"
+}
+
+pub fn format_diag_entry_full(severity: str, code: str, path: str, line: i64, col: i64, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit], include_related: bool, related: Vec[RelatedSpan]) -> str {
+    var extra = ""
+    if include_edits { extra += ",\"suggested_edits\":" + format_edits_json(edits) }
+    if include_related { extra += ",\"related\":" + format_related_json(related) }
     "{\"severity\":" + json_quote(severity) +
         ",\"code\":" + json_quote(code) +
         ",\"file\":" + json_quote(path) +
@@ -291,11 +326,17 @@ pub fn format_diag_entry_json(severity: str, code: str, path: str, line: i64, co
         ",\"hint\":" + json_quote(hint) + extra + "}"
 }
 
+pub fn format_diag_entry_json(severity: str, code: str, path: str, line: i64, col: i64, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit]) -> str {
+    format_diag_entry_full(severity, code, path, line, col, msg, hint, include_edits, edits, false, Vec.new())
+}
+
+pub fn format_error_json_full(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit], include_related: bool, related: Vec[RelatedSpan]) -> str {
+    "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":false,\"diagnostics\":[" +
+        format_diag_entry_full("error", code, path, line, col, msg, hint, include_edits, edits, include_related, related) + "]}"
+}
+
 pub fn format_error_json_with_edits(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str, include_edits: bool, edits: Vec[SuggestedEdit]) -> str {
-    let extra = if include_edits { ",\"suggested_edits\":" + format_edits_json(edits) } else { "" }
-    "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":false,\"diagnostics\":[{\"severity\":\"error\",\"code\":" +
-        json_quote(code) + ",\"file\":" + json_quote(path) + ",\"line\":" + i64_to_str(line) + ",\"col\":" + i64_to_str(col) +
-        ",\"message\":" + json_quote(msg) + ",\"hint\":" + json_quote(hint) + extra + "}]}"
+    format_error_json_full(cmd, path, line, col, code, msg, hint, include_edits, edits, false, Vec.new())
 }
 
 pub fn format_error_json(cmd: str, path: str, line: i64, col: i64, code: str, msg: str, hint: str) -> str {
@@ -314,19 +355,37 @@ pub fn format_build_ok_json(file: str, output: str, dts: str, esm: str) -> str {
     "{\"version\":1,\"command\":\"build\",\"ok\":true,\"file\":" + json_quote(file) + extra + ",\"diagnostics\":[]}"
 }
 
-pub fn emit_error_with_edits(json: bool, suggest: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str, edits: Vec[SuggestedEdit]) -> str {
+pub fn emit_error_full(json: bool, suggest: bool, show_related: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str, edits: Vec[SuggestedEdit], related: Vec[RelatedSpan]) -> str {
     if json {
         let code = classify_code(stage, msg)
-        println(format_error_json_with_edits(cmd, path, line, col, code, msg, hint_for(code, msg), suggest, edits))
+        println(format_error_json_full(cmd, path, line, col, code, msg, hint_for(code, msg), suggest, edits, show_related, related))
         exit(1)
     }
     var out = diagnostic(path, line, col, msg)
+    if show_related {
+        for i in 0..related.len() {
+            let r = related[i]
+            if r.file == "" || !file_exists(r.file) || file_exists(r.file + "/.") {
+                panic("invalid related span")
+            }
+            let src = read_file(r.file)
+            if r.start_byte < 0 || r.start_byte > r.end_byte || r.end_byte > src.len() {
+                panic("invalid related span")
+            }
+            let start_lc = offset_to_line_col(src, r.start_byte)
+            out += "\nnote: " + r.file + ":" + i64_to_str(start_lc.line) + ":" + i64_to_str(start_lc.col) + ": " + r.label
+        }
+    }
     if suggest {
         for i in 0..edits.len() {
             out += "\nhelp: " + edits[i].description
         }
     }
     out
+}
+
+pub fn emit_error_with_edits(json: bool, suggest: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str, edits: Vec[SuggestedEdit]) -> str {
+    emit_error_full(json, suggest, false, cmd, stage, path, line, col, msg, edits, Vec.new())
 }
 
 pub fn emit_error(json: bool, cmd: str, stage: i64, path: str, line: i64, col: i64, msg: str) -> str {

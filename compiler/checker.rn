@@ -1,5 +1,5 @@
 use lexer.{digit, oneof}
-use diag.{SuggestedEdit, diagnostic, edit_distance}
+use diag.{SuggestedEdit, RelatedSpan, diagnostic, edit_distance}
 use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence}
 use comptime.{eval_comptime_program}
 
@@ -152,10 +152,25 @@ fn distinct(mut p: Program, list: i64, x: i64) {
     if lookup(mut p, list, p.nodes[x].s) != x { panic(p.error(x, "duplicate '" + p.nodes[x].s + "'")) }
 }
 
+fn error_rel1(mut p: Program, x: i64, msg: str, r1: i64, l1: str) -> str {
+    if !p.show_related { return p.error(x, msg) }
+    var rel = Vec[RelatedSpan].new()
+    rel.push(p.node_span(r1, l1))
+    p.error_with_related(x, msg, rel)
+}
+
+fn error_rel2(mut p: Program, x: i64, msg: str, r1: i64, l1: str, r2: i64, l2: str) -> str {
+    if !p.show_related { return p.error(x, msg) }
+    var rel = Vec[RelatedSpan].new()
+    rel.push(p.node_span(r1, l1))
+    rel.push(p.node_span(r2, l2))
+    p.error_with_related(x, msg, rel)
+}
+
 fn visible(mut p: Program, ref: i64, def: i64) -> i64 {
     if def < 0 { panic(p.error(ref, "unknown member '" + p.nodes[ref].s + "'")) }
     if p.nodes[def].file != p.nodes[ref].file && !p.nodes[def].visible {
-        panic(p.error(ref, "private member '" + p.nodes[ref].s + "'"))
+        panic(error_rel1(mut p, ref, "private member '" + p.nodes[ref].s + "'", def, "private member '" + p.nodes[def].s + "' defined here"))
     }
     def
 }
@@ -633,7 +648,18 @@ fn provenance(mut p: Program, f: i64, syntax: bool) {
         if count == 0 { panic(p.error(f, "missing provenance source")) }
         if refs == 0 && p.nodes[n.list].a < 0 && !p.nodes[n.list].take { sole = n.list }
         else if refs == 1 { sole = shared }
-        else if count != 1 { panic(p.error(f, "ambiguous provenance: specify 'of(...)'")) }
+        else if count != 1 {
+            if !p.show_related { panic(p.error(f, "ambiguous provenance: specify 'of(...)'")) }
+            var rel = Vec[RelatedSpan].new()
+            var pi = n.list
+            while pi >= 0 {
+                if !p.nodes[pi].take && (refs <= 1 || ref_param(mut p, pi, syntax)) {
+                    rel.push(p.node_span(pi, "candidate provenance source '" + p.nodes[pi].s + "'"))
+                }
+                pi = p.nodes[pi].next
+            }
+            panic(p.error_with_related(f, "ambiguous provenance: specify 'of(...)'", rel))
+        }
         let src = p.add(.Name, n.file, n.line, n.col, p.nodes[sole].s)
         p.nodes[f].prov = src
     }
@@ -642,7 +668,9 @@ fn provenance(mut p: Program, f: i64, syntax: bool) {
         distinct(mut p, p.nodes[f].prov, src)
         let param = lookup(mut p, n.list, p.nodes[src].s)
         if param < 0 { panic(p.error(src, "unknown provenance source")) }
-        if p.nodes[param].take { panic(p.error(src, "take parameter cannot be provenance source")) }
+        if p.nodes[param].take {
+            panic(error_rel1(mut p, src, "take parameter cannot be provenance source", param, "parameter '" + p.nodes[param].s + "' is declared 'take' here"))
+        }
         p.nodes[src].sym = param
         if !syntax && !ref_param(mut p, param, false) { p.nodes[param].by_ptr = true }
         src = p.nodes[src].next
@@ -2137,7 +2165,7 @@ fn writable(mut p: Program, x: i64) {
         if cn.k == .Dot && cn.sym >= 0 && p.nodes[cn.sym].k == .Field {
             let fld = p.nodes[cn.sym]
             if fld.pub_read && fld.file != cn.file {
-                panic(p.error(cur, "cannot mutate pub(read) field '" + fld.s + "'"))
+                panic(error_rel1(mut p, cur, "cannot mutate pub(read) field '" + fld.s + "'", cn.sym, "field '" + fld.s + "' declared 'pub(read)' here"))
             }
             cur = cn.a
         } else if cn.k == .Index || cn.k == .Deref {
@@ -3504,7 +3532,7 @@ impl Checker {
                     distinct(mut p, n.list, arg)
                     let f = visible(mut p, arg, lookup(mut p, p.nodes[t].list, p.nodes[arg].s))
                     if p.nodes[f].pub_read && p.nodes[f].file != p.nodes[arg].file {
-                        panic(p.error(arg, "cannot initialize pub(read) field '" + p.nodes[f].s + "' outside module"))
+                        panic(error_rel1(mut p, arg, "cannot initialize pub(read) field '" + p.nodes[f].s + "' outside module", f, "field '" + p.nodes[f].s + "' declared 'pub(read)' here"))
                     }
                     p.nodes[arg].sym = f
                     let value = p.nodes[arg].a
@@ -3712,8 +3740,9 @@ fn coerce(mut p: Program, x: i64, t: i64, want: i64) -> i64 {
 struct Origin { root: i64, field: i64 }
 struct Write { origin: Origin, at: i64 }
 struct Loan { sym: i64, source: Origin, invalid: i64 }
+struct PendingLoan { origin: Origin, at: i64 }
 // MustSlot.state: 0 = moved, 1 = active on all paths, 2 = active on some call sites only.
-struct MustSlot { sym: i64, field: i64, state: i64, depth: i64, auto_close: bool }
+struct MustSlot { sym: i64, field: i64, state: i64, depth: i64, auto_close: bool, moved_at: i64 }
 enum Access { Read, Move, Discard, Path, Dest }
 struct Guard {
     node: i64, depth: i64, inflight: i64,
@@ -3724,7 +3753,7 @@ struct State { resumes: Vec[bool], suspended: Vec[bool], loans: Vec[Loan], slots
 struct Flow {
     guards: Vec[Guard], protected: i64, inflight: i64, loop_inflight: i64,
     continuation: Continuation, write_log: Vec[Write], recording: i64,
-    current: i64, depth: i64, state: State, back: State, out: State, pending: Vec[Origin]
+    current: i64, depth: i64, state: State, back: State, out: State, pending: Vec[PendingLoan]
 }
 
 fn origin_conflicts(a: Origin, b: Origin) -> bool {
@@ -3748,6 +3777,24 @@ fn extend(mut dest: Vec[Origin], sources: Vec[Origin]) {
     }
 }
 
+fn extend_pending(mut dest: Vec[PendingLoan], sources: Vec[Origin], at: i64) {
+    for source in sources {
+        var found = false
+        for prev in dest {
+            if prev.origin.root == source.root && prev.origin.field == source.field { found = true }
+        }
+        if !found { dest.push(PendingLoan { origin: source, at: at }) }
+    }
+}
+
+fn error_must_inconsistent(mut p: Program, x: i64, msg: str, sym: i64, moved_at: i64) -> str {
+    if !p.show_related { return p.error(x, msg) }
+    var rel = Vec[RelatedSpan].new()
+    rel.push(p.node_span(sym, "must value '" + p.nodes[sym].s + "' defined here"))
+    if moved_at >= 0 { rel.push(p.node_span(moved_at, "consumed on one path here")) }
+    p.error_with_related(x, msg, rel)
+}
+
 fn project(mut p: Program, sources: Vec[Origin], field: i64) -> Vec[Origin] {
     var result = Vec[Origin].new()
     for o in sources {
@@ -3760,11 +3807,11 @@ fn project(mut p: Program, sources: Vec[Origin], field: i64) -> Vec[Origin] {
 
 fn consumed(mut p: Program, x: i64, slot: MustSlot) {
     if slot.state == 0 || slot.auto_close { return }
-    if slot.state == 2 { panic(p.error(x, "must consumed inconsistently across branches")) }
+    if slot.state == 2 { panic(error_must_inconsistent(mut p, x, "must consumed inconsistently across branches", slot.sym, slot.moved_at)) }
     let sym = p.nodes[slot.sym]
     // A leaf take-self method is itself the terminal operation.
     if slot.field < 0 && sym.k == .Param && sym.a < 0 && p.nodes[sym.ty].k == .Struct { return }
-    panic(p.error(x, "unconsumed must " + sym.s))
+    panic(error_rel1(mut p, x, "unconsumed must " + sym.s, slot.sym, "must value '" + sym.s + "' defined here"))
 }
 
 impl State {
@@ -3780,8 +3827,11 @@ impl State {
         if kind >= 2 && self.reachable {
             for j in 0..self.slots.len() {
                 if self.slots[j].state != entry.slots[j].state {
+                    let mv = if self.slots[j].moved_at >= 0 { self.slots[j].moved_at } else { entry.slots[j].moved_at }
                     self.slots[j].state = 2
+                    self.slots[j].moved_at = mv
                     entry.slots[j].state = 2
+                    entry.slots[j].moved_at = mv
                 }
             }
         }
@@ -3809,8 +3859,12 @@ impl State {
         for i in self.slots.len()..other.slots.len() { consumed(mut p, x, other.slots[i]) }
         for i in 0..self.slots.len() {
             if self.slots[i].state != other.slots[i].state {
-                if loop { panic(p.error(x, "must state changed across loop edge")) }
-                panic(p.error(x, "must consumed inconsistently across branches"))
+                let mv = if self.slots[i].moved_at >= 0 { self.slots[i].moved_at } else { other.slots[i].moved_at }
+                if loop { panic(error_must_inconsistent(mut p, x, "must state changed across loop edge", self.slots[i].sym, mv)) }
+                panic(error_must_inconsistent(mut p, x, "must consumed inconsistently across branches", self.slots[i].sym, mv))
+            }
+            if self.slots[i].moved_at < 0 && other.slots[i].moved_at >= 0 {
+                self.slots[i].moved_at = other.slots[i].moved_at
             }
         }
     }
@@ -3825,13 +3879,13 @@ impl Flow {
             var field = p.nodes[n.ty].list
             while field >= 0 {
                 if p.nodes[p.nodes[field].ty].is_must {
-                    self.state.slots.push(MustSlot { sym: sym, field: field, state: 1, depth: self.depth, auto_close: false })
+                    self.state.slots.push(MustSlot { sym: sym, field: field, state: 1, depth: self.depth, auto_close: false, moved_at: -1 })
                 }
                 field = p.nodes[field].next
             }
         }
         if self.state.slots.len() == start {
-            self.state.slots.push(MustSlot { sym: sym, field: -1, state: 1, depth: self.depth, auto_close: n.is_use })
+            self.state.slots.push(MustSlot { sym: sym, field: -1, state: 1, depth: self.depth, auto_close: n.is_use, moved_at: -1 })
         }
     }
 
@@ -3859,15 +3913,27 @@ impl Flow {
             }
             if (moving || reset) && i < self.protected { panic(p.error(x, "cannot consume outer must in repeated arm")) }
             if moving && slot.auto_close {
-                panic(p.error(x, "cannot manually consume 'use mut' binding '" + p.nodes[slot.sym].s + "'"))
+                panic(error_rel1(mut p, x, "cannot manually consume 'use mut' binding '" + p.nodes[slot.sym].s + "'", slot.sym, "'use mut' binding '" + p.nodes[slot.sym].s + "' declared here"))
             }
             found = true
             if reset {
-                if slot.state != 0 { panic(p.error(x, "cannot overwrite live must")) }
+                if slot.state != 0 {
+                    panic(error_rel1(mut p, x, "cannot overwrite live must", slot.sym, "live must value '" + p.nodes[slot.sym].s + "' defined here"))
+                }
                 self.state.slots[i].state = 1
+                self.state.slots[i].moved_at = -1
             } else {
-                if slot.state != 1 { panic(p.error(x, "use of moved must")) }
-                if moving { self.state.slots[i].state = 0 }
+                if slot.state != 1 {
+                    if !p.show_related { panic(p.error(x, "use of moved must")) }
+                    var rel = Vec[RelatedSpan].new()
+                    rel.push(p.node_span(slot.sym, "must value '" + p.nodes[slot.sym].s + "' defined here"))
+                    if slot.moved_at >= 0 { rel.push(p.node_span(slot.moved_at, "value previously moved here")) }
+                    panic(p.error_with_related(x, "use of moved must", rel))
+                }
+                if moving {
+                    self.state.slots[i].state = 0
+                    self.state.slots[i].moved_at = x
+                }
             }
         }
         if moving || reset {
@@ -3877,8 +3943,10 @@ impl Flow {
     }
 
     fn write(mut self, mut p: Program, x: i64, target: Origin) {
-        for src in self.pending {
-            if origin_conflicts(src, target) { panic(p.error(x, "target is borrowed by argument")) }
+        for pl in self.pending {
+            if origin_conflicts(pl.origin, target) {
+                panic(error_rel1(mut p, x, "target is borrowed by argument", pl.at, "conflicting borrow introduced here"))
+            }
         }
         for i in 0..self.state.loans.len() {
             if origin_conflicts(self.state.loans[i].source, target) {
@@ -3906,7 +3974,15 @@ impl Flow {
         for o in sources {
             var src = f.prov
             while src >= 0 && p.nodes[src].sym != o.root { src = p.nodes[src].next }
-            if src < 0 { panic(p.error(x, "provenance escape outside declared sources")) }
+            if src < 0 {
+                if !p.show_related { panic(p.error(x, "provenance escape outside declared sources")) }
+                var rel = Vec[RelatedSpan].new()
+                if o.root >= 0 {
+                    rel.push(p.node_span(o.root, "reference originates from '" + p.nodes[o.root].s + "' declared here"))
+                }
+                rel.push(p.node_span(self.current, "return provenance constrained by '" + p.nodes[self.current].s + "'"))
+                panic(p.error_with_related(x, "provenance escape outside declared sources", rel))
+            }
         }
     }
 
@@ -3959,7 +4035,9 @@ impl Flow {
         if (flags & 5) != 0 {
             if self.inflight > inflight { panic(p.error(x, "live must argument across abort or ctl")) }
             for slot in self.state.slots {
-                if slot.state != 0 && slot.depth > depth && (!slot.auto_close || (flags & 4) != 0) { panic(p.error(x, "live must across abort or ctl")) }
+                if slot.state != 0 && slot.depth > depth && (!slot.auto_close || (flags & 4) != 0) {
+                    panic(error_rel1(mut p, x, "live must across abort or ctl", slot.sym, "live must value '" + p.nodes[slot.sym].s + "' defined here"))
+                }
             }
         }
     }
@@ -4010,7 +4088,9 @@ impl Flow {
         if (p.nodes[e].state & 5) != 0 {
             if self.inflight > inflight { panic(p.error(x, "live must argument across abort or ctl")) }
             for slot in self.state.slots {
-                if slot.state != 0 && slot.depth > depth && (!slot.auto_close || (p.nodes[e].state & 4) != 0) { panic(p.error(x, "live must across abort or ctl")) }
+                if slot.state != 0 && slot.depth > depth && (!slot.auto_close || (p.nodes[e].state & 4) != 0) {
+                    panic(error_rel1(mut p, x, "live must across abort or ctl", slot.sym, "live must value '" + p.nodes[slot.sym].s + "' defined here"))
+                }
             }
         }
     }
@@ -4090,13 +4170,18 @@ impl Flow {
                     }
                     if self.state.reachable {
                         for slot in self.state.slots {
-                            if slot.state == 2 { panic(p.error(i, "must consumed inconsistently across branches")) }
+                            if slot.state == 2 { panic(error_must_inconsistent(mut p, i, "must consumed inconsistently across branches", slot.sym, slot.moved_at)) }
                         }
                         joined.merge(mut p, x, self.state, false)
                         if affects_cont { cont_outcome.merge(mut p, x, self.state, false) }
                         if is_ref {
                             for o in src {
-                                if o.root > x || o.root < 0 { panic(p.error(i, "provenance escape from handler")) }
+                                if o.root > x || o.root < 0 {
+                                    if o.root > x {
+                                        panic(error_rel1(mut p, i, "provenance escape from handler", o.root, "local binding '" + p.nodes[o.root].s + "' does not live long enough"))
+                                    }
+                                    panic(p.error(i, "provenance escape from handler"))
+                                }
                             }
                             extend(mut result, src)
                             if affects_cont { extend(mut cont_sources, src) }
@@ -4147,13 +4232,18 @@ impl Flow {
                             }
                             if self.state.reachable {
                                 for slot in self.state.slots {
-                                    if slot.state == 2 { panic(p.error(i, "must consumed inconsistently across branches")) }
+                                    if slot.state == 2 { panic(error_must_inconsistent(mut p, i, "must consumed inconsistently across branches", slot.sym, slot.moved_at)) }
                                 }
                                 joined.merge(mut p, x, self.state, false)
                                 if guard.in_cont[a.index] { cont_outcome.merge(mut p, x, self.state, false) }
                                 if is_ref {
                                     for o in src {
-                                        if o.root > x || o.root < 0 { panic(p.error(i, "provenance escape from handler")) }
+                                        if o.root > x || o.root < 0 {
+                                            if o.root > x {
+                                                panic(error_rel1(mut p, i, "provenance escape from handler", o.root, "local binding '" + p.nodes[o.root].s + "' does not live long enough"))
+                                            }
+                                            panic(p.error(i, "provenance escape from handler"))
+                                        }
                                     }
                                     extend(mut result, src)
                                     if guard.in_cont[a.index] { extend(mut cont_sources, src) }
@@ -4186,7 +4276,12 @@ impl Flow {
         self.state = joined
         if is_ref {
             for o in result {
-                if o.root > x || o.root < 0 { panic(p.error(x, "provenance escape from handler")) }
+                if o.root > x || o.root < 0 {
+                    if o.root > x {
+                        panic(error_rel1(mut p, x, "provenance escape from handler", o.root, "local binding '" + p.nodes[o.root].s + "' does not live long enough"))
+                    }
+                    panic(p.error(x, "provenance escape from handler"))
+                }
             }
         }
         result
@@ -4213,7 +4308,7 @@ impl Flow {
             if receiver && f.k == .Builtin {
                 if f.s == "push" || f.s == "pop" || f.s == "set" || f.s == "clear" {
                     extend(mut writes, src)
-                } else if p.nodes[p.nodes[e].ty].k == .Ref { extend(mut self.pending, src) }
+                } else if p.nodes[p.nodes[e].ty].k == .Ref { extend_pending(mut self.pending, src, e) }
             } else {
                 let formal = p.nodes[param]
                 if tail && (formal.writable || formal.by_ptr || p.nodes[formal.ty].k == .Ref || p.nodes[e].coerce == 1) {
@@ -4246,11 +4341,11 @@ impl Flow {
                         for write in writes {
                             if origin_conflicts(read, write) { covered = true }
                         }
-                        if !covered { self.pending.push(read) }
+                        if !covered { self.pending.push(PendingLoan { origin: read, at: e }) }
                     }
                 } else if formal.writable { extend(mut writes, src) }
                 else if formal.by_ptr || p.nodes[formal.ty].k == .Ref || (!moving && p.nodes[formal.ty].is_must) {
-                    extend(mut self.pending, src)
+                    extend_pending(mut self.pending, src, e)
                 }
                 var source = f.prov
                 while source >= 0 {
@@ -4278,7 +4373,7 @@ impl Flow {
                 }
                 self.write(mut p, x, o)
             }
-            extend(mut self.pending, writes)
+            extend_pending(mut self.pending, writes, x)
             if f.k == .EffectOp { self.perform(mut p, x, f.owner, n.sym) }
             if f.throws >= 0 { self.effect_writes(mut p, x, f.throws) }
             eff = f.effs
@@ -4307,7 +4402,7 @@ impl Flow {
                 base = p.nodes[base].a
             }
             if p.nodes[n.a].coerce == 2 || (base >= 0 && p.nodes[base].ty >= 0 && p.nodes[p.nodes[base].ty].k == .Ref) {
-                extend(mut self.pending, scrutinee)
+                extend_pending(mut self.pending, scrutinee, n.a)
             }
         }
         let entry = self.state
@@ -4331,7 +4426,9 @@ impl Flow {
             if self.state.reachable {
                 if n.k == .Match && p.nodes[n.ty].k == .Ref {
                     for o in src {
-                        if o.root > arm { panic(p.error(arm, "provenance escape from match arm")) }
+                        if o.root > arm {
+                            panic(error_rel1(mut p, arm, "provenance escape from match arm", o.root, "local binding '" + p.nodes[o.root].s + "' does not live long enough"))
+                        }
                     }
                 }
                 extend(mut result, src)
@@ -4357,7 +4454,7 @@ impl Flow {
                 var base = n.a
                 while p.nodes[base].k == .Dot || p.nodes[base].k == .Index { base = p.nodes[base].a }
                 if p.nodes[n.a].coerce == 2 || p.nodes[p.nodes[base].ty].k == .Ref {
-                    extend(mut self.pending, src)
+                    extend_pending(mut self.pending, src, n.a)
                 }
             }
         }
@@ -4404,7 +4501,9 @@ impl Flow {
             .Name => {
                 for loan in self.state.loans {
                     if loan.sym == n.sym {
-                        if loan.invalid >= 0 { panic(p.error(loan.invalid, "target is still borrowed by " + n.s)) }
+                        if loan.invalid >= 0 {
+                            panic(error_rel2(mut p, loan.invalid, "target is still borrowed by " + n.s, loan.sym, "borrow '" + n.s + "' created here", x, "borrow '" + n.s + "' later used here"))
+                        }
                         result.push(loan.source)
                     }
                 }
@@ -4416,7 +4515,7 @@ impl Flow {
             .Index => {
                 result = self.walk(mut p, n.a, .Read)
                 let saved = self.pending.len()
-                if p.nodes[p.nodes[n.a].ty].k == .Ref { extend(mut self.pending, result) }
+                if p.nodes[p.nodes[n.a].ty].k == .Ref { extend_pending(mut self.pending, result, n.a) }
                 self.walk(mut p, n.b, .Read)
                 while self.pending.len() > saved { self.pending.pop() }
             }
@@ -4443,14 +4542,20 @@ impl Flow {
                 if p.nodes[h].state != 0 {
                     if self.inflight > self.continuation.inflight { panic(p.error(x, "live must argument across resume")) }
                     for j in self.protected..self.state.slots.len() {
-                        if self.state.slots[j].state != 0 { panic(p.error(x, "live must across resume")) }
+                        if self.state.slots[j].state != 0 {
+                            let ssym = self.state.slots[j].sym
+                            panic(error_rel1(mut p, x, "live must across resume", ssym, "live must value '" + p.nodes[ssym].s + "' defined here"))
+                        }
                     }
                 }
                 let done = self.continuation.outcome
                 if !done.reachable {
                     self.state.reachable = false
                 } else {
-                    for j in 0..done.slots.len() { self.state.slots[j].state = done.slots[j].state }
+                    for j in 0..done.slots.len() {
+                        self.state.slots[j].state = done.slots[j].state
+                        self.state.slots[j].moved_at = done.slots[j].moved_at
+                    }
                     for j in 0..done.loans.len() {
                         if done.loans[j].invalid >= 0 { self.state.loans[j].invalid = done.loans[j].invalid }
                     }
@@ -4471,7 +4576,9 @@ impl Flow {
                 self.bind(mut p, x)
                 if p.nodes[n.ty].k == .Ref {
                     for o in src {
-                        if o.root < 0 { panic(p.error(x, "cannot bind reference to temporary")) }
+                        if o.root < 0 {
+                            panic(error_rel1(mut p, x, "cannot bind reference to temporary", n.a, "temporary value created here"))
+                        }
                         self.state.loans.push(Loan { sym: x, source: o, invalid: -1 })
                     }
                 }
@@ -4499,7 +4606,9 @@ impl Flow {
                 if p.nodes[n.ty].k == .Ref {
                     // Parser allocates a block before all its local declarations.
                     for o in result {
-                        if o.root > x { panic(p.error(x, "provenance escape from block")) }
+                        if o.root > x {
+                            panic(error_rel1(mut p, x, "provenance escape from block", o.root, "local binding '" + p.nodes[o.root].s + "' does not live long enough"))
+                        }
                     }
                 }
                 self.leave(mut p, x)

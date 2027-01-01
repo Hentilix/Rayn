@@ -16,8 +16,8 @@ use x64_backend.{objgen}
 
 fn usage(json: bool, cmd: str) -> i64 {
     if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
-    eprintln("usage: rayn check [--target=native|wasm32] [--export-pub] [--suggest-edits] [--format=text|json] <input.rn>")
-    eprintln("       rayn lint [--target=native|wasm32] [--export-pub] [--deny-warnings] [--suggest-edits] [--format=text|json] <input.rn>")
+    eprintln("usage: rayn check [--target=native|wasm32] [--export-pub] [--suggest-edits] [--related] [--format=text|json] <input.rn>")
+    eprintln("       rayn lint [--target=native|wasm32] [--export-pub] [--deny-warnings] [--suggest-edits] [--related] [--format=text|json] <input.rn>")
     eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
     eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--export-pub] [--emit-dts <out.d.ts>] [--emit-esm <out.mjs>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
     eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
@@ -340,6 +340,7 @@ fn main() -> i64 {
     var cache = ""
     var hashes = false
     var suggest_edits = false
+    var show_related = false
     var deny_warnings = false
     var check_mode = false
     var write_mode = false
@@ -390,6 +391,9 @@ fn main() -> i64 {
         } else if flag == "--suggest-edits" {
             if (cmd != "check" && !linting) || suggest_edits { return usage(json, cmd) }
             suggest_edits = true
+        } else if flag == "--related" {
+            if (cmd != "check" && !linting) || show_related { return usage(json, cmd) }
+            show_related = true
         } else if flag == "--deny-warnings" {
             if !linting || deny_warnings { return usage(json, cmd) }
             deny_warnings = true
@@ -531,6 +535,7 @@ fn main() -> i64 {
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
     p.suggest_edits = suggest_edits
+    p.show_related = show_related
     p.cmd = cmd
     p.test_affected = affected
     if affected { p.test_cache = if cache == "" { path + ".rayn-cache" } else { cache } }

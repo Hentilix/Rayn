@@ -1,9 +1,9 @@
-use diag.{emit_error_with_edits}
+use diag.{emit_error_full}
 use ast.{Program, Module, NodeKind, precedence}
-use lexer.{Token, lex_with_options, alpha, digit, oneof}
+use lexer.{Token, lex_with_related, alpha, digit, oneof}
 
 struct Parser {
-    json: bool, suggest: bool, cmd: str, follow_imports: bool,
+    json: bool, suggest: bool, show_related: bool, cmd: str, follow_imports: bool,
     tokens: Vec[Token], pos: i64, file: i64, path: str, dir: str, std_dir: str,
     ident_mask: i64, throw_mask: i64, deferred_ambig: i64
 }
@@ -31,11 +31,11 @@ fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_import
     let id = p.modules.len()
     p.modules.push(Module { path: path, loading: true, items: -1 })
     var parser = Parser {
-        json: p.json, suggest: p.suggest_edits, cmd: p.cmd, follow_imports: follow_imports,
+        json: p.json, suggest: p.suggest_edits, show_related: p.show_related, cmd: p.cmd, follow_imports: follow_imports,
         tokens: Vec.new(), pos: 0, file: id, path: path, dir: dir, std_dir: std_dir,
         ident_mask: 0, throw_mask: 0, deferred_ambig: 0
     }
-    lex_with_options(path, mut parser.tokens, p.json, p.suggest_edits, p.cmd)
+    lex_with_related(path, mut parser.tokens, p.json, p.suggest_edits, p.show_related, p.cmd)
     parser.lines()
     var tail = -1
     var ignored = Vec[str].new()
@@ -47,7 +47,7 @@ fn parse_module(mut p: Program, dir: str, std_dir: str, path: str, follow_import
             let t = p.nodes[d]
             for name in ignored {
                 if name == t.s {
-                    panic(emit_error_with_edits(p.json, p.suggest_edits, p.cmd, 3, path, t.line, t.col, "duplicate test '" + name + "'", Vec.new()))
+                    panic(emit_error_full(p.json, p.suggest_edits, p.show_related, p.cmd, 3, path, t.line, t.col, "duplicate test '" + name + "'", Vec.new(), Vec.new()))
                 }
             }
             ignored.push(t.s)
@@ -84,7 +84,7 @@ impl Parser {
     }
     fn fail(mut self, msg: str) {
         let t = self.tokens[self.pos]
-        panic(emit_error_with_edits(self.json, self.suggest, self.cmd, 2, self.path, t.line, t.col, msg, Vec.new()))
+        panic(emit_error_full(self.json, self.suggest, self.show_related, self.cmd, 2, self.path, t.line, t.col, msg, Vec.new(), Vec.new()))
     }
     fn need(mut self, s: str) {
         if !self.eat(s) { self.fail("expected '" + s + "'") }
@@ -609,8 +609,12 @@ impl Parser {
         var tail = -1
         self.lines()
         while !self.eat("}") {
+            let stmt_start = self.tokens[self.pos].start
             let stmt = self.statement(mut p)
             p.nodes[stmt].semi = self.eat(";")
+            let stmt_end = self.tokens[self.pos - 1].end
+            p.nodes[stmt].stmt_start = stmt_start
+            p.nodes[stmt].stmt_end = stmt_end
             if !p.nodes[stmt].semi && !self.at("}") && !self.at("\n") { self.fail("expected statement separator") }
             append(mut p, x, mut tail, stmt)
             self.lines()
@@ -720,7 +724,7 @@ impl Parser {
         p.functions.push(f)
         f
     }
-    fn import_module(mut self, mut p: Program) -> i64 {
+    fn import_module(mut self, mut p: Program, use_start: i64) -> i64 {
         var root = self.dir
         var logical = ""
         if self.at("std") {
@@ -754,6 +758,8 @@ impl Parser {
             }
         }
         p.nodes[x].addr = logical
+        p.nodes[x].start_byte = use_start
+        p.nodes[x].end_byte = self.tokens[self.pos - 1].end
         p.nodes[x].end_line = self.tokens[self.pos - 1].line
         if self.follow_imports {
             p.nodes[x].module = load_module_with_std(mut p, root, self.std_dir, path + ".rn", x)
@@ -914,7 +920,10 @@ impl Parser {
                 append(mut p, x, mut tail, f)
                 self.lines()
             }
-        } else if !visible && self.eat("use") { x = self.import_module(mut p) }
+        } else if !visible && self.eat("use") {
+            let use_start = self.tokens[self.pos - 1].start
+            x = self.import_module(mut p, use_start)
+        }
         else { self.fail("expected declaration") }
         p.nodes[x].end_line = self.tokens[self.pos - 1].line
         p.nodes[x].visible = visible

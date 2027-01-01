@@ -213,7 +213,11 @@ w3_sel_obj = validate_json(run('lint', '--suggest-edits', '--format=json', str(w
 assert len(w3_sel_obj['diagnostics']) == 1, w3_sel_obj
 assert w3_sel_obj['diagnostics'][0]['code'] == 'W0003', w3_sel_obj
 assert w3_sel_obj['diagnostics'][0]['message'] == "unused import 'unused_fn'", w3_sel_obj
-assert w3_sel_obj['diagnostics'][0]['suggested_edits'] == [], w3_sel_obj
+assert len(w3_sel_obj['diagnostics'][0]['suggested_edits']) == 1, w3_sel_obj
+assert w3_sel_obj['diagnostics'][0]['suggested_edits'][0]['applicability'] == 'machine-applicable', w3_sel_obj
+verify_and_apply_edits(w3_sel_obj['diagnostics'][0]['suggested_edits'])
+assert validate_json(run('check', '--format=json', str(w3_sel), status=0))['ok'] is True
+assert validate_json(run('lint', '--deny-warnings', '--format=json', str(w3_sel), status=0))['diagnostics'] == []
 
 w3_shad = make_file("""use helper.{shadowed}
 fn main() {
@@ -231,7 +235,11 @@ w3_whole_obj = validate_json(run('lint', '--suggest-edits', '--format=json', str
 assert len(w3_whole_obj['diagnostics']) == 1, w3_whole_obj
 assert w3_whole_obj['diagnostics'][0]['code'] == 'W0003', w3_whole_obj
 assert w3_whole_obj['diagnostics'][0]['message'] == "unused module import 'helper'", w3_whole_obj
-assert w3_whole_obj['diagnostics'][0]['suggested_edits'] == [], w3_whole_obj
+assert len(w3_whole_obj['diagnostics'][0]['suggested_edits']) == 1, w3_whole_obj
+assert w3_whole_obj['diagnostics'][0]['suggested_edits'][0]['applicability'] == 'machine-applicable', w3_whole_obj
+verify_and_apply_edits(w3_whole_obj['diagnostics'][0]['suggested_edits'])
+assert validate_json(run('check', '--format=json', str(w3_whole), status=0))['ok'] is True
+assert validate_json(run('lint', '--deny-warnings', '--format=json', str(w3_whole), status=0))['diagnostics'] == []
 
 # W0004: return, break, continue, become, panic, throw, diverging if/else, only first in block
 w4_path = make_file("""enum Err { Fail }
@@ -291,7 +299,10 @@ fn main() {
 """)
 w4_obj = validate_json(run('lint', '--suggest-edits', '--format=json', str(w4_path), status=0))
 assert [d['code'] for d in w4_obj['diagnostics']] == ['W0004'] * 7, w4_obj
-assert all(d['suggested_edits'] == [] for d in w4_obj['diagnostics']), w4_obj
+assert all(len(d['suggested_edits']) == 1 and d['suggested_edits'][0]['applicability'] == 'machine-applicable' for d in w4_obj['diagnostics']), w4_obj
+verify_and_apply_edits([e for d in w4_obj['diagnostics'] for e in d['suggested_edits']])
+assert validate_json(run('check', '--format=json', str(w4_path), status=0))['ok'] is True
+assert validate_json(run('lint', '--deny-warnings', '--format=json', str(w4_path), status=0))['diagnostics'] == []
 print('PASS 1: W0001-W0004 positive cases & closed-loop edits')
 
 # === 2. Zero false-positive negative cases ===
@@ -528,14 +539,12 @@ codes = [d['code'] for d in sug_multi['diagnostics']]
 assert set(codes) == {'W0001', 'W0002', 'W0003', 'W0004'}, codes
 
 all_edits = [e for d in sug_multi['diagnostics'] for e in d['suggested_edits']]
-assert len(all_edits) == 4, all_edits
+assert len(all_edits) == 6, all_edits
 verify_and_apply_edits(all_edits)
 chk_multi = validate_json(run('check', '--format=json', str(multi_path), status=0))
 assert chk_multi['ok'] is True, chk_multi
-after_multi = validate_json(run('lint', '--format=json', str(multi_path), status=0))
-after_codes = [d['code'] for d in after_multi['diagnostics']]
-assert 'W0001' not in after_codes and 'W0002' not in after_codes, after_multi
-assert set(after_codes) == {'W0003', 'W0004'}, after_multi
+after_multi = validate_json(run('lint', '--deny-warnings', '--format=json', str(multi_path), status=0))
+assert after_multi['ok'] is True and after_multi['diagnostics'] == [], after_multi
 print('PASS 3: Deterministic ordering & batch closed-loop edits')
 
 # === 4. Compile errors take precedence over lint warnings ===

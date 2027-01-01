@@ -1,5 +1,10 @@
 use ast.{Program, Node, NodeKind}
-use diag.{SuggestedEdit, line_col_to_offset, json_quote, format_diag_entry_json}
+use diag.{SuggestedEdit, line_col_to_offset, json_quote, format_diag_entry_full}
+
+struct ByteRange {
+    start: i64,
+    end: i64
+}
 
 struct LocalState {
     start_byte: i64,
@@ -13,10 +18,13 @@ struct LocalState {
 }
 
 struct ImportState {
+    use_node: i64,
     node: i64,
     sym: i64,
     module: i64,
     name: str,
+    start_byte: i64,
+    end_byte: i64,
     line: i64,
     col: i64,
     whole_mod: bool,
@@ -25,7 +33,9 @@ struct ImportState {
 
 struct UnreachableHit {
     line: i64,
-    col: i64
+    col: i64,
+    start_byte: i64,
+    end_byte: i64
 }
 
 struct LintDiag {
@@ -124,11 +134,65 @@ fn root_var(mut p: Program, expr: i64) -> i64 {
     -1
 }
 
-fn record_unreachable(mut ctx: LintCtx, line: i64, col: i64) {
+fn record_unreachable(mut ctx: LintCtx, line: i64, col: i64, start_byte: i64, end_byte: i64) {
     for i in 0..ctx.unreach.len() {
         if ctx.unreach[i].line == line && ctx.unreach[i].col == col { return }
     }
-    ctx.unreach.push(UnreachableHit { line: line, col: col })
+    ctx.unreach.push(UnreachableHit { line: line, col: col, start_byte: start_byte, end_byte: end_byte })
+}
+
+fn find_line_start(src: str, pos: i64) -> i64 {
+    var ls = pos
+    while ls > 0 && (src.byte_at(ls - 1) == b' ' || src.byte_at(ls - 1) == b'\t') { ls -= 1 }
+    ls
+}
+
+fn is_line_start(src: str, ls: i64) -> bool {
+    ls == 0 || src.byte_at(ls - 1) == b'\n'
+}
+
+fn skip_inline_ws(src: str, pos: i64, limit: i64) -> i64 {
+    var i = pos
+    while i < limit && (src.byte_at(i) == b' ' || src.byte_at(i) == b'\t') { i += 1 }
+    i
+}
+
+fn whole_line_delete_span(src: str, start: i64, end: i64) -> ByteRange {
+    let ls = find_line_start(src, start)
+    var le = skip_inline_ws(src, end, src.len())
+    let at_end = le == src.len() || src.byte_at(le) == b'\n' ||
+        (src.byte_at(le) == b'\r' && le + 1 < src.len() && src.byte_at(le + 1) == b'\n')
+    if is_line_start(src, ls) && at_end {
+        if le < src.len() && src.byte_at(le) == b'\r' && le + 1 < src.len() && src.byte_at(le + 1) == b'\n' {
+            le += 2
+        } else if le < src.len() && src.byte_at(le) == b'\n' {
+            le += 1
+        }
+        return ByteRange { start: ls, end: le }
+    }
+    ByteRange { start: start, end: end }
+}
+
+fn find_comma_skip_comments(src: str, from: i64, to: i64) -> i64 {
+    var i = from
+    while i < to {
+        if i + 1 < to && src.byte_at(i) == b'/' && src.byte_at(i + 1) == b'/' {
+            while i < to && src.byte_at(i) != b'\n' { i += 1 }
+            continue
+        }
+        if src.byte_at(i) == b',' { return i }
+        i += 1
+    }
+    -1
+}
+
+fn has_line_comment(src: str, from: i64, to: i64) -> bool {
+    var i = from
+    while i + 1 < to {
+        if src.byte_at(i) == b'/' && src.byte_at(i + 1) == b'/' { return true }
+        i += 1
+    }
+    false
 }
 
 fn is_diverging_stmt(mut p: Program, stmt: i64) -> bool {
@@ -403,7 +467,9 @@ fn walk_checked(mut p: Program, mut ctx: LintCtx, x: i64) {
         var stmt = n.list
         while stmt >= 0 {
             if diverged && !reported {
-                record_unreachable(mut ctx, p.nodes[stmt].line, p.nodes[stmt].col)
+                var last = stmt
+                while p.nodes[last].next >= 0 { last = p.nodes[last].next }
+                record_unreachable(mut ctx, p.nodes[stmt].line, p.nodes[stmt].col, p.nodes[stmt].stmt_start, p.nodes[last].stmt_end)
                 reported = true
             }
             walk_checked(mut p, mut ctx, stmt)
@@ -434,10 +500,13 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                 while item >= 0 {
                     let it = p.nodes[item]
                     ctx.imports.push(ImportState {
+                        use_node: d,
                         node: item,
                         sym: it.sym,
                         module: n.module,
                         name: it.s,
+                        start_byte: it.start_byte,
+                        end_byte: it.end_byte,
                         line: it.line,
                         col: it.col,
                         whole_mod: false,
@@ -447,10 +516,13 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                 }
             } else {
                 ctx.imports.push(ImportState {
+                    use_node: d,
                     node: d,
                     sym: -1,
                     module: n.module,
                     name: n.s,
+                    start_byte: n.start_byte,
+                    end_byte: n.end_byte,
                     line: n.line,
                     col: n.col,
                     whole_mod: true,
@@ -525,33 +597,229 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
             })
         }
     }
-    for i in 0..ctx.imports.len() {
-        let imp = ctx.imports[i]
-        if !imp.used {
-            let msg = if imp.whole_mod {
-                "unused module import '" + imp.name + "'"
+    var gi = 0
+    while gi < ctx.imports.len() {
+        let first_imp = ctx.imports[gi]
+        if first_imp.whole_mod {
+            if !first_imp.used {
+                var edits = Vec[SuggestedEdit].new()
+                if p.suggest_edits && first_imp.start_byte >= 0 && first_imp.end_byte > first_imp.start_byte && first_imp.end_byte <= src.len() {
+                    var ue = first_imp.end_byte
+                    if ue < src.len() && src.byte_at(ue) == b';' { ue += 1 }
+                    let r = whole_line_delete_span(src, first_imp.start_byte, ue)
+                    edits.push(SuggestedEdit {
+                        file: path,
+                        start_byte: r.start,
+                        end_byte: r.end,
+                        replacement: "",
+                        description: "remove unused import '" + first_imp.name + "'",
+                        applicability: "machine-applicable"
+                    })
+                }
+                diags.push(LintDiag {
+                    code: "W0003",
+                    line: first_imp.line,
+                    col: first_imp.col,
+                    message: "unused module import '" + first_imp.name + "'",
+                    hint: "Remove the unused import.",
+                    edits: edits
+                })
+            }
+            gi += 1
+            continue
+        }
+        let u_node = first_imp.use_node
+        var gj = gi
+        var unused_count = 0
+        var last_used = -1
+        var first_unused = -1
+        while gj < ctx.imports.len() && !ctx.imports[gj].whole_mod && ctx.imports[gj].use_node == u_node {
+            let k = gj - gi
+            if ctx.imports[gj].used {
+                last_used = k
             } else {
-                "unused import '" + imp.name + "'"
+                if first_unused < 0 { first_unused = k }
+                unused_count += 1
+            }
+            gj += 1
+        }
+        let total = gj - gi
+        for k in 0..total {
+            let imp = ctx.imports[gi + k]
+            if imp.used { continue }
+            var edits = Vec[SuggestedEdit].new()
+            if p.suggest_edits {
+                if unused_count == total {
+                    if k == first_unused {
+                        let un = p.nodes[u_node]
+                        if un.start_byte >= 0 && un.end_byte > un.start_byte && un.end_byte <= src.len() {
+                            var ue = un.end_byte
+                            if ue < src.len() && src.byte_at(ue) == b';' { ue += 1 }
+                            let r = whole_line_delete_span(src, un.start_byte, ue)
+                            edits.push(SuggestedEdit {
+                                file: path,
+                                start_byte: r.start,
+                                end_byte: r.end,
+                                replacement: "",
+                                description: "remove unused import statement",
+                                applicability: "machine-applicable"
+                            })
+                        }
+                    }
+                } else if imp.start_byte >= 0 && imp.end_byte > imp.start_byte && imp.end_byte <= src.len() {
+                    let s_k = imp.start_byte
+                    let e_k = imp.end_byte
+                    var del_start = s_k
+                    var del_end = e_k
+                    var has_extra = false
+                    var extra_start = 0
+                    var extra_end = 0
+                    if k < last_used {
+                        let next_start = ctx.imports[gi + k + 1].start_byte
+                        let comma_pos = find_comma_skip_comments(src, e_k, next_start)
+                        if comma_pos >= 0 {
+                            let ls = find_line_start(src, s_k)
+                            let after_c = skip_inline_ws(src, comma_pos + 1, next_start)
+                            let nl_after = after_c < next_start && (src.byte_at(after_c) == b'\n' ||
+                                (src.byte_at(after_c) == b'\r' && after_c + 1 < next_start && src.byte_at(after_c + 1) == b'\n'))
+                            if is_line_start(src, ls) && nl_after {
+                                del_start = ls
+                                del_end = if src.byte_at(after_c) == b'\r' { after_c + 2 } else { after_c + 1 }
+                            } else {
+                                del_start = s_k
+                                del_end = after_c
+                            }
+                        } else {
+                            let r = whole_line_delete_span(src, s_k, e_k)
+                            del_start = r.start
+                            del_end = if r.end <= next_start { r.end } else { e_k }
+                        }
+                    } else {
+                        let prev_end = ctx.imports[gi + k - 1].end_byte
+                        let comma_pos = find_comma_skip_comments(src, prev_end, s_k)
+                        if comma_pos >= 0 && !has_line_comment(src, comma_pos + 1, s_k) {
+                            del_start = comma_pos
+                            del_end = e_k
+                        } else {
+                            let r = whole_line_delete_span(src, s_k, e_k)
+                            del_start = if r.start >= prev_end { r.start } else { s_k }
+                            del_end = r.end
+                            if k + 1 < total {
+                                let next_start = ctx.imports[gi + k + 1].start_byte
+                                let next_comma = find_comma_skip_comments(src, e_k, next_start)
+                                if next_comma >= 0 && has_line_comment(src, next_comma + 1, next_start) {
+                                    del_start = s_k
+                                    del_end = skip_inline_ws(src, next_comma + 1, next_start)
+                                } else if del_end > next_start {
+                                    del_end = e_k
+                                }
+                            }
+                        }
+                        if k + 1 == total {
+                            let un = p.nodes[u_node]
+                            let trail_comma = find_comma_skip_comments(src, e_k, un.end_byte)
+                            if trail_comma >= 0 {
+                                let after_tc = skip_inline_ws(src, trail_comma + 1, un.end_byte)
+                                if !has_line_comment(src, e_k, trail_comma) {
+                                    del_end = after_tc
+                                } else {
+                                    if del_end > trail_comma { del_end = e_k }
+                                    has_extra = true
+                                    extra_start = trail_comma
+                                    extra_end = after_tc
+                                }
+                            }
+                        }
+                    }
+                    edits.push(SuggestedEdit {
+                        file: path,
+                        start_byte: del_start,
+                        end_byte: del_end,
+                        replacement: "",
+                        description: "remove unused import '" + imp.name + "'",
+                        applicability: "machine-applicable"
+                    })
+                    if has_extra {
+                        edits.push(SuggestedEdit {
+                            file: path,
+                            start_byte: extra_start,
+                            end_byte: extra_end,
+                            replacement: "",
+                            description: "remove trailing comma for unused import '" + imp.name + "'",
+                            applicability: "machine-applicable"
+                        })
+                    }
+                }
             }
             diags.push(LintDiag {
                 code: "W0003",
                 line: imp.line,
                 col: imp.col,
-                message: msg,
+                message: "unused import '" + imp.name + "'",
                 hint: "Remove the unused import.",
-                edits: Vec.new()
+                edits: edits
             })
+        }
+        gi = gj
+    }
+    var u_ranges = Vec[ByteRange].new()
+    var u_valid = Vec[bool].new()
+    for i in 0..ctx.unreach.len() {
+        let hit = ctx.unreach[i]
+        if p.suggest_edits && hit.start_byte >= 0 && hit.end_byte > hit.start_byte && hit.end_byte <= src.len() {
+            u_ranges.push(whole_line_delete_span(src, hit.start_byte, hit.end_byte))
+            u_valid.push(true)
+        } else {
+            u_ranges.push(ByteRange { start: -1, end: -1 })
+            u_valid.push(false)
+        }
+    }
+    for i in 0..u_ranges.len() {
+        if !u_valid[i] { continue }
+        for j in 0..u_ranges.len() {
+            if i == j || !u_valid[j] { continue }
+            if u_ranges[j].start <= u_ranges[i].start && u_ranges[i].end <= u_ranges[j].end {
+                if u_ranges[j].start < u_ranges[i].start || u_ranges[i].end < u_ranges[j].end || j < i {
+                    u_valid[i] = false
+                    break
+                }
+            }
+        }
+    }
+    if p.suggest_edits {
+        for i in 0..diags.len() {
+            if (diags[i].code == "W0001" || diags[i].code == "W0002") && diags[i].edits.len() > 0 {
+                let e = diags[i].edits[0]
+                for j in 0..u_ranges.len() {
+                    if !u_valid[j] { continue }
+                    if u_ranges[j].start <= e.start_byte && e.end_byte <= u_ranges[j].end {
+                        diags[i].edits = Vec.new()
+                        break
+                    }
+                }
+            }
         }
     }
     for i in 0..ctx.unreach.len() {
         let hit = ctx.unreach[i]
+        var edits = Vec[SuggestedEdit].new()
+        if u_valid[i] {
+            edits.push(SuggestedEdit {
+                file: path,
+                start_byte: u_ranges[i].start,
+                end_byte: u_ranges[i].end,
+                replacement: "",
+                description: "remove unreachable code",
+                applicability: "machine-applicable"
+            })
+        }
         diags.push(LintDiag {
             code: "W0004",
             line: hit.line,
             col: hit.col,
             message: "unreachable statement",
             hint: "Remove the unreachable statement or check preceding control flow.",
-            edits: Vec.new()
+            edits: edits
         })
     }
     sort_diags(mut diags)
@@ -562,7 +830,7 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
         for i in 0..diags.len() {
             if i > 0 { out += "," }
             let item = diags[i]
-            out += format_diag_entry_json("warning", item.code, path, item.line, item.col, item.message, item.hint, p.suggest_edits, item.edits)
+            out += format_diag_entry_full("warning", item.code, path, item.line, item.col, item.message, item.hint, p.suggest_edits, item.edits, p.show_related, Vec.new())
         }
         out += "]}"
         println(out)
