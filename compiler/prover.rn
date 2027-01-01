@@ -852,6 +852,9 @@ impl Prover {
                 else if n.ty == p.string { value = number(n.size) }
                 else if n.ty == p.boolean { value = number(if n.s == "true" { 1 } else { 0 }) }
             }
+            .Zero => {
+                if n.ty == p.integer || n.ty == p.byte || n.ty == p.boolean || n.ty == p.string { value = number(0) }
+            }
             .Comptime => {
                 if n.ty == p.integer || n.ty == p.byte {
                     if n.index >= -dbm_max() && n.index <= dbm_max() { value = number(n.index) }

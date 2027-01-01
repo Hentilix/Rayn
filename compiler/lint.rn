@@ -462,6 +462,7 @@ fn walk_checked(mut p: Program, mut ctx: LintCtx, x: i64) {
         return
     }
     if n.k == .Block {
+        if n.a >= 0 { walk_checked(mut p, mut ctx, n.a) }
         var diverged = false
         var reported = false
         var stmt = n.list

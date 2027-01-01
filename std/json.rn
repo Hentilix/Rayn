@@ -311,3 +311,134 @@ pub fn stringify(v: ref Json) -> str {
     write(mut out, v)
     str_from_bytes(out)
 }
+
+fn is_option_type[T]() -> bool {
+    let name = Type.name[T]()
+    comptime if Type.is_enum[T]() {
+        if name.len() < 8 || name.slice(0, 7) != "Option[" || Type.variant_count[T]() != 2 { return false }
+        comptime for v in Type.variants[T]() {
+            if v.index == 0 && (v.name != "None" || v.has_payload) { return false }
+            if v.index == 1 && (v.name != "Some" || v.payload_count != 1) { return false }
+        }
+        true
+    } else { false }
+}
+
+fn is_unit_enum[T]() -> bool {
+    comptime if Type.is_enum[T]() {
+        comptime for v in Type.variants[T]() {
+            if v.has_payload { return false }
+        }
+        Type.variant_count[T]() > 0
+    } else { false }
+}
+
+pub fn write_json[T](mut out: Vec[u8], value: ref T) {
+    comptime if Type.name[T]() == "i64" || Type.name[T]() == "u8" {
+        // Keep the magnitude negative so INT64_MIN needs no special case.
+        var n: i64 = comptime if Type.name[T]() == "i64" { value } else { i64.from(value) }
+        if n < 0 { out.push(b'-') } else { n = -n }
+        var left = out.len()
+        while true {
+            out.push(u8.truncate(48 - n % 10))
+            n /= 10
+            if n == 0 { break }
+        }
+        var right = out.len() - 1
+        while left < right {
+            let digit = out[left]
+            out[left] = out[right]
+            out[right] = digit
+            left += 1
+            right -= 1
+        }
+    } else if Type.name[T]() == "bool" {
+        vec_push_str(mut out, if value { "true" } else { "false" })
+    }
+    else if Type.name[T]() == "str" { quote(mut out, value) }
+    else if Type.is_vec[T]() {
+        out.push(b'[')
+        for i in 0..value.len() {
+            if i > 0 { out.push(b',') }
+            write_json(mut out, value[i])
+        }
+        out.push(b']')
+    } else if Type.is_struct[T]() {
+        out.push(b'{')
+        comptime for f in Type.fields[T]() {
+            comptime if f.index > 0 { out.push(b',') }
+            vec_push_str(mut out, comptime { "\"" + f.name + "\":" })
+            write_json(mut out, value.(f))
+        }
+        out.push(b'}')
+    } else if is_option_type[T]() {
+        match value {
+            .None => vec_push_str(mut out, "null")
+            .Some(item) => write_json(mut out, item)
+        }
+    } else if is_unit_enum[T]() {
+        comptime for v in Type.variants[T]() {
+            if value == T.(v) { quote(mut out, v.name); return }
+        }
+    } else { comptime panic("unsupported JSON type " + Type.name[T]()) }
+}
+
+pub fn to_json[T](value: ref T) -> str {
+    var out = Vec[u8].new()
+    write_json[T](mut out, value)
+    str_from_bytes(out)
+}
+
+fn decode_field[T](obj: ref JsonObject, key: str) -> T throws JsonErr {
+    comptime if is_option_type[T]() {
+        if !obj.has(key) { return .None }
+    }
+    from_json_value[T](obj.get(key)?)?
+}
+
+pub fn from_json_value[T](v: ref Json) -> T throws JsonErr {
+    comptime if Type.name[T]() == "i64" { as_i64(v)? }
+    else if Type.name[T]() == "u8" {
+        let n = as_i64(v)?
+        if n < 0 || n > 255 { throw .TypeMismatch }
+        u8.truncate(n)
+    } else if Type.name[T]() == "bool" {
+        as_bool(v)?
+    } else if Type.name[T]() == "str" {
+        as_str(v)?
+    }
+    else if Type.is_vec[T]() {
+        match v {
+            .Array(items) => {
+                var result = Type.zero[T]()
+                for i in 0..items.len() { result.push(from_json_value(items[i])?) }
+                result
+            }
+            _ => throw .TypeMismatch
+        }
+    } else if Type.is_struct[T]() {
+        match v {
+            .Object(obj) => {
+                var result = Type.zero[T]()
+                comptime for f in Type.fields[T]() {
+                    result.(f) = decode_field(obj, f.name)?
+                }
+                result
+            }
+            _ => throw .TypeMismatch
+        }
+    } else if is_option_type[T]() {
+        if v == .Null { .None } else { .Some(from_json_value(v)?) }
+    } else if is_unit_enum[T]() {
+        let name = as_str(v)?
+        comptime for variant in Type.variants[T]() {
+            if name == variant.name { return T.(variant) }
+        }
+        throw .TypeMismatch
+    } else { comptime panic("unsupported JSON type " + Type.name[T]()) }
+}
+
+pub fn from_json[T](s: str) -> T throws JsonErr {
+    let v = parse(s)?
+    from_json_value[T](v)?
+}

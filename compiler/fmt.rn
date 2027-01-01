@@ -148,7 +148,7 @@ impl Layout {
             prev = s
         }
         self.last = prev
-        self.align_else = tokens[0] == "if" || tokens[0] == "else" || (n == 1 && prev == "}")
+        self.align_else = tokens[0] == "if" || tokens[0] == "else" || (tokens[0] == "comptime" && n > 1 && tokens[1] == "if") || (n == 1 && prev == "}")
     }
 }
 

@@ -578,6 +578,21 @@ impl Emitter {
         self.ret()
         self.finish()
     }
+    fn zero_strings(mut self, mut p: Program, t: i64, dest: i64) {
+        if t == p.string {
+            self.constant(0, "")
+            self.store(0, dest)
+            return
+        }
+        let ty = p.nodes[t]
+        if ty.k != .Struct && ty.k != .Enum { return }
+        var f = ty.list
+        if ty.k == .Enum && f >= 0 { f = p.nodes[f].list }
+        while f >= 0 {
+            self.zero_strings(mut p, p.nodes[f].ty, dest + self.local_off[f])
+            f = p.nodes[f].next
+        }
+    }
     fn construct(mut self, mut p: Program, n: Node) -> i64 {
         let record = n.k == .Init
         let t = if record { n.ty } else { p.nodes[n.sym].ty }
@@ -1511,6 +1526,7 @@ impl Emitter {
             let dest = self.slot(p.nodes[t].size)
             self.lea(7, dest)
             self.transfer(if aggregate(mut p, t) { p.nodes[t].size } else { 8 }, true)
+            self.zero_strings(mut p, t, dest)
             return dest
         }
         if n.k == .Deref || n.k == .Name || n.k == .Index || n.k == .Dot {

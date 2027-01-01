@@ -753,6 +753,38 @@ impl Emitter {
         self.begin(end)
         self.load(mut p, p.boolean, ptr)
     }
+    fn zero_value(mut self, mut p: Program, t: i64) -> str {
+        if t == p.string { return "{ ptr " + self.constant("") + ", i64 0 }" }
+        let ty = p.nodes[t]
+        if ty.k != .Struct && ty.k != .Enum { return "zeroinitializer" }
+        var value = "zeroinitializer"
+        var ptr = ""
+        var payload = ""
+        var f = ty.list
+        if ty.k == .Enum && f >= 0 { f = p.nodes[f].list }
+        var index = 0
+        while f >= 0 {
+            let u = p.nodes[f].ty
+            let child = self.zero_value(mut p, u)
+            if child != "zeroinitializer" {
+                if ty.k == .Struct {
+                    value = self.ins("insertvalue " + ty.ir + " " + value + ", " + p.memtype(u) + " " + child + ", " + i64_to_str(index))
+                } else {
+                    // Enum storage is a byte array. Use variant zero's typed
+                    // layout, just as make_enum does for explicit payloads.
+                    if ptr == "" {
+                        ptr = self.spill(mut p, t, "zeroinitializer")
+                        payload = self.field(ty.ir, ptr, 1)
+                    }
+                    self.store(mut p, u, child, self.field(p.nodes[ty.list].ir, payload, index))
+                }
+            }
+            index += 1
+            f = p.nodes[f].next
+        }
+        if ptr != "" { return self.load(mut p, t, ptr) }
+        value
+    }
     fn make_enum(mut self, mut p: Program, n: Node) -> str {
         let variant = p.nodes[n.sym]
         let t = variant.ty
@@ -1355,7 +1387,7 @@ impl Emitter {
         let t = n.ty
         match n.k {
             .Deref => return self.load(mut p, t, self.address(mut p, x))
-            .Zero => return "zeroinitializer"
+            .Zero => return self.zero_value(mut p, t)
             .Borrow => return self.address(mut p, n.a)
             .Drop => self.drop_at(mut p, p.nodes[n.a].ty, self.address(mut p, n.a))
             .Block => {

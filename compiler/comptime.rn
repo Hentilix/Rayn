@@ -110,6 +110,13 @@ fn eval_comptime_node(mut p: Program, x: i64) -> Value {
     val
 }
 
+pub fn eval_comptime_bool(mut p: Program, x: i64, expr: i64) -> bool {
+    var ev = Eval { steps: 0, depth: 0, frame_base: 0, env: Vec[Binding].new(), flow: .Normal, ret: v_void() }
+    let val = ev.eval_expr(mut p, expr)
+    if val.k != .VBool { panic(p.error(x, "comptime if condition must evaluate to bool")) }
+    val.iv != 0
+}
+
 impl Eval {
     fn tick(mut self, mut p: Program, x: i64) {
         self.steps += 1
@@ -626,7 +633,7 @@ fn walk_comptime(mut p: Program, x: i64) {
     if n.k == .Literal { return }
     if n.k == .Handle { walk_comptime_seq(mut p, n.arms) }
     walk_comptime_seq(mut p, n.list)
-    if n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block {
+    if n.k != .Block && (n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block) {
         walk_comptime(mut p, n.a)
     }
     if n.k == .Call && n.b >= 0 {

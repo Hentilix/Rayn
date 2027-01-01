@@ -90,7 +90,7 @@ fn kind(k: NodeKind) -> i64 {
         .Sim => 36, .Throw => 37, .Try => 38, .Resume => 39, .Deref => 40,
         .Zero => 41, .Check => 42, .Contract => 43, .Become => 44, .TypeParam => 45,
         .Inst => 46, .Trait => 47, .TraitFn => 48, .Test => 49, .Comptime => 50,
-        .ComptimeFor => 51, .FieldAccess => 52,
+        .ComptimeFor => 51, .FieldAccess => 52, .ComptimeIf => 53,
         _ => panic("unexpected syntax in dependency graph")
     }
 }

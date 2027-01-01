@@ -178,6 +178,23 @@ impl Parser {
         } else { self.pos = save }
         x
     }
+    fn comptime_condition(mut self, mut p: Program) -> i64 {
+        let start = self.tokens[self.pos]
+        self.eat("comptime")
+        self.need("if")
+        let x = p.add(.ComptimeIf, self.file, start.line, start.col, start.s)
+        p.nodes[x].start_byte = start.start
+        p.nodes[x].end_byte = start.end
+        p.nodes[x].a = self.expr(mut p, 1, true)
+        p.nodes[x].b = self.block(mut p)
+        let save = self.pos
+        self.lines()
+        if self.eat("else") {
+            self.lines()
+            p.nodes[x].c = if self.at("if") || self.at("comptime") { self.comptime_condition(mut p) } else { self.block(mut p) }
+        } else { self.pos = save }
+        x
+    }
     fn selection(mut self, mut p: Program) -> i64 {
         let x = self.node(mut p, .Match)
         p.nodes[x].a = self.expr(mut p, 1, true)
@@ -303,6 +320,7 @@ impl Parser {
             }
         }
         if self.at("comptime") {
+            if next == "if" { return self.comptime_condition(mut p) }
             if next == "{" {
                 let x = self.node(mut p, .Comptime)
                 p.nodes[x].a = self.block(mut p)

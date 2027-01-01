@@ -2,10 +2,10 @@ use lexer.{digit, oneof}
 use diag.{SuggestedEdit, RelatedSpan, diagnostic, edit_distance}
 use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence, is_wasm_scalar_ty, is_wasm_nonscalar_ty, wasm_struct_issue, wasm_export_struct_types}
 use dts.{is_ts_reserved}
-use comptime.{eval_comptime_program}
+use comptime.{eval_comptime_program, eval_comptime_bool}
 
-struct FieldBind { name: str, field: i64, owner: i64, index: i64, locals_mark: i64 }
-struct Checker { mono: Mono, field_binds: Vec[FieldBind], tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool, comptime_depth: i64, comptime_base: i64, overflow_mode: i64 }
+struct FieldBind { name: str, field: i64, owner: i64, index: i64, locals_mark: i64, is_variant: bool }
+struct Checker { mono: Mono, field_binds: Vec[FieldBind], field_base: i64, tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool, comptime_depth: i64, comptime_base: i64, overflow_mode: i64 }
 
 fn fold_comptime_int(mut p: Program, x: i64, sym: i64, val: i64) -> i64 {
     p.nodes[x].k = .Comptime
@@ -2261,6 +2261,33 @@ fn expected_instance(mut p: Program, t: i64, want: i64) -> i64 {
     t
 }
 
+fn check_zeroable(mut p: Program, x: i64, t: i64, caller_file: i64) {
+    let ty = p.nodes[t]
+    if ty.k == .Ref || ty.is_must { panic(p.error(x, "Type.zero cannot construct '" + ty.s + "' (ref or must type)")) }
+    if ty.k == .Struct {
+        var f = ty.list
+        while f >= 0 {
+            let field = p.nodes[f]
+            if !field.visible && field.file != caller_file { p.nodes[x].s = field.s }
+            visible(mut p, x, f)
+            if field.pub_read && field.file != caller_file {
+                panic(error_rel1(mut p, x, "cannot initialize pub(read) field '" + field.s + "' outside module", f, "field '" + field.s + "' declared 'pub(read)' here"))
+            }
+            check_zeroable(mut p, x, field.ty, caller_file)
+            f = field.next
+        }
+    } else if ty.k == .Enum {
+        if !ty.visible && ty.file != caller_file { p.nodes[x].s = ty.s }
+        visible(mut p, x, t)
+        if ty.list < 0 { panic(p.error(x, "Type.zero cannot construct empty enum '" + ty.s + "'")) }
+        var part = p.nodes[ty.list].list
+        while part >= 0 {
+            check_zeroable(mut p, x, p.nodes[part].ty, caller_file)
+            part = p.nodes[part].next
+        }
+    }
+}
+
 fn variant(mut p: Program, x: i64, hint: i64) -> i64 {
     let t = if hint < 0 { -1 } else { p.unwrap_ref(hint) }
     let s = p.nodes[x].s
@@ -2560,7 +2587,7 @@ impl Checker {
     }
     fn field_bind(mut self, mut p: Program, name: str) -> i64 {
         var i = self.field_binds.len()
-        while i > 0 {
+        while i > self.field_base {
             i -= 1
             if self.field_binds[i].name == name {
                 let mark = self.field_binds[i].locals_mark
@@ -2576,8 +2603,9 @@ impl Checker {
     }
     fn type_query(mut self, mut p: Program, x: i64, key: i64, s: str, applied: bool) -> i64 {
         let n = p.nodes[x]
-        if s == "fields" { panic(p.error(x, "Type.fields can only be used in comptime for")) }
-        if s != "name" && s != "field_count" && s != "size" && s != "align" {
+        if s == "fields" || s == "variants" { panic(p.error(x, "Type." + s + " can only be used in comptime for")) }
+        if s != "name" && s != "field_count" && s != "size" && s != "align" &&
+            s != "variant_count" && s != "is_struct" && s != "is_enum" && s != "is_vec" && s != "zero" {
             panic(p.error(key, "Type." + s + " is not a valid type query"))
         }
         if !applied { panic(p.error(x, "Type." + s + " requires exactly 1 type argument")) }
@@ -2591,7 +2619,26 @@ impl Checker {
         if s == "name" { return fold_comptime_str(mut p, x, t, p.nodes[t].s) }
         if s == "size" { return fold_comptime_int(mut p, x, t, p.nodes[t].size) }
         if s == "align" { return fold_comptime_int(mut p, x, t, p.nodes[t].align) }
-        if p.nodes[t].k != .Struct {
+        if s == "is_struct" { return fold_comptime_bool(mut p, x, t, p.nodes[t].k == .Struct) }
+        if s == "is_enum" { return fold_comptime_bool(mut p, x, t, p.nodes[t].k == .Enum) }
+        if s == "is_vec" { return fold_comptime_bool(mut p, x, t, p.nodes[t].k == .Vector) }
+        if s == "zero" {
+            if self.contract { panic(p.error(x, "impure expression in contract")) }
+            if self.comptime_depth > 0 { panic(p.error(x, "comptime cannot use Type.zero")) }
+            check_zeroable(mut p, x, t, n.file)
+            p.nodes[x].k = .Zero
+            p.nodes[x].ty = t
+            p.nodes[x].sym = t
+            p.nodes[x].a = -1
+            p.nodes[x].b = -1
+            p.nodes[x].c = -1
+            p.nodes[x].list = -1
+            return t
+        }
+        if s == "variant_count" && p.nodes[t].k != .Enum {
+            panic(p.error(x, "Type.variant_count requires an enum type, got '" + p.nodes[t].s + "'"))
+        }
+        if s == "field_count" && p.nodes[t].k != .Struct {
             panic(p.error(x, "Type.field_count requires a struct type, got '" + p.nodes[t].s + "'"))
         }
         var count = 0
@@ -2601,8 +2648,10 @@ impl Checker {
     }
     fn subject(mut self, mut p: Program, x: i64) -> i64 {
         if p.nodes[x].k != .Name { return self.value(mut p, x, -1) }
-        if self.field_bind(mut p, p.nodes[x].s) >= 0 {
-            panic(p.error(x, "comptime field variable '" + p.nodes[x].s + "' cannot be used as a runtime value"))
+        let fb = self.field_bind(mut p, p.nodes[x].s)
+        if fb >= 0 {
+            let kind = if self.field_binds[fb].is_variant { "variant" } else { "field" }
+            panic(p.error(x, "comptime " + kind + " variable '" + p.nodes[x].s + "' cannot be used as a runtime value"))
         }
         let sym = self.local(mut p, p.nodes[x].s)
         if sym < 0 {
@@ -3374,6 +3423,79 @@ impl Checker {
         p.nodes[chosen].k = .Void
     }
 
+    fn check_comptime(mut self, mut p: Program, a: i64, want: i64, condition: bool) -> i64 {
+        let old_depth = self.comptime_depth
+        let old_base = self.comptime_base
+        let old_contract = self.contract
+        let old_post = self.post
+        let old_loops = self.loops
+        let old_tail = self.tail
+        let old_handler = self.handler
+        let old_arm = self.arm
+        let old_sync = self.sync
+        let old_boundary = self.boundary
+        self.comptime_base = self.locals
+        self.comptime_depth = old_depth + 1
+        self.contract = false
+        self.post = false
+        self.loops = 0
+        self.tail = false
+        self.handler = -1
+        self.arm = -1
+        self.sync = false
+        self.boundary = false
+        let t = if condition { self.value(mut p, a, p.boolean) } else { self.check(mut p, a, want) }
+        self.comptime_depth = old_depth
+        self.comptime_base = old_base
+        self.contract = old_contract
+        self.post = old_post
+        self.loops = old_loops
+        self.tail = old_tail
+        self.handler = old_handler
+        self.arm = old_arm
+        self.sync = old_sync
+        self.boundary = old_boundary
+        t
+    }
+
+    // Resolve the entire call graph before evaluating a condition. A checked
+    // body may still refer to unchecked functions declared later in the file.
+    fn ensure_callees_checked(mut self, mut p: Program, root: i64, mut visited: Vec[i64]) {
+        if root < 0 { return }
+        let n = p.nodes[root]
+        if n.k == .Literal { return }
+        // Become stores its call in a.
+        if n.k == .Call && n.sym >= 0 && p.nodes[n.sym].k == .Fn {
+            let f = n.sym
+            var seen = false
+            for id in visited {
+                if id == f { seen = true; break }
+            }
+            if !seen {
+                visited.push(f)
+                if p.nodes[f].state == 1 {
+                    panic(p.error(root, "comptime recursion depth limit exceeded (cycle in '" + p.nodes[f].s + "')"))
+                }
+                if p.nodes[f].state == 0 { check_one_fn(mut p, mut self, f) }
+                self.ensure_callees_checked(mut p, p.nodes[f].b, mut visited)
+            }
+        }
+        var i = n.list
+        while i >= 0 {
+            self.ensure_callees_checked(mut p, i, mut visited)
+            i = p.nodes[i].next
+        }
+        if n.k != .Block && (n.k != .Param || n.a < 0 || p.nodes[n.a].k != .Block) {
+            self.ensure_callees_checked(mut p, n.a, mut visited)
+        }
+        if n.k == .Call && n.b >= 0 {
+            let callee = if p.nodes[n.a].k == .Inst { p.nodes[n.a].a } else { n.a }
+            if p.nodes[callee].a == n.b { return }
+        }
+        self.ensure_callees_checked(mut p, n.b, mut visited)
+        if n.k != .Throw { self.ensure_callees_checked(mut p, n.c, mut visited) }
+    }
+
     fn infer(mut self, mut p: Program, x: i64, want: i64) -> i64 {
         self.resolve_throw(mut p, x)
         let n = p.nodes[x]
@@ -3385,38 +3507,26 @@ impl Checker {
             panic(p.error(x, "impure expression in contract"))
         }
         match n.k {
+            .ComptimeIf => {
+                self.check_comptime(mut p, a, p.boolean, true)
+                var visited = Vec[i64].new()
+                self.ensure_callees_checked(mut p, a, mut visited)
+                let chosen = if eval_comptime_bool(mut p, x, a) { b } else { n.c }
+                var t = p.unit
+                if chosen >= 0 {
+                    t = self.check(mut p, chosen, want)
+                    p.nodes[chosen].next = -1
+                }
+                // Keep a only for lint and dependency tracking.
+                p.nodes[x].k = .Block
+                p.nodes[x].b = -1
+                p.nodes[x].c = -1
+                p.nodes[x].list = chosen
+                p.nodes[x].index = p.nodes.len()
+                t
+            }
             .Comptime => {
-                let old_depth = self.comptime_depth
-                let old_base = self.comptime_base
-                let old_contract = self.contract
-                let old_post = self.post
-                let old_loops = self.loops
-                let old_tail = self.tail
-                let old_handler = self.handler
-                let old_arm = self.arm
-                let old_sync = self.sync
-                let old_boundary = self.boundary
-                self.comptime_base = self.locals
-                self.comptime_depth = old_depth + 1
-                self.contract = false
-                self.post = false
-                self.loops = 0
-                self.tail = false
-                self.handler = -1
-                self.arm = -1
-                self.sync = false
-                self.boundary = false
-                let t = self.check(mut p, a, want)
-                self.comptime_depth = old_depth
-                self.comptime_base = old_base
-                self.contract = old_contract
-                self.post = old_post
-                self.loops = old_loops
-                self.tail = old_tail
-                self.handler = old_handler
-                self.arm = old_arm
-                self.sync = old_sync
-                self.boundary = old_boundary
+                let t = self.check_comptime(mut p, a, want, false)
                 if !comptime_type(mut p, t) {
                     panic(p.error(x, "comptime unsupported result type '" + p.nodes[t].s + "'"))
                 }
@@ -3478,9 +3588,6 @@ impl Checker {
             }
             .Literal => literal(mut p, x)
             .Name => {
-                if self.field_bind(mut p, n.s) >= 0 {
-                    panic(p.error(x, "comptime field variable '" + n.s + "' cannot be used as a runtime value"))
-                }
                 let t = self.subject(mut p, x)
                 let sym = p.nodes[x].sym
                 if p.nodes[sym].k == .Param && p.nodes[sym].list >= 0 {
@@ -3495,10 +3602,28 @@ impl Checker {
                         let bind = self.field_binds[fb]
                         let fld = p.nodes[bind.field]
                         if n.s == "name" { return fold_comptime_str(mut p, x, bind.owner, fld.s) }
-                        if n.s == "type_name" { return fold_comptime_str(mut p, x, bind.owner, p.nodes[fld.ty].s) }
                         if n.s == "index" { return fold_comptime_int(mut p, x, bind.owner, bind.index) }
+                        if bind.is_variant {
+                            if n.s == "has_payload" { return fold_comptime_bool(mut p, x, bind.owner, fld.list >= 0) }
+                            var count = 0
+                            var names = ""
+                            var part = fld.list
+                            while part >= 0 {
+                                if n.s == "payload_type_name" {
+                                    if count > 0 { names += ", " }
+                                    names += p.nodes[p.nodes[part].ty].s
+                                }
+                                count += 1
+                                part = p.nodes[part].next
+                            }
+                            if n.s == "payload_count" { return fold_comptime_int(mut p, x, bind.owner, count) }
+                            if n.s == "payload_type_name" { return fold_comptime_str(mut p, x, bind.owner, names) }
+                            panic(p.error(x, "unknown comptime variant property '" + n.s + "' (expected name, index, has_payload, payload_count, or payload_type_name)"))
+                        }
+                        if n.s == "type_name" { return fold_comptime_str(mut p, x, bind.owner, p.nodes[fld.ty].s) }
+                        if n.s == "is_pub_read" { return fold_comptime_bool(mut p, x, bind.owner, fld.pub_read) }
                         if n.s == "is_pub" { return fold_comptime_bool(mut p, x, bind.owner, fld.visible) }
-                        panic(p.error(x, "unknown comptime field property '" + n.s + "' (expected name, type_name, index, or is_pub)"))
+                        panic(p.error(x, "unknown comptime field property '" + n.s + "' (expected name, type_name, index, is_pub, or is_pub_read)"))
                     }
                 }
                 var t = if a < 0 { want } else { self.prefix(mut p, a, want) }
@@ -3536,6 +3661,24 @@ impl Checker {
                     panic(p.error(x, "field access '.(" + n.s + ")' requires a comptime for field variable"))
                 }
                 let bind = self.field_binds[fb]
+                if bind.is_variant {
+                    let owner = self.prefix(mut p, a, want)
+                    let name = p.nodes[bind.field].s
+                    if owner < 0 { panic(p.error(x, "comptime variant access '.(" + n.s + ")' requires enum type '" + p.nodes[bind.owner].s + "'")) }
+                    if owner != bind.owner {
+                        panic(p.error(x, "comptime variant '" + name + "' belongs to '" + p.nodes[bind.owner].s + "', not '" + p.nodes[owner].s + "'"))
+                    }
+                    if !p.nodes[owner].visible && p.nodes[owner].file != n.file { p.nodes[x].s = p.nodes[owner].s }
+                    visible(mut p, x, owner)
+                    if p.nodes[bind.field].list >= 0 {
+                        panic(p.error(x, "comptime variant '" + name + "' has payload and cannot be constructed with '.(" + n.s + ")'"))
+                    }
+                    p.nodes[x].k = .Dot
+                    p.nodes[x].s = name
+                    p.nodes[x].sym = bind.field
+                    p.nodes[x].a = -1
+                    return owner
+                }
                 let t = p.unwrap_ref(self.subject(mut p, a))
                 if t != bind.owner {
                     panic(p.error(x, "comptime field '" + p.nodes[bind.field].s + "' belongs to '" + p.nodes[bind.owner].s + "', not '" + p.nodes[t].s + "'"))
@@ -3550,22 +3693,26 @@ impl Checker {
             }
             .ComptimeFor => {
                 let src = p.nodes[a]
-                if src.k != .Call { panic(p.error(a, "comptime for requires Type.fields[T]()")) }
+                if src.k != .Call { panic(p.error(a, "comptime for requires Type.fields[T]() or Type.variants[T]()")) }
                 let applied = p.nodes[src.a].k == .Inst
                 let key = if applied { p.nodes[src.a].a } else { src.a }
                 let callee = p.nodes[key]
                 if callee.k != .Dot || callee.a < 0 || p.nodes[callee.a].k != .Name ||
-                    p.nodes[callee.a].s != "Type" || callee.s != "fields" ||
+                    p.nodes[callee.a].s != "Type" || (callee.s != "fields" && callee.s != "variants") ||
                     self.local(mut p, "Type") >= 0 || bound(mut self.mono, "Type") >= 0 || global(mut p, n.file, "Type") >= 0 {
-                    panic(p.error(a, "comptime for requires Type.fields[T]()"))
+                    panic(p.error(a, "comptime for requires Type.fields[T]() or Type.variants[T]()"))
                 }
                 if !applied || p.nodes[src.a].list < 0 || p.nodes[p.nodes[src.a].list].next >= 0 {
-                    panic(p.error(a, "Type.fields requires exactly 1 type argument"))
+                    panic(p.error(a, "Type." + callee.s + " requires exactly 1 type argument"))
                 }
-                if src.list >= 0 { panic(p.error(a, "Type.fields takes no value arguments")) }
+                if src.list >= 0 { panic(p.error(a, "Type." + callee.s + " takes no value arguments")) }
                 let t = resolve(mut p, mut self.mono, p.nodes[src.a].list)
                 layout(mut p, mut self.mono, t)
-                if p.nodes[t].k != .Struct {
+                let variants = callee.s == "variants"
+                if variants && p.nodes[t].k != .Enum {
+                    panic(p.error(a, "Type.variants requires an enum type, got '" + p.nodes[t].s + "'"))
+                }
+                if !variants && p.nodes[t].k != .Struct {
                     panic(p.error(a, "Type.fields requires a struct type, got '" + p.nodes[t].s + "'"))
                 }
                 let tmpl_body = n.c
@@ -3575,7 +3722,7 @@ impl Checker {
                 var idx = 0
                 while fld >= 0 {
                     let iter_block = clone_node(mut p, tmpl_body)
-                    self.field_binds.push(FieldBind { name: n.s, field: fld, owner: t, index: idx, locals_mark: self.locals })
+                    self.field_binds.push(FieldBind { name: n.s, field: fld, owner: t, index: idx, locals_mark: self.locals, is_variant: variants })
                     self.check(mut p, iter_block, p.unit)
                     self.field_binds.pop()
                     if tail < 0 { first = iter_block } else { p.nodes[tail].next = iter_block }
@@ -3790,7 +3937,7 @@ impl Checker {
     fn check(mut self, mut p: Program, x: i64, want: i64) -> i64 {
         let tail = self.tail
         let k = p.nodes[x].k
-        self.tail = tail && (k == .Block || k == .If || k == .Match || k == .Become)
+        self.tail = tail && (k == .Block || k == .If || k == .ComptimeIf || k == .Match || k == .Become)
         let t = self.infer(mut p, x, want)
         self.tail = tail
         if p.nodes[t].k == .SoaCol { panic(p.error(x, "cannot use soa column as value")) }
@@ -4950,61 +5097,111 @@ fn mark_moves(mut p: Program) {
 fn new_checker() -> Checker {
     Checker {
         mono: Mono { binds: Vec.new(), type_insts: Vec.new(), fn_insts: Vec.new(), type_depth: 0, cur_fn_depth: 0 },
-        field_binds: Vec.new(),
+        field_binds: Vec.new(), field_base: 0,
         tail: true, contract: true, post: false, locals: -1, current: -1, loops: 0,
         handler: -1, arm: -1, sync: false, boundary: false, comptime_depth: 0, comptime_base: -1, overflow_mode: 1
     }
 }
 
-fn check_fn_range(mut p: Program, mut checker: Checker, start: i64) {
-    let ordinary = p.functions.len()
-    var fi = start
-    while fi < p.functions.len() {
-        let f = p.functions[fi]
-        if fi >= ordinary {
-            let index = fi - ordinary
-            checker.mono.cur_fn_depth = checker.mono.fn_insts[index].depth
-            bind_function(mut p, mut checker.mono, index)
-        } else if p.nodes[f].owner >= 0 { bind_owner(mut p, mut checker.mono, p.nodes[f].owner, -1) }
-        fi += 1
-        checker.locals = -1
-        checker.current = f
-        checker.contract = true
-        checker.post = false
-        checker.overflow_mode = 1
-        var i = p.nodes[f].list
-        while i >= 0 {
-            checker.bind(mut p, i, p.nodes[i].ty)
-            i = p.nodes[i].next
+fn check_one_fn(mut p: Program, mut checker: Checker, f: i64) {
+    p.nodes[f].state = 1
+    let mark = enter(mut checker.mono)
+    let old_cur_fn_depth = checker.mono.cur_fn_depth
+    let old_field_base = checker.field_base
+    let old_locals = checker.locals
+    let old_current = checker.current
+    let old_tail = checker.tail
+    let old_contract = checker.contract
+    let old_post = checker.post
+    let old_loops = checker.loops
+    let old_handler = checker.handler
+    let old_arm = checker.arm
+    let old_sync = checker.sync
+    let old_boundary = checker.boundary
+    let old_comptime_depth = checker.comptime_depth
+    let old_comptime_base = checker.comptime_base
+    let old_overflow_mode = checker.overflow_mode
+    checker.mono.cur_fn_depth = 0
+    checker.field_base = checker.field_binds.len()
+    checker.locals = -1
+    checker.current = f
+    checker.tail = true
+    checker.contract = true
+    checker.post = false
+    checker.loops = 0
+    checker.handler = -1
+    checker.arm = -1
+    checker.sync = false
+    checker.boundary = false
+    checker.comptime_depth = 0
+    checker.comptime_base = -1
+    checker.overflow_mode = 1
+
+    var inst = -1
+    for j in 0..checker.mono.fn_insts.len() {
+        if checker.mono.fn_insts[j].node == f { inst = j; break }
+    }
+    if inst >= 0 {
+        checker.mono.cur_fn_depth = checker.mono.fn_insts[inst].depth
+        bind_function(mut p, mut checker.mono, inst)
+    } else if p.nodes[f].owner >= 0 { bind_owner(mut p, mut checker.mono, p.nodes[f].owner, -1) }
+    var i = p.nodes[f].list
+    while i >= 0 {
+        checker.bind(mut p, i, p.nodes[i].ty)
+        i = p.nodes[i].next
+    }
+    let fn_node = p.nodes[f]
+    var c = fn_node.req
+    while c >= 0 {
+        checker.value(mut p, p.nodes[c].a, p.boolean)
+        c = p.nodes[c].next
+    }
+    c = fn_node.ens
+    if c >= 0 {
+        if checker.local(mut p, "result") >= 0 { panic(p.error(f, "parameter 'result' conflicts with ensures")) }
+        let save = checker.locals
+        var result = -1
+        if fn_node.ty != p.unit && fn_node.ty != p.never {
+            result = p.add(.Param, fn_node.file, fn_node.line, fn_node.col, "result")
+            checker.bind(mut p, result, fn_node.ty)
         }
-        let fn_node = p.nodes[f]
-        var c = fn_node.req
+        checker.post = true
         while c >= 0 {
+            p.nodes[c].sym = result
             checker.value(mut p, p.nodes[c].a, p.boolean)
             c = p.nodes[c].next
         }
-        c = fn_node.ens
-        if c >= 0 {
-            if checker.local(mut p, "result") >= 0 { panic(p.error(f, "parameter 'result' conflicts with ensures")) }
-            let save = checker.locals
-            var result = -1
-            if fn_node.ty != p.unit && fn_node.ty != p.never {
-                result = p.add(.Param, fn_node.file, fn_node.line, fn_node.col, "result")
-                checker.bind(mut p, result, fn_node.ty)
-            }
-            checker.post = true
-            while c >= 0 {
-                p.nodes[c].sym = result
-                checker.value(mut p, p.nodes[c].a, p.boolean)
-                c = p.nodes[c].next
-            }
-            checker.locals = save
-        }
-        checker.contract = false
-        checker.overflow_mode = if fn_node.overflow_mode != 0 { fn_node.overflow_mode } else if p.checked_overflow { 2 } else { 1 }
-        checker.check(mut p, fn_node.b, fn_node.ty)
-        check_flow(mut p, f)
-        checker.mono.binds.clear()
+        checker.locals = save
+    }
+    checker.contract = false
+    checker.overflow_mode = if fn_node.overflow_mode != 0 { fn_node.overflow_mode } else if p.checked_overflow { 2 } else { 1 }
+    checker.check(mut p, fn_node.b, fn_node.ty)
+    check_flow(mut p, f)
+    p.nodes[f].state = 2
+    leave(mut checker.mono, mark)
+    checker.mono.cur_fn_depth = old_cur_fn_depth
+    checker.field_base = old_field_base
+    checker.locals = old_locals
+    checker.current = old_current
+    checker.tail = old_tail
+    checker.contract = old_contract
+    checker.post = old_post
+    checker.loops = old_loops
+    checker.handler = old_handler
+    checker.arm = old_arm
+    checker.sync = old_sync
+    checker.boundary = old_boundary
+    checker.comptime_depth = old_comptime_depth
+    checker.comptime_base = old_comptime_base
+    checker.overflow_mode = old_overflow_mode
+}
+
+fn check_fn_range(mut p: Program, mut checker: Checker, start: i64) {
+    var fi = start
+    while fi < p.functions.len() {
+        let f = p.functions[fi]
+        if p.nodes[f].state != 2 { check_one_fn(mut p, mut checker, f) }
+        fi += 1
     }
     check_vectors(mut p)
 }
