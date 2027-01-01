@@ -18,6 +18,105 @@ pub struct RelatedSpan {
     pub label: str
 }
 
+pub struct DiagRecord {
+    pub severity: str, pub code: str, pub file: str,
+    pub line: i64, pub col: i64, pub message: str, pub hint: str,
+    pub edits: Vec[SuggestedEdit], pub related: Vec[RelatedSpan]
+}
+
+fn str_lt(a: str, b: str) -> bool {
+    var i = 0
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) { return a.byte_at(i) < b.byte_at(i) }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+fn diag_lt(a: DiagRecord, b: DiagRecord) -> bool {
+    if a.file != b.file { return str_lt(a.file, b.file) }
+    if a.line != b.line { return a.line < b.line }
+    if a.col != b.col { return a.col < b.col }
+    if a.code != b.code { return str_lt(a.code, b.code) }
+    str_lt(a.message, b.message)
+}
+
+pub fn sort_diags(mut diags: Vec[DiagRecord]) {
+    var i = 1
+    while i < diags.len() {
+        let cur = diags[i]
+        var j = i
+        while j > 0 && diag_lt(cur, diags[j - 1]) {
+            diags[j] = diags[j - 1]
+            j -= 1
+        }
+        diags[j] = cur
+        i += 1
+    }
+}
+
+pub fn sort_and_dedup_diags(mut diags: Vec[DiagRecord]) {
+    sort_diags(mut diags)
+    var count = 0
+    for j in 0..diags.len() {
+        if count == 0 || diag_lt(diags[count - 1], diags[j]) {
+            diags[count] = diags[j]
+            count += 1
+        }
+    }
+    while diags.len() > count { diags.pop() }
+}
+
+pub fn format_errors_json(cmd: str, diags: Vec[DiagRecord], suggest: bool, show_related: bool) -> str {
+    var out = "{\"version\":1,\"command\":" + json_quote(cmd) + ",\"ok\":false,\"diagnostics\":["
+    for i in 0..diags.len() {
+        let d = diags[i]
+        if i > 0 { out += "," }
+        out += format_diag_entry_full(d.severity, d.code, d.file, d.line, d.col, d.message, d.hint, suggest, d.edits, show_related, d.related)
+    }
+    out + "]}"
+}
+
+pub struct ApplyResult {
+    pub content: str, pub applied: i64, pub skipped: i64,
+    pub changed: bool, pub applied_edits: Vec[SuggestedEdit]
+}
+
+pub fn apply_safe_edits(src: str, target_file: str, edits: Vec[SuggestedEdit]) -> ApplyResult {
+    var ordered = Vec[SuggestedEdit].new()
+    for e in edits {
+        if e.applicability != "machine-applicable" || e.file != target_file || !same_inode(e.file, target_file) ||
+            e.start_byte < 0 || e.start_byte > e.end_byte || e.end_byte > src.len() { continue }
+        var j = ordered.len()
+        ordered.push(e)
+        while j > 0 {
+            let prev = ordered[j - 1]
+            if prev.start_byte < e.start_byte || (prev.start_byte == e.start_byte && prev.end_byte <= e.end_byte) { break }
+            ordered[j] = prev
+            j -= 1
+        }
+        ordered[j] = e
+    }
+    var accepted = Vec[SuggestedEdit].new()
+    for e in ordered {
+        if accepted.len() > 0 {
+            let last = accepted[accepted.len() - 1]
+            if e.start_byte < last.end_byte || (last.start_byte == last.end_byte &&
+                e.start_byte == e.end_byte && last.start_byte == e.start_byte) { continue }
+        }
+        accepted.push(e)
+    }
+    var content = src
+    var i = accepted.len()
+    while i > 0 {
+        i -= 1
+        let e = accepted[i]
+        content = content.slice(0, e.start_byte) + e.replacement + content.slice(e.end_byte, content.len())
+    }
+    ApplyResult { content: content, applied: accepted.len(), skipped: edits.len() - accepted.len(),
+        changed: content != src, applied_edits: accepted }
+}
+
 pub struct LineCol { pub line: i64, pub col: i64 }
 
 pub fn offset_to_line_col(src: str, offset: i64) -> LineCol {
@@ -250,6 +349,10 @@ pub fn hint_for(code: str, msg: str) -> str {
 }
 
 pub fn format_edits_json(edits: Vec[SuggestedEdit]) -> str {
+    format_edits_from(edits, "", "")
+}
+
+pub fn format_edits_from(edits: Vec[SuggestedEdit], file: str, original: str) -> str {
     for i in 0..edits.len() {
         let a = edits[i]
         for j in (i + 1)..edits.len() {
@@ -264,10 +367,10 @@ pub fn format_edits_json(edits: Vec[SuggestedEdit]) -> str {
     var out = "["
     for i in 0..edits.len() {
         let e = edits[i]
-        if e.file == "" || !file_exists(e.file) || file_exists(e.file + "/.") {
+        if e.file == "" || (e.file != file && (!file_exists(e.file) || file_exists(e.file + "/."))) {
             panic("invalid suggested edit span")
         }
-        let src = read_file(e.file)
+        let src = if e.file == file { original } else { read_file(e.file) }
         if e.start_byte < 0 || e.start_byte > e.end_byte || e.end_byte > src.len() {
             panic("invalid suggested edit span")
         }
@@ -362,7 +465,14 @@ pub fn emit_error_full(json: bool, suggest: bool, show_related: bool, cmd: str, 
         println(format_error_json_full(cmd, path, line, col, code, msg, hint_for(code, msg), suggest, edits, show_related, related))
         exit(1)
     }
-    var out = diagnostic(path, line, col, msg)
+    format_diag_text(DiagRecord { severity: "error", code: "", file: path, line: line, col: col,
+        message: msg, hint: "", edits: edits, related: related }, suggest, show_related)
+}
+
+pub fn format_diag_text(d: DiagRecord, suggest: bool, show_related: bool) -> str {
+    let related = d.related
+    let edits = d.edits
+    var out = diagnostic(d.file, d.line, d.col, d.message)
     if show_related {
         for i in 0..related.len() {
             let r = related[i]

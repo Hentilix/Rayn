@@ -404,17 +404,22 @@ assert list(j9_a['diagnostics'][0]) == EXPECTED_DIAG_BOTH, j9_a
 assert j9_a == j9_b, (j9_a, j9_b)
 assert j8_rel['diagnostics'][0]['related'] == [] and j9_a['diagnostics'][0]['related'] == [], j9_a
 
-# Lexer, parser, type, prover errors under --related return related: []
+# Errors with and without a causal span under --related
 for src, exp_code in [
     ("fn main() { let _ = @ }\n", 'E0101'),
     ("fn main() { let = 1 }\n", 'E0201'),
+    ("fn main() { break }\n", 'E0306'),
     ("fn main() { let x: i64 = \"hi\"; let _ = x }\n", 'E0301'),
     ("fn pos(x: i64) requires x > 0 {}\nfn main() { pos(0) }\n", 'E0602'),
 ]:
     ep = make_file(src)
     obj = validate_json(run('check', '--related', '--format=json', str(ep), status=1))
     d = obj['diagnostics'][0]
-    assert list(d) == EXPECTED_DIAG_REL and d['code'] == exp_code and d['related'] == [], d
+    assert list(d) == EXPECTED_DIAG_REL and d['code'] == exp_code, d
+    if exp_code in ('E0301', 'E0602'):
+        verify_related(d['related'])
+        continue
+    assert d['related'] == [], d
     _, err_plain = run_text('check', str(ep), status=1)
     _, err_rel = run_text('check', '--related', str(ep), status=1)
     assert err_plain == err_rel, (err_plain, err_rel)

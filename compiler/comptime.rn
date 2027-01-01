@@ -1,7 +1,7 @@
 use ast.{Program, NodeKind}
 
 enum ValKind { VInt, VByte, VBool, VStr, VVoid }
-enum FlowKind { Normal, Break, Continue, Return }
+enum FlowKind { Normal, Break, Continue, Return, Error }
 
 struct Value { k: ValKind, iv: i64, sv: str }
 struct Binding { sym: i64, val: Value }
@@ -101,11 +101,12 @@ fn write_folded(mut p: Program, x: i64, val: Value) {
 fn eval_comptime_node(mut p: Program, x: i64) -> Value {
     if p.nodes[x].state == 1 { return read_folded(mut p, x) }
     if p.nodes[x].state == 2 {
-        panic(p.error(x, "comptime recursion depth limit exceeded (64 frames)"))
+        p.fail(x, "comptime recursion depth limit exceeded (64 frames)"); return v_void()
     }
     p.nodes[x].state = 2
     var ev = Eval { steps: 0, depth: 0, frame_base: 0, env: Vec[Binding].new(), flow: .Normal, ret: v_void() }
     let val = ev.eval_expr(mut p, p.nodes[x].a)
+    if p.fn_failed { p.nodes[x].state = 0; return v_void() }
     write_folded(mut p, x, val)
     val
 }
@@ -113,15 +114,22 @@ fn eval_comptime_node(mut p: Program, x: i64) -> Value {
 pub fn eval_comptime_bool(mut p: Program, x: i64, expr: i64) -> bool {
     var ev = Eval { steps: 0, depth: 0, frame_base: 0, env: Vec[Binding].new(), flow: .Normal, ret: v_void() }
     let val = ev.eval_expr(mut p, expr)
-    if val.k != .VBool { panic(p.error(x, "comptime if condition must evaluate to bool")) }
+    if p.fn_failed { return false }
+    if val.k != .VBool { p.fail(x, "comptime if condition must evaluate to bool"); return false }
     val.iv != 0
 }
 
 impl Eval {
+    fn fail(mut self, mut p: Program, x: i64, msg: str) -> Value {
+        p.fail(x, msg)
+        self.flow = .Error
+        v_void()
+    }
+
     fn tick(mut self, mut p: Program, x: i64) {
         self.steps += 1
         if self.steps > 100000 {
-            panic(p.error(x, "comptime step limit exceeded (100000 steps)"))
+            self.fail(mut p, x, "comptime step limit exceeded (100000 steps)")
         }
     }
 
@@ -139,46 +147,46 @@ impl Eval {
             if op == "+" { return v_str(a.sv + b.sv) }
             if op == "==" { return v_bool(a.sv == b.sv) }
             if op == "!=" { return v_bool(a.sv != b.sv) }
-            panic(p.error(x, "comptime unsupported string operator '" + op + "'"))
+            return self.fail(mut p, x, "comptime unsupported string operator '" + op + "'")
         }
         if a.k == .VBool {
             if op == "==" { return v_bool(a.iv == b.iv) }
             if op == "!=" { return v_bool(a.iv != b.iv) }
-            panic(p.error(x, "comptime unsupported bool operator '" + op + "'"))
+            return self.fail(mut p, x, "comptime unsupported bool operator '" + op + "'")
         }
         let checked = p.nodes[x].overflow_mode == 2
         if a.k == .VByte {
             let x0 = a.iv & 255
             let y0 = b.iv & 255
             if op == "+" {
-                if checked && x0 + y0 > 255 { panic(p.error(x, "comptime integer overflow")) }
+                if checked && x0 + y0 > 255 { return self.fail(mut p, x, "comptime integer overflow") }
                 return v_byte(x0 + y0)
             }
             if op == "-" {
-                if checked && x0 < y0 { panic(p.error(x, "comptime integer overflow")) }
+                if checked && x0 < y0 { return self.fail(mut p, x, "comptime integer overflow") }
                 return v_byte(x0 - y0)
             }
             if op == "*" {
-                if checked && x0 * y0 > 255 { panic(p.error(x, "comptime integer overflow")) }
+                if checked && x0 * y0 > 255 { return self.fail(mut p, x, "comptime integer overflow") }
                 return v_byte(x0 * y0)
             }
             if op == "/" {
-                if y0 == 0 { panic(p.error(x, "comptime division by zero")) }
+                if y0 == 0 { return self.fail(mut p, x, "comptime division by zero") }
                 return v_byte(x0 / y0)
             }
             if op == "%" {
-                if y0 == 0 { panic(p.error(x, "comptime modulo by zero")) }
+                if y0 == 0 { return self.fail(mut p, x, "comptime modulo by zero") }
                 return v_byte(x0 % y0)
             }
             if op == "&" { return v_byte(x0 & y0) }
             if op == "|" { return v_byte(x0 | y0) }
             if op == "^" { return v_byte(x0 ^ y0) }
             if op == "<<" {
-                if y0 < 0 || y0 >= 8 { panic(p.error(x, "comptime invalid shift count")) }
+                if y0 < 0 || y0 >= 8 { return self.fail(mut p, x, "comptime invalid shift count") }
                 return v_byte(x0 << y0)
             }
             if op == ">>" {
-                if y0 < 0 || y0 >= 8 { panic(p.error(x, "comptime invalid shift count")) }
+                if y0 < 0 || y0 >= 8 { return self.fail(mut p, x, "comptime invalid shift count") }
                 return v_byte(x0 >> y0)
             }
             if op == "==" { return v_bool(x0 == y0) }
@@ -187,20 +195,20 @@ impl Eval {
             if op == "<=" { return v_bool(x0 <= y0) }
             if op == ">" { return v_bool(x0 > y0) }
             if op == ">=" { return v_bool(x0 >= y0) }
-            panic(p.error(x, "comptime unsupported u8 operator '" + op + "'"))
+            return self.fail(mut p, x, "comptime unsupported u8 operator '" + op + "'")
         }
         if a.k == .VInt {
             let x0 = a.iv
             let y0 = b.iv
             if op == "+" {
                 if checked && ((y0 > 0 && x0 > i64_max() - y0) || (y0 < 0 && x0 < i64_min() - y0)) {
-                    panic(p.error(x, "comptime integer overflow"))
+                    return self.fail(mut p, x, "comptime integer overflow")
                 }
                 return v_int(x0 + y0)
             }
             if op == "-" {
                 if checked && ((y0 < 0 && x0 > i64_max() + y0) || (y0 > 0 && x0 < i64_min() + y0)) {
-                    panic(p.error(x, "comptime integer overflow"))
+                    return self.fail(mut p, x, "comptime integer overflow")
                 }
                 return v_int(x0 - y0)
             }
@@ -213,17 +221,17 @@ impl Eval {
                         else if x0 < 0 && y0 > 0 { ov = x0 < i64_min() / y0 }
                         else { ov = x0 < i64_max() / y0 }
                     }
-                    if ov { panic(p.error(x, "comptime integer overflow")) }
+                    if ov { return self.fail(mut p, x, "comptime integer overflow") }
                 }
                 return v_int(x0 * y0)
             }
             if op == "/" {
-                if y0 == 0 { panic(p.error(x, "comptime division by zero")) }
-                if x0 == i64_min() && y0 == -1 { panic(p.error(x, "comptime division overflow")) }
+                if y0 == 0 { return self.fail(mut p, x, "comptime division by zero") }
+                if x0 == i64_min() && y0 == -1 { return self.fail(mut p, x, "comptime division overflow") }
                 return v_int(x0 / y0)
             }
             if op == "%" {
-                if y0 == 0 { panic(p.error(x, "comptime modulo by zero")) }
+                if y0 == 0 { return self.fail(mut p, x, "comptime modulo by zero") }
                 if x0 == i64_min() && y0 == -1 { return v_int(0) }
                 return v_int(x0 % y0)
             }
@@ -231,11 +239,11 @@ impl Eval {
             if op == "|" { return v_int(x0 | y0) }
             if op == "^" { return v_int(x0 ^ y0) }
             if op == "<<" {
-                if y0 < 0 || y0 >= 64 { panic(p.error(x, "comptime invalid shift count")) }
+                if y0 < 0 || y0 >= 64 { return self.fail(mut p, x, "comptime invalid shift count") }
                 return v_int(x0 << y0)
             }
             if op == ">>" {
-                if y0 < 0 || y0 >= 64 { panic(p.error(x, "comptime invalid shift count")) }
+                if y0 < 0 || y0 >= 64 { return self.fail(mut p, x, "comptime invalid shift count") }
                 return v_int(x0 >> y0)
             }
             if op == "==" { return v_bool(x0 == y0) }
@@ -244,9 +252,9 @@ impl Eval {
             if op == "<=" { return v_bool(x0 <= y0) }
             if op == ">" { return v_bool(x0 > y0) }
             if op == ">=" { return v_bool(x0 >= y0) }
-            panic(p.error(x, "comptime unsupported i64 operator '" + op + "'"))
+            return self.fail(mut p, x, "comptime unsupported i64 operator '" + op + "'")
         }
-        panic(p.error(x, "comptime unsupported binary operand"))
+        return self.fail(mut p, x, "comptime unsupported binary operand")
     }
 
     fn eval_builtin(mut self, mut p: Program, x: i64, fn_node_id: i64, has_recv: bool, recv: Value, args: Vec[Value]) -> Value {
@@ -257,14 +265,14 @@ impl Eval {
             if s == "i64_to_str" { return v_str(i64_to_str(args[0].iv)) }
             if s == "assert" {
                 if args[0].iv == 0 {
-                    panic(p.error(x, "comptime assertion failed: " + args[1].sv))
+                    return self.fail(mut p, x, "comptime assertion failed: " + args[1].sv)
                 }
                 return v_void()
             }
             if s == "panic" {
-                panic(p.error(x, "comptime panic: " + args[0].sv))
+                return self.fail(mut p, x, "comptime panic: " + args[0].sv)
             }
-            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+            return self.fail(mut p, x, "comptime cannot call impure builtin '" + s + "'")
         }
         if owner == p.integer {
             if s == "from" { return v_int(args[0].iv & 255) }
@@ -276,7 +284,7 @@ impl Eval {
                 if s == "saturating_sub" { return v_int(sat_sub_i64(recv.iv, args[0].iv)) }
                 if s == "saturating_mul" { return v_int(sat_mul_i64(recv.iv, args[0].iv)) }
             }
-            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+            return self.fail(mut p, x, "comptime cannot call impure builtin '" + s + "'")
         }
         if owner == p.byte {
             if s == "truncate" { return v_byte(args[0].iv) }
@@ -291,14 +299,14 @@ impl Eval {
                 if s == "saturating_sub" { return v_byte(u8_sat(a - b)) }
                 if s == "saturating_mul" { return v_byte(u8_sat(a * b)) }
             }
-            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+            return self.fail(mut p, x, "comptime cannot call impure builtin '" + s + "'")
         }
         if owner == p.string && has_recv {
             if s == "len" { return v_int(recv.sv.len()) }
             if s == "byte_at" {
                 let idx = args[0].iv
                 if idx < 0 || idx >= recv.sv.len() {
-                    panic(p.error(x, "comptime string index out of bounds"))
+                    return self.fail(mut p, x, "comptime string index out of bounds")
                 }
                 return v_byte(i64.from(recv.sv.byte_at(idx)))
             }
@@ -306,39 +314,45 @@ impl Eval {
                 let lo = args[0].iv
                 let hi = args[1].iv
                 if lo < 0 || hi < lo || hi > recv.sv.len() {
-                    panic(p.error(x, "comptime string slice out of bounds"))
+                    return self.fail(mut p, x, "comptime string slice out of bounds")
                 }
                 return v_str(recv.sv.slice(lo, hi))
             }
-            panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+            return self.fail(mut p, x, "comptime cannot call impure builtin '" + s + "'")
         }
-        panic(p.error(x, "comptime cannot call impure builtin '" + s + "'"))
+        return self.fail(mut p, x, "comptime cannot call impure builtin '" + s + "'")
     }
 
     fn eval_call(mut self, mut p: Program, x: i64) -> Value {
         self.tick(mut p, x)
+        if self.flow != .Normal { return v_void() }
         let n = p.nodes[x]
         let f = n.sym
-        if f < 0 { panic(p.error(x, "comptime cannot resolve call target")) }
+        if f < 0 { return self.fail(mut p, x, "comptime cannot resolve call target") }
         let fn_node = p.nodes[f]
         if fn_node.k != .Builtin && fn_node.k != .Fn {
-            panic(p.error(x, "comptime cannot call non-pure target '" + fn_node.s + "'"))
+            return self.fail(mut p, x, "comptime cannot call non-pure target '" + fn_node.s + "'")
         }
         if fn_node.k == .Fn {
+            if fn_node.state != 2 {
+                self.flow = .Error
+                p.fn_failed = true
+                return v_void()
+            }
             if fn_node.effs >= 0 || fn_node.throws >= 0 || fn_node.arms >= 0 {
-                panic(p.error(x, "comptime cannot call impure function '" + fn_node.s + "'"))
+                return self.fail(mut p, x, "comptime cannot call impure function '" + fn_node.s + "'")
             }
             if !supported_type(mut p, fn_node.ty) {
-                panic(p.error(x, "comptime unsupported return type in '" + fn_node.s + "'"))
+                return self.fail(mut p, x, "comptime unsupported return type in '" + fn_node.s + "'")
             }
             var pi = fn_node.list
             while pi >= 0 {
                 let param = p.nodes[pi]
                 if param.writable || param.take || p.nodes[param.ty].k == .Ref {
-                    panic(p.error(x, "comptime cannot call function '" + fn_node.s + "' with mut/ref/take parameter"))
+                    return self.fail(mut p, x, "comptime cannot call function '" + fn_node.s + "' with mut/ref/take parameter")
                 }
                 if !supported_value_type(mut p, param.ty) {
-                    panic(p.error(x, "comptime unsupported parameter type in '" + fn_node.s + "'"))
+                    return self.fail(mut p, x, "comptime unsupported parameter type in '" + fn_node.s + "'")
                 }
                 pi = param.next
             }
@@ -362,7 +376,7 @@ impl Eval {
             return self.eval_builtin(mut p, x, f, has_recv, recv, args)
         }
         if self.depth >= 64 {
-            panic(p.error(x, "comptime recursion depth limit exceeded (64 frames)"))
+            return self.fail(mut p, x, "comptime recursion depth limit exceeded (64 frames)")
         }
         let old_base = self.frame_base
         let mark = self.env.len()
@@ -395,20 +409,25 @@ impl Eval {
     fn eval_expr(mut self, mut p: Program, x: i64) -> Value {
         if x < 0 { return v_void() }
         self.tick(mut p, x)
+        if self.flow != .Normal { return v_void() }
         let n = p.nodes[x]
         match n.k {
-            .Comptime => return eval_comptime_node(mut p, x),
+            .Comptime => {
+                let val = eval_comptime_node(mut p, x)
+                if p.fn_failed { self.flow = .Error }
+                return val
+            }
             .Literal => {
                 if n.ty == p.integer { return v_int(n.index) }
                 if n.ty == p.byte { return v_byte(parse_nonneg_dec(n.ir)) }
                 if n.ty == p.boolean { return v_bool(n.s == "true") }
                 if n.ty == p.string { return v_str(n.ir) }
-                panic(p.error(x, "comptime unsupported literal type"))
+                return self.fail(mut p, x, "comptime unsupported literal type")
             }
             .Name => {
                 let idx = self.find_var(n.sym)
                 if idx < 0 {
-                    panic(p.error(x, "comptime cannot capture runtime variable '" + n.s + "'"))
+                    return self.fail(mut p, x, "comptime cannot capture runtime variable '" + n.s + "'")
                 }
                 return self.env[idx].val
             }
@@ -421,21 +440,21 @@ impl Eval {
                 if n.s == "!" { return v_bool(a.iv == 0) }
                 if n.s == "-" {
                     if n.ty == p.byte {
-                        if n.overflow_mode == 2 && (a.iv & 255) != 0 { panic(p.error(x, "comptime integer overflow")) }
+                        if n.overflow_mode == 2 && (a.iv & 255) != 0 { return self.fail(mut p, x, "comptime integer overflow") }
                         return v_byte(0 - a.iv)
                     }
                     if n.ty == p.integer {
-                        if n.overflow_mode == 2 && a.iv == i64_min() { panic(p.error(x, "comptime integer overflow")) }
+                        if n.overflow_mode == 2 && a.iv == i64_min() { return self.fail(mut p, x, "comptime integer overflow") }
                         return v_int(0 - a.iv)
                     }
-                    panic(p.error(x, "comptime unsupported unary '-'"))
+                    return self.fail(mut p, x, "comptime unsupported unary '-'")
                 }
                 if n.s == "~" {
                     if n.ty == p.byte { return v_byte(a.iv ^ -1) }
                     if n.ty == p.integer { return v_int(a.iv ^ -1) }
-                    panic(p.error(x, "comptime unsupported unary '~'"))
+                    return self.fail(mut p, x, "comptime unsupported unary '~'")
                 }
-                panic(p.error(x, "comptime unsupported unary operator '" + n.s + "'"))
+                return self.fail(mut p, x, "comptime unsupported unary operator '" + n.s + "'")
             }
             .Binary => {
                 if n.s == "&&" {
@@ -476,7 +495,7 @@ impl Eval {
             }
             .Let => {
                 if !supported_type(mut p, n.ty) {
-                    panic(p.error(x, "comptime unsupported local type"))
+                    return self.fail(mut p, x, "comptime unsupported local type")
                 }
                 let val = self.eval_expr(mut p, n.a)
                 if self.flow != .Normal { return val }
@@ -485,14 +504,14 @@ impl Eval {
             }
             .Assign => {
                 if p.nodes[n.a].k != .Name {
-                    panic(p.error(x, "comptime unsupported assignment target"))
+                    return self.fail(mut p, x, "comptime unsupported assignment target")
                 }
                 let rhs = self.eval_expr(mut p, n.b)
                 if self.flow != .Normal { return rhs }
                 let sym = p.nodes[n.a].sym
                 let idx = self.find_var(sym)
                 if idx < 0 {
-                    panic(p.error(n.a, "comptime cannot capture runtime variable '" + p.nodes[n.a].s + "'"))
+                    return self.fail(mut p, n.a, "comptime cannot capture runtime variable '" + p.nodes[n.a].s + "'")
                 }
                 if n.s == "=" {
                     self.env[idx].val = rhs
@@ -512,6 +531,7 @@ impl Eval {
             .While => {
                 while true {
                     self.tick(mut p, x)
+                    if self.flow != .Normal { break }
                     let cond = self.eval_expr(mut p, n.a)
                     if self.flow != .Normal { break }
                     if cond.iv == 0 { break }
@@ -530,7 +550,7 @@ impl Eval {
             }
             .For => {
                 if n.b < 0 {
-                    panic(p.error(x, "comptime unsupported for-in collection"))
+                    return self.fail(mut p, x, "comptime unsupported for-in collection")
                 }
                 let lo = self.eval_expr(mut p, n.a)
                 if self.flow != .Normal { return lo }
@@ -547,6 +567,7 @@ impl Eval {
                         if cur >= end { break }
                     }
                     self.tick(mut p, x)
+                    if self.flow != .Normal { break }
                     self.env[mark].val = v_int(cur)
                     let _ = self.eval_expr(mut p, n.c)
                     if self.flow == .Break {
@@ -602,7 +623,7 @@ impl Eval {
                         if scrut.k == .VStr { matched = scrut.sv == pv.sv }
                         else { matched = scrut.iv == pv.iv }
                     } else {
-                        panic(p.error(pat, "comptime unsupported match pattern"))
+                        return self.fail(mut p, pat, "comptime unsupported match pattern")
                     }
                     if matched { return self.eval_expr(mut p, p.nodes[arm].b) }
                     arm = p.nodes[arm].next
@@ -610,21 +631,21 @@ impl Eval {
                 return v_void()
             }
             .Call => return self.eval_call(mut p, x),
-            _ => panic(p.error(x, "comptime unsupported expression"))
+            _ => return self.fail(mut p, x, "comptime unsupported expression")
         }
     }
 }
 
 fn walk_comptime_seq(mut p: Program, head: i64) {
     var x = head
-    while x >= 0 {
+    while x >= 0 && !p.fn_failed {
         walk_comptime(mut p, x)
         x = p.nodes[x].next
     }
 }
 
 fn walk_comptime(mut p: Program, x: i64) {
-    if x < 0 { return }
+    if x < 0 || p.fn_failed { return }
     let n = p.nodes[x]
     if n.k == .Comptime {
         let _ = eval_comptime_node(mut p, x)
@@ -648,8 +669,15 @@ fn walk_comptime(mut p: Program, x: i64) {
 pub fn eval_comptime_program(mut p: Program) {
     for f in p.functions {
         let fn_node = p.nodes[f]
+        if fn_node.state != 2 { continue }
+        p.fn_failed = false
         walk_comptime_seq(mut p, fn_node.req)
         walk_comptime_seq(mut p, fn_node.ens)
-        walk_comptime(mut p, fn_node.b)
+        if p.fn_failed { p.nodes[f].state = 4 }
+        else {
+            walk_comptime(mut p, fn_node.b)
+            if p.fn_failed { p.nodes[f].state = 3 }
+        }
     }
+    p.fn_failed = false
 }

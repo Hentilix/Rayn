@@ -1,8 +1,8 @@
-use diag.{emit_cli_error, format_ok_json, format_build_ok_json}
+use diag.{sort_and_dedup_diags, format_diag_text, format_errors_json, emit_cli_error, format_ok_json, format_build_ok_json}
 use ast.{Program}
 use parser.{load_module_with_std, parse_single_module}
 use fmt.{run_fmt}
-use lint.{run_lint}
+use lint.{run_lint, run_fix}
 use outline.{emit_outline_with_hashes}
 use dts.{emit_dts}
 use esm.{emit_esm}
@@ -24,6 +24,7 @@ fn usage(json: bool, cmd: str) -> i64 {
     eprintln("       rayn test [--affected [--cache <file>]] [--target=native|wasm32] [--tier0 | --release] [--checked-overflow] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
     eprintln("       rayn outline [--hashes] [--format=text|json] <input.rn>")
     eprintln("       rayn fmt [--check | --write] [--format=text|json] <input.rn>")
+    eprintln("       rayn fix [--target=native|wasm32] [--checked-overflow] [--export-pub] [--dry-run | --check] [--format=text|json] <input.rn>")
     2
 }
 
@@ -336,6 +337,8 @@ fn main() -> i64 {
     let testing = cmd == "test"
     let formatting = cmd == "fmt"
     let linting = cmd == "lint"
+    let fixing = cmd == "fix"
+    var dry_run = false
     var affected = false
     var cache = ""
     var hashes = false
@@ -344,7 +347,7 @@ fn main() -> i64 {
     var deny_warnings = false
     var check_mode = false
     var write_mode = false
-    if !formatting && cmd != "build" && !testing && !run && cmd != "check" && !linting && cmd != "outline" { return usage(json, cmd) }
+    if !formatting && !fixing && cmd != "build" && !testing && !run && cmd != "check" && !linting && cmd != "outline" { return usage(json, cmd) }
     var path = ""
     var has_path = false
     var bin = ""
@@ -399,7 +402,7 @@ fn main() -> i64 {
             if !linting || deny_warnings { return usage(json, cmd) }
             deny_warnings = true
         } else if flag == "--export-pub" {
-            if (cmd != "build" && cmd != "check" && !linting) || export_pub { return usage(json, cmd) }
+            if (cmd != "build" && cmd != "check" && !linting && !fixing) || export_pub { return usage(json, cmd) }
             export_pub = true
         } else if flag == "--checked-overflow" {
             if formatting || cmd == "outline" || checked_overflow { return usage(json, cmd) }
@@ -422,8 +425,11 @@ fn main() -> i64 {
                 if esm != "" && esm.byte_at(0) == b'-' { return usage(json, cmd) }
                 arg += 1
             } else { esm = flag.slice(11, flag.len()) }
+        } else if flag == "--dry-run" {
+            if !fixing || dry_run || check_mode { return usage(json, cmd) }
+            dry_run = true
         } else if flag == "--check" || flag == "--write" {
-            if !formatting || check_mode || write_mode { return usage(json, cmd) }
+            if (!formatting && !(fixing && flag == "--check")) || dry_run || check_mode || write_mode { return usage(json, cmd) }
             check_mode = flag == "--check"
             write_mode = flag == "--write"
         } else if flag == "--target" || (flag.len() >= 9 && flag.slice(0, 9) == "--target=") {
@@ -495,7 +501,7 @@ fn main() -> i64 {
             seed = parsed.seed
             tape = parsed.tape
         } else if flag == "--tier0" || flag == "--release" {
-            if tier != "" || cmd == "check" || linting || cmd == "outline" || formatting { return usage(json, cmd) }
+            if tier != "" || cmd == "check" || linting || fixing || cmd == "outline" || formatting { return usage(json, cmd) }
             tier = flag
         } else if flag == "" || flag.byte_at(0) != b'-' {
             if has_path { return usage(json, cmd) }
@@ -539,7 +545,7 @@ fn main() -> i64 {
     p.checked_overflow = checked_overflow
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
-    p.suggest_edits = suggest_edits
+    p.suggest_edits = suggest_edits || fixing
     p.show_related = show_related
     p.cmd = cmd
     p.test_affected = affected
@@ -567,7 +573,30 @@ fn main() -> i64 {
         println(emit_outline_with_hashes(mut p, json, hashes))
         return 0
     }
-    load_module_with_std(mut p, dir, std_root(), path, -1)
+    let std = std_root()
+    if fixing {
+        if !file_exists(path) && read_link(path) != "" { link_target(path, json, cmd) }
+        if !dry_run && !check_mode && read_link(path) != "" {
+            return emit_cli_error(json, cmd, "E0004", path, "refusing to modify symbolic link: " + path, 1)
+        }
+        if path != "" && file_exists(path + "/.") {
+            return emit_cli_error(json, cmd, "E0004", path, "cannot modify directory: " + path, 1)
+        }
+        if file_exists(path) {
+            if !dry_run && !check_mode && std != "" {
+                var ancestor = parent(path)
+                while file_exists(ancestor) {
+                    if same_inode(ancestor, std) {
+                        return emit_cli_error(json, cmd, "E0004", path, "refusing to modify standard library: " + path, 1)
+                    }
+                    if same_inode(ancestor, ancestor + "..") { break }
+                    ancestor += "../"
+                }
+            }
+            p.fix_src = read_file(path)
+        }
+    }
+    load_module_with_std(mut p, dir, std, path, -1)
     p.stage = 3
     check_program(mut p)
     var cache_target = ""
@@ -594,6 +623,15 @@ fn main() -> i64 {
     }
     p.stage = 4
     prove_program(mut p)
+    if fixing { return run_fix(mut p, dry_run, check_mode) }
+    if p.diags.len() > 0 {
+        sort_and_dedup_diags(mut p.diags)
+        if json { println(format_errors_json(cmd, p.diags, p.suggest_edits, p.show_related)) }
+        else {
+            for d in p.diags { eprintln(format_diag_text(d, p.suggest_edits, p.show_related)) }
+        }
+        return 1
+    }
     if cmd == "check" {
         if json { println(format_ok_json(cmd, path, "")) }
         return 0

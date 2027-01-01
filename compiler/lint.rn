@@ -1,5 +1,5 @@
 use ast.{Program, Node, NodeKind}
-use diag.{SuggestedEdit, line_col_to_offset, json_quote, format_diag_entry_full}
+use diag.{SuggestedEdit, DiagRecord, line_col_to_offset, offset_to_line_col, json_quote, format_diag_entry_full, format_diag_text, format_edits_from, emit_cli_error, sort_diags, sort_and_dedup_diags, apply_safe_edits}
 
 struct ByteRange {
     start: i64,
@@ -38,49 +38,10 @@ struct UnreachableHit {
     end_byte: i64
 }
 
-struct LintDiag {
-    code: str,
-    line: i64,
-    col: i64,
-    message: str,
-    hint: str,
-    edits: Vec[SuggestedEdit]
-}
-
 struct LintCtx {
     locals: Vec[LocalState],
     imports: Vec[ImportState],
     unreach: Vec[UnreachableHit]
-}
-
-fn str_lt(a: str, b: str) -> bool {
-    var i = 0
-    while i < a.len() && i < b.len() {
-        if a.byte_at(i) != b.byte_at(i) { return a.byte_at(i) < b.byte_at(i) }
-        i += 1
-    }
-    a.len() < b.len()
-}
-
-fn diag_lt(a: LintDiag, b: LintDiag) -> bool {
-    if a.line != b.line { return a.line < b.line }
-    if a.col != b.col { return a.col < b.col }
-    if a.code != b.code { return str_lt(a.code, b.code) }
-    str_lt(a.message, b.message)
-}
-
-fn sort_diags(mut diags: Vec[LintDiag]) {
-    var i = 1
-    while i < diags.len() {
-        let cur = diags[i]
-        var j = i
-        while j > 0 && diag_lt(cur, diags[j - 1]) {
-            diags[j] = diags[j - 1]
-            j -= 1
-        }
-        diags[j] = cur
-        i += 1
-    }
 }
 
 fn find_or_add_local(mut ctx: LintCtx, n: Node) -> i64 {
@@ -490,7 +451,7 @@ fn walk_checked(mut p: Program, mut ctx: LintCtx, x: i64) {
     if n.k != .Throw { walk_checked(mut p, mut ctx, n.c) }
 }
 
-pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
+pub fn collect_lint_diags(mut p: Program) -> Vec[DiagRecord] {
     var ctx = LintCtx { locals: Vec.new(), imports: Vec.new(), unreach: Vec.new() }
     var d = p.modules[0].items
     while d >= 0 {
@@ -547,8 +508,8 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
         walk_checked(mut p, mut ctx, fn_node.b)
     }
     let path = p.modules[0].path
-    let src = if p.suggest_edits { read_file(path) } else { "" }
-    var diags = Vec[LintDiag].new()
+    let src = if p.cmd == "fix" { p.fix_src } else if p.suggest_edits { read_file(path) } else { "" }
+    var diags = Vec[DiagRecord].new()
     for i in 0..ctx.locals.len() {
         let loc = ctx.locals[i]
         if loc.name.len() > 0 && loc.name.byte_at(0) == b'_' { continue }
@@ -567,7 +528,7 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                     })
                 }
             }
-            diags.push(LintDiag {
+            diags.push(DiagRecord { severity: "warning", file: path, related: Vec.new(),
                 code: "W0001",
                 line: loc.line,
                 col: loc.col,
@@ -588,7 +549,7 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                     applicability: "machine-applicable"
                 })
             }
-            diags.push(LintDiag {
+            diags.push(DiagRecord { severity: "warning", file: path, related: Vec.new(),
                 code: "W0002",
                 line: loc.line,
                 col: loc.col,
@@ -617,7 +578,7 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                         applicability: "machine-applicable"
                     })
                 }
-                diags.push(LintDiag {
+                diags.push(DiagRecord { severity: "warning", file: path, related: Vec.new(),
                     code: "W0003",
                     line: first_imp.line,
                     col: first_imp.col,
@@ -752,7 +713,7 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                     }
                 }
             }
-            diags.push(LintDiag {
+            diags.push(DiagRecord { severity: "warning", file: path, related: Vec.new(),
                 code: "W0003",
                 line: imp.line,
                 col: imp.col,
@@ -814,7 +775,7 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                 applicability: "machine-applicable"
             })
         }
-        diags.push(LintDiag {
+        diags.push(DiagRecord { severity: "warning", file: path, related: Vec.new(),
             code: "W0004",
             line: hit.line,
             col: hit.col,
@@ -824,6 +785,12 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
         })
     }
     sort_diags(mut diags)
+    diags
+}
+
+pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
+    let path = p.modules[0].path
+    let diags = collect_lint_diags(mut p)
     let ok = !(deny_warnings && diags.len() > 0)
     if p.json {
         var out = "{\"version\":1,\"command\":\"lint\",\"ok\":" + (if ok { "true" } else { "false" }) +
@@ -845,6 +812,80 @@ pub fn run_lint(mut p: Program, deny_warnings: bool) -> i64 {
                 }
             }
         }
+    }
+    if ok { 0 } else { 1 }
+}
+
+fn accepted_edit(d: DiagRecord, accepted: Vec[SuggestedEdit]) -> bool {
+    for e in d.edits {
+        if e.applicability != "machine-applicable" { continue }
+        for a in accepted {
+            if a.file == e.file && a.start_byte == e.start_byte && a.end_byte == e.end_byte &&
+                a.replacement == e.replacement { return true }
+        }
+    }
+    false
+}
+
+pub fn run_fix(mut p: Program, dry_run: bool, check_mode: bool) -> i64 {
+    let path = p.modules[0].path
+    let src = p.fix_src
+    let has_errors = p.diags.len() > 0
+    if has_errors { sort_and_dedup_diags(mut p.diags) }
+    else { p.suggest_edits = true }
+    let diags = if has_errors { p.diags } else { collect_lint_diags(mut p) }
+    var edits = Vec[SuggestedEdit].new()
+    for d in diags {
+        for e in d.edits { edits.push(e) }
+    }
+    let res = apply_safe_edits(src, path, edits)
+    var unfixed = 0
+    if has_errors {
+        for d in diags {
+            if !accepted_edit(d, res.applied_edits) {
+                unfixed += 1
+                if !p.json { eprintln(format_diag_text(d, false, false)) }
+            }
+        }
+    }
+    let ok = if check_mode { !has_errors && !res.changed } else { unfixed == 0 }
+    // Edit coordinates refer to the original bytes, even after a deletion.
+    let edit_json = if p.json { format_edits_from(res.applied_edits, path, src) } else { "" }
+    if !dry_run && !check_mode && res.changed {
+        if read_link(path) != "" {
+            return emit_cli_error(p.json, "fix", "E0004", path, "refusing to modify symbolic link: " + path, 1)
+        }
+        if !file_exists(path) || file_exists(path + "/.") {
+            return emit_cli_error(p.json, "fix", "E0004", path, "cannot write " + path, 1)
+        }
+        if read_file(path) != src {
+            return emit_cli_error(p.json, "fix", "E0004", path, "file changed during fix: " + path, 1)
+        }
+        if !write_file(path, res.content) {
+            return emit_cli_error(p.json, "fix", "E0004", path, "cannot write " + path, 1)
+        }
+    }
+    let count = i64_to_str(res.applied)
+    if p.json {
+        var out = "{\"version\":1,\"command\":\"fix\",\"ok\":" + (if ok { "true" } else { "false" }) +
+            ",\"file\":" + json_quote(path) + ",\"dry_run\":" + (if dry_run { "true" } else { "false" }) +
+            ",\"check\":" + (if check_mode { "true" } else { "false" }) + ",\"changed\":" + (if res.changed { "true" } else { "false" }) +
+            ",\"applied\":" + count + ",\"skipped\":" + i64_to_str(res.skipped) + ",\"edits\":" + edit_json + ",\"diagnostics\":["
+        for i in 0..diags.len() {
+            if i > 0 { out += "," }
+            let d = diags[i]
+            out += format_diag_entry_full(d.severity, d.code, d.file, d.line, d.col, d.message, d.hint, false, d.edits, false, d.related)
+        }
+        println(out + "]}")
+    } else if res.changed {
+        if check_mode { eprintln(path + ": " + count + " fix(es) available") }
+        else if dry_run {
+            println("would apply " + count + " fix(es) to " + path)
+            for e in res.applied_edits {
+                let lc = offset_to_line_col(src, e.start_byte)
+                println(i64_to_str(lc.line) + ":" + i64_to_str(lc.col) + ": " + e.description)
+            }
+        } else { println("applied " + count + " fix(es) to " + path) }
     }
     if ok { 0 } else { 1 }
 }

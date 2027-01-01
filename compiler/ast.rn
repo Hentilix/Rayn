@@ -1,4 +1,4 @@
-use diag.{SuggestedEdit, RelatedSpan, emit_error_full, line_col_to_offset}
+use diag.{DiagRecord, classify_code, hint_for, SuggestedEdit, RelatedSpan, emit_error_full, line_col_to_offset}
 
 pub struct Module { pub path: str, pub loading: bool, pub items: i64 }
 
@@ -30,6 +30,7 @@ pub struct TypeOrigin { pub inst: i64, pub tmpl: i64, pub args: Vec[i64] }
 pub struct FnOrigin { pub inst: i64, pub tmpl: i64, pub impl_node: i64, pub args: Vec[i64] }
 
 pub struct Program {
+    pub fix_src: str, pub collect_errors: bool, pub fn_failed: bool, pub diags: Vec[DiagRecord],
     pub type_origins: Vec[TypeOrigin], pub fn_origins: Vec[FnOrigin],
     pub test_affected: bool, pub test_cache: str, pub test_cache_status: str, pub test_skipped: i64,
     pub wasm: bool, pub wasm_export_pub: bool, pub wasm_exports: Vec[i64], pub checked_overflow: bool, pub json: bool, pub suggest_edits: bool, pub show_related: bool, pub cmd: str, pub stage: i64,
@@ -48,7 +49,7 @@ pub struct Program {
 
 impl Program {
     pub fn new() -> Program {
-        Program { type_origins: Vec.new(), fn_origins: Vec.new(),
+        Program { fix_src: "", collect_errors: false, fn_failed: false, diags: Vec.new(), type_origins: Vec.new(), fn_origins: Vec.new(),
             test_affected: false, test_cache: "", test_cache_status: "", test_skipped: 0,
             wasm: false, wasm_export_pub: false, wasm_exports: Vec.new(), checked_overflow: false, json: false, suggest_edits: false, show_related: false, cmd: "", stage: 0, modules: Vec.new(), nodes: Vec.new(), vectors: Vec.new(), refs: Vec.new(),
             soa_vecs: Vec.new(), simds: Vec.new(), builtins: Vec.new(), functions: Vec.new(), types: Vec.new(),
@@ -88,6 +89,49 @@ impl Program {
             end_off = off + n.s.len()
         }
         RelatedSpan { file: path, start_byte: off, end_byte: end_off, label: label }
+    }
+
+    pub fn fail_full(mut self, x: i64, msg: str, edits: Vec[SuggestedEdit], related: Vec[RelatedSpan]) {
+        if self.collect_errors && self.fn_failed { return }
+        let n = self.nodes[x]
+        let path = self.modules[n.file].path
+        if !self.collect_errors {
+            panic(emit_error_full(self.json, self.suggest_edits, self.show_related, self.cmd, self.stage, path, n.line, n.col, msg, edits, related))
+        }
+        self.fn_failed = true
+        let code = classify_code(self.stage, msg)
+        self.diags.push(DiagRecord { severity: "error", code: code, file: path, line: n.line, col: n.col,
+            message: msg, hint: hint_for(code, msg), edits: if self.suggest_edits { edits } else { Vec[SuggestedEdit].new() },
+            related: if self.show_related { related } else { Vec[RelatedSpan].new() } })
+    }
+
+    pub fn fail(mut self, x: i64, msg: str) {
+        self.fail_full(x, msg, Vec.new(), Vec.new())
+    }
+
+    pub fn fail_with_edit(mut self, x: i64, msg: str, edit: SuggestedEdit) {
+        var edits = Vec[SuggestedEdit].new()
+        edits.push(edit)
+        self.fail_full(x, msg, edits, Vec.new())
+    }
+
+    pub fn fail_with_related(mut self, x: i64, msg: str, related: Vec[RelatedSpan]) {
+        self.fail_full(x, msg, Vec.new(), related)
+    }
+
+    pub fn fail_rel1(mut self, x: i64, msg: str, r1: i64, l1: str) {
+        var rel = Vec[RelatedSpan].new()
+        if self.show_related { rel.push(self.node_span(r1, l1)) }
+        self.fail_with_related(x, msg, rel)
+    }
+
+    pub fn fail_rel2(mut self, x: i64, msg: str, r1: i64, l1: str, r2: i64, l2: str) {
+        var rel = Vec[RelatedSpan].new()
+        if self.show_related {
+            rel.push(self.node_span(r1, l1))
+            rel.push(self.node_span(r2, l2))
+        }
+        self.fail_with_related(x, msg, rel)
     }
 
     pub fn error_at(mut self, path: str, line: i64, col: i64, msg: str) -> str {

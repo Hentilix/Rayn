@@ -136,6 +136,7 @@ fn number(c: i64) -> LinearExpr { LinearExpr { v: 0, c: c, epoch: 0, has_range: 
 fn ranged(lo: i64, hi: i64) -> LinearExpr { LinearExpr { v: -1, c: 0, epoch: 0, has_range: true, lo: lo, hi: hi } }
 struct Binding { sym: i64, field: i64, value: LinearExpr, address: bool, saved: i64 }
 struct Prover {
+    ret_stmt: i64,
     f: i64, slots: Vec[Slot], states: Vec[Dbm], depth: i64, d: i64, marking: bool, clock: i64,
     bindings: Vec[Binding], contract: bool, deferred: bool, handler: i64,
     back: i64, out: i64
@@ -449,6 +450,7 @@ impl Prover {
     // Split directly into the two destinations. Returning a DBM by value
     // would deep-copy its entire matrix at every short-circuit operator.
     fn eval_cond(mut self, mut p: Program, x: i64, no: i64) {
+        if p.fn_failed { self.states[self.d].bottom = true; return }
         if self.states[self.d].bottom { self.states[no].bottom = true; return }
         let n = p.nodes[x]
         if n.k == .Literal || n.k == .Comptime {
@@ -504,14 +506,28 @@ impl Prover {
             self.states[self.d].constrain("==", e, number(1), true)
         }
     }
-    fn clauses(mut self, mut p: Program, head: i64, site: i64, message: str) {
+    fn clauses(mut self, mut p: Program, head: i64, site: i64, target_fn: i64, message: str) {
         if head < 0 || self.states[self.d].bottom || (message != "" && !self.marking) { return }
         self.contract = true
         var c = head
         while c >= 0 {
             let no = self.reserve()
             self.eval_cond(mut p, p.nodes[c].a, no)
-            if message != "" && !self.states[no].bottom { panic(p.error(site, message)) }
+            if message != "" && !self.states[no].bottom {
+                if message == "precondition not proved" {
+                    p.fail_rel1(site, message, c, "precondition of '" + p.nodes[target_fn].s + "' declared here")
+                } else {
+                    let label = "postcondition of '" + p.nodes[self.f].s + "' declared here"
+                    if self.ret_stmt >= 0 && self.ret_stmt != site {
+                        p.fail_rel2(site, message, c, label, self.ret_stmt, "return statement here")
+                    } else {
+                        p.fail_rel2(site, message, c, label, self.f, "function '" + p.nodes[self.f].s + "' declared here")
+                    }
+                }
+                self.states[self.d].bottom = true
+                self.contract = false
+                return
+            }
             self.depth = no
             c = p.nodes[c].next
         }
@@ -521,7 +537,7 @@ impl Prover {
         let c = p.nodes[self.f].ens
         if c < 0 || !self.marking || self.states[self.d].bottom { return }
         self.assign_linear(self.slot(p.nodes[c].sym, -1), value)
-        self.clauses(mut p, c, site, "postcondition not proved")
+        self.clauses(mut p, c, site, self.f, "postcondition not proved")
     }
     fn arm_writes(mut self, mut p: Program, arm: i64) {
         var w = p.nodes[arm].effs
@@ -606,7 +622,7 @@ impl Prover {
     fn invoke(mut self, mut p: Program, x: i64) -> LinearExpr {
         let n = p.nodes[x]
         let f = p.nodes[n.sym]
-        let contracts = f.req >= 0 || f.ens >= 0
+        let contracts = f.state != 4 && (f.req >= 0 || f.ens >= 0)
         var args = Vec[Binding].new()
         var receiver = unknown()
         var formal = f.list
@@ -638,7 +654,7 @@ impl Prover {
         }
         if contracts {
             self.bindings = args
-            self.clauses(mut p, f.req, x, "precondition not proved")
+            self.clauses(mut p, f.req, x, n.sym, "precondition not proved")
         }
         if f.k == .Fn && n.b >= 0 {
             let param = p.nodes[f.list]
@@ -665,12 +681,12 @@ impl Prover {
             eff = p.nodes[eff].next
         }
         var result = unknown()
-        if f.ens >= 0 {
+        if contracts && f.ens >= 0 {
             let v = self.slot(x, -1)
             self.forget(v)
             result = self.value(v)
             self.bindings.push(Binding { sym: p.nodes[f.ens].sym, field: -1, value: result, address: false, saved: -1 })
-            self.clauses(mut p, f.ens, x, "")
+            self.clauses(mut p, f.ens, x, n.sym, "")
         }
         if contracts { self.bindings.clear() }
         result
@@ -791,6 +807,7 @@ impl Prover {
         }
     }
     fn loop(mut self, mut p: Program, x: i64) {
+        if p.fn_failed { self.states[self.d].bottom = true; return }
         let n = p.nodes[x]
         if n.k == .For {
             let lo = self.eval(mut p, n.a, false)
@@ -836,6 +853,7 @@ impl Prover {
         self.depth = head
     }
     fn eval(mut self, mut p: Program, x: i64, tail: bool) -> LinearExpr {
+        if p.fn_failed { self.states[self.d].bottom = true; return unknown() }
         if x < 0 || self.states[self.d].bottom { return unknown() }
         let n = p.nodes[x]
         var value = unknown()
@@ -1004,7 +1022,10 @@ impl Prover {
             .Continue => { self.merge(self.back, self.d, false); self.states[self.d].bottom = true }
             .Break => { self.merge(self.out, self.d, false); self.states[self.d].bottom = true }
             .Return => {
+                let saved = self.ret_stmt
+                if n.a >= 0 { self.ret_stmt = x }
                 let e = self.eval(mut p, n.a, true)
+                self.ret_stmt = saved
                 if n.a < 0 { self.returned(mut p, x, e) }
                 self.states[self.d].bottom = true
             }
@@ -1015,7 +1036,7 @@ impl Prover {
                 if n.list >= 0 { self.eval(mut p, p.nodes[n.list].a, false) }
                 self.reset()
             }
-            _ => panic(p.error(x, "unexpected proof node"))
+            _ => p.fail(x, "unexpected proof node")
         }
         if n.ty == p.never { self.states[self.d].bottom = true }
         if tail { self.returned(mut p, x, value) }
@@ -1024,9 +1045,12 @@ impl Prover {
 }
 
 pub fn prove_program(mut p: Program) {
+    p.collect_errors = p.cmd == "check" || p.cmd == "fix"
     for f in p.functions {
         let n = p.nodes[f]
-        var r = Prover { f: f, slots: Vec.new(), states: Vec.new(), depth: 0, d: 0, marking: true, clock: 0,
+        if n.state != 2 { continue }
+        p.fn_failed = false
+        var r = Prover { ret_stmt: -1, f: f, slots: Vec.new(), states: Vec.new(), depth: 0, d: 0, marking: true, clock: 0,
             bindings: Vec.new(), contract: false, deferred: false, handler: -1, back: -1, out: -1 }
         r.add(-1, -1, false, false)
         if n.ens >= 0 && p.nodes[n.ens].sym >= 0 { r.collect(mut p, p.nodes[n.ens].sym, n.ty) }
@@ -1072,7 +1096,9 @@ pub fn prove_program(mut p: Program) {
         }
         r.d = r.reserve()
         r.reset()
-        r.clauses(mut p, n.req, f, "")
+        r.clauses(mut p, n.req, f, f, "")
         r.eval(mut p, n.b, true)
     }
+    p.fn_failed = false
+    p.collect_errors = false
 }
