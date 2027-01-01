@@ -1,4 +1,4 @@
-use ast.{Program, Node, NodeKind, precedence, fresh_value, mutable_base}
+use ast.{Program, Node, NodeKind, precedence, fresh_value, mutable_base, has_wasm_nonscalar_exports, is_wasm_bytes_vec_ty, is_wasm_nonscalar_ty}
 
 struct DropSlot { ty: i64, ptr: str }
 
@@ -78,7 +78,7 @@ fn scan_checked_intrinsics(mut p: Program) {
 }
 
 struct Emitter {
-    drops: Vec[DropSlot], loop_mark: i64,
+    drops: Vec[DropSlot], loop_mark: i64, wasm_bridge: bool,
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
     wasm_sigs: Vec[Vec[str]],
     serial: i64, terminated: bool, stop: str, step: str, result: str, sret: str
@@ -467,21 +467,51 @@ impl Emitter {
         vec_push_str(mut self.out, "\"\n")
         g
     }
-    fn guard(mut self, ok: str, msg: str) {
+    // proc_exit unwinds through JS, bypassing all Wasm callers. Return through
+    // their normal drop stacks first, including moved and pending arguments.
+    fn panic_return(mut self, mut p: Program) {
+        self.unwind(mut p, 0)
+        if self.result == "void" { self.emit("ret void") }
+        else { self.emit("ret " + self.result + " zeroinitializer") }
+        self.terminated = true
+    }
+    fn emit_panic(mut self, mut p: Program, args: str) {
+        if self.wasm_bridge {
+            self.emit("call void @__rayn_set_panic(" + args + ")")
+            self.panic_return(mut p)
+        } else {
+            self.emit("call void @rn_panic(" + args + ")")
+            self.emit("unreachable")
+            self.terminated = true
+        }
+    }
+    fn emit_exit(mut self, mut p: Program, code: str) {
+        self.emit("store " + code + ", ptr @__rayn_exit_code")
+        self.emit("store i8 2, ptr @__rayn_failure")
+        self.panic_return(mut p)
+    }
+    fn wasm_write(mut self, mut p: Program, fd: str, args: str) {
+        let ok = self.label()
+        let fail = self.label()
+        self.branch(self.ins("call i1 @__rayn_write(i32 " + fd + ", " + args + ")"), ok, fail)
+        self.begin(fail)
+        self.emit_exit(mut p, "i64 1")
+        self.begin(ok)
+    }
+    fn guard(mut self, mut p: Program, ok: str, msg: str) {
         if self.terminated { return }
         let pass = self.label()
         let fail = self.label()
         self.branch(ok, pass, fail)
         self.begin(fail)
-        self.emit("call void @rn_panic(ptr " + self.constant(msg) + ", i64 " + i64_to_str(msg.len()) + ")")
-        self.emit("unreachable")
+        self.emit_panic(mut p, "ptr " + self.constant(msg) + ", i64 " + i64_to_str(msg.len()))
         self.begin(pass)
     }
     fn element(mut self, mut p: Program, t: i64, v: str, i: str, proven: bool) -> str {
         let ty = p.nodes[t]
         if !proven {
             let len = self.extract(ty.ir, v, 1)
-            self.guard(self.ins("icmp ult i64 " + i + ", " + len), "index out of bounds")
+            self.guard(mut p, self.ins("icmp ult i64 " + i + ", " + len), "index out of bounds")
         }
         let gep = if proven { "getelementptr inbounds " } else { "getelementptr " }
         let elem = if t == p.string { "i8" } else { p.memtype(ty.a) }
@@ -500,7 +530,7 @@ impl Emitter {
     }
     fn row(mut self, mut p: Program, t: i64, ptr: str, i: str, value: str, proven: bool) -> str {
         if !proven {
-            self.guard(self.ins("icmp ult i64 " + i + ", " + self.load(mut p, p.integer, ptr)), "index out of bounds")
+            self.guard(mut p, self.ins("icmp ult i64 " + i + ", " + self.load(mut p, p.integer, ptr)), "index out of bounds")
         }
         let elem = p.nodes[t].a
         let row = if value == "" { self.slot(mut p, elem) } else { self.spill(mut p, elem, value) }
@@ -527,7 +557,7 @@ impl Emitter {
         if self.terminated { return "poison" }
         let proven = (n.proof & 1) != 0
         if ty.k == .SoaCol {
-            if !proven { self.guard(self.ins("icmp ult i64 " + i + ", " + self.load(mut p, p.integer, ptr)), "index out of bounds") }
+            if !proven { self.guard(mut p, self.ins("icmp ult i64 " + i + ", " + self.load(mut p, p.integer, ptr)), "index out of bounds") }
             return self.column(mut p, ty.a, ptr, base.sym, i, proven)
         }
         self.row(mut p, p.unwrap_ref(base.ty), ptr, i, value, proven)
@@ -647,14 +677,14 @@ impl Emitter {
         }
         if op == "/" || op == "%" {
             if (proof & 2) == 0 {
-                self.guard(self.ins("icmp ne " + ty + " " + b + ", 0"), "division by zero")
+                self.guard(mut p, self.ins("icmp ne " + ty + " " + b + ", 0"), "division by zero")
             }
             if t == p.integer && (proof & 4) == 0 {
                 let min = self.ins("icmp eq i64 " + a + ", -9223372036854775808")
                 let neg_one = self.ins("icmp eq i64 " + b + ", -1")
                 let overflow = self.ins("and i1 " + min + ", " + neg_one)
                 if op == "/" {
-                    self.guard(self.ins("xor i1 " + overflow + ", true"), "division overflow")
+                    self.guard(mut p, self.ins("xor i1 " + overflow + ", true"), "division overflow")
                 } else {
                     // LLVM srem also requires a representable quotient.
                     let zero = self.label()
@@ -676,18 +706,18 @@ impl Emitter {
                 let res = self.ins("call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 " + a + ", i64 " + b + ")")
                 let val = self.ins("extractvalue { i64, i1 } " + res + ", 0")
                 let ov = self.ins("extractvalue { i64, i1 } " + res + ", 1")
-                self.guard(self.ins("xor i1 " + ov + ", true"), "integer overflow")
+                self.guard(mut p, self.ins("xor i1 " + ov + ", true"), "integer overflow")
                 return val
             }
             if op == "-" {
                 let res = self.ins("call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 " + a + ", i64 " + b + ")")
                 let val = self.ins("extractvalue { i64, i1 } " + res + ", 0")
                 let ov = self.ins("extractvalue { i64, i1 } " + res + ", 1")
-                self.guard(self.ins("xor i1 " + ov + ", true"), "integer overflow")
+                self.guard(mut p, self.ins("xor i1 " + ov + ", true"), "integer overflow")
                 return val
             }
             let r = self.smul_i64_checked(a, b)
-            self.guard(self.ins("xor i1 " + r.ov + ", true"), "integer overflow")
+            self.guard(mut p, self.ins("xor i1 " + r.ov + ", true"), "integer overflow")
             return r.prod
         }
         if checked && t == p.byte && (proof & 16) == 0 && (op == "+" || op == "-" || op == "*") {
@@ -697,7 +727,7 @@ impl Emitter {
             let res = self.ins("call { i8, i1 } " + intr + "(i8 " + a + ", i8 " + b + ")")
             let val = self.ins("extractvalue { i8, i1 } " + res + ", 0")
             let ov = self.ins("extractvalue { i8, i1 } " + res + ", 1")
-            self.guard(self.ins("xor i1 " + ov + ", true"), "integer overflow")
+            self.guard(mut p, self.ins("xor i1 " + ov + ", true"), "integer overflow")
             return val
         }
         var flags = ""
@@ -772,6 +802,13 @@ impl Emitter {
         }
         "poison"
     }
+    // gen_owned may have cleared the source before the destination's bounds
+    // check. Until the store succeeds the temporary owns the value.
+    fn pending_store(mut self, mut p: Program, t: i64, v: str) -> i64 {
+        if !self.wasm_bridge || !needs_drop(mut p, t) { return -1 }
+        self.track(mut p, t, self.spill(mut p, t, v))
+        self.drops.len() - 1
+    }
     fn vec_method(mut self, mut p: Program, n: Node, s: str) -> str {
         if s == "new" { return "zeroinitializer" }
         let receiver = p.nodes[n.b]
@@ -790,6 +827,10 @@ impl Emitter {
             if arg.next >= 0 { b = self.gen_owned(mut p, p.nodes[arg.next].a) }
         }
         if self.terminated { return "poison" }
+        var pending = -1
+        if s == "push" || s == "set" {
+            pending = self.pending_store(mut p, elem, if s == "push" { a } else { b })
+        }
         if t == receiver.ty && receiver.base >= 0 { ptr = self.address(mut p, n.b) }
         if p.nodes[t].k == .SoaVec { return self.soa_method(mut p, n, s, t, ptr, a, b) }
         let v = self.load(mut p, t, ptr)
@@ -799,6 +840,7 @@ impl Emitter {
             let dest = self.element(mut p, t, v, a, (n.proof & 1) != 0)
             self.drop_at(mut p, elem, dest)
             self.store(mut p, elem, b, dest)
+            if pending >= 0 { self.drops[pending].ptr = "" }
             return "poison"
         }
         let len = self.extract("%rn.vec", v, 1)
@@ -825,6 +867,7 @@ impl Emitter {
             let data = self.ins("load ptr, ptr " + ptr)
             let dest = self.ins("getelementptr " + p.memtype(elem) + ", ptr " + data + ", i64 " + len)
             self.store(mut p, elem, a, dest)
+            if pending >= 0 { self.drops[pending].ptr = "" }
             self.store(mut p, p.integer, self.ins("add i64 " + len + ", 1"), lenptr)
         }
         "poison"
@@ -854,7 +897,7 @@ impl Emitter {
             let enough = self.ins("icmp uge i64 " + len + ", " + size)
             let last = self.ins("sub i64 " + len + ", " + size)
             let within = self.ins("icmp ule i64 " + i + ", " + last)
-            self.guard(self.ins("and i1 " + enough + ", " + within), "index out of bounds")
+            self.guard(mut p, self.ins("and i1 " + enough + ", " + within), "index out of bounds")
         }
         if col { return self.column(mut p, p.nodes[src.ty].a, ptr, src.sym, i, proven) }
         let gep = if proven { "getelementptr inbounds " } else { "getelementptr " }
@@ -894,7 +937,7 @@ impl Emitter {
         var value = ""
         if s == "set" { value = self.generate(mut p, p.nodes[arg.next].a) }
         if (n.proof & 1) == 0 {
-            self.guard(self.ins("icmp ult i64 " + lane + ", " + i64_to_str(ty.index)), "index out of bounds")
+            self.guard(mut p, self.ins("icmp ult i64 " + lane + ", " + i64_to_str(ty.index)), "index out of bounds")
         }
         if s == "get" { return self.ins("extractelement " + ty.ir + " " + v + ", i64 " + lane) }
         let ptr = self.address(mut p, n.b)
@@ -939,7 +982,7 @@ impl Emitter {
         if s == "truncate" && f.owner == p.integer {
             let lo = self.ins("fcmp oge double " + a + ", 0xC3E0000000000000")
             let hi = self.ins("fcmp olt double " + a + ", 0x43E0000000000000")
-            self.guard(self.ins("and i1 " + lo + ", " + hi), "float to int overflow")
+            self.guard(mut p, self.ins("and i1 " + lo + ", " + hi), "float to int overflow")
             return self.ins("fptosi double " + a + " to i64")
         }
         if s == "from" { return self.ins("zext i8 " + a + " to i64") }
@@ -981,7 +1024,7 @@ impl Emitter {
         if s == "slice" {
             let order = self.ins("icmp ule i64 " + a + ", " + b)
             let limit = self.ins("icmp ule i64 " + b + ", " + self.extract("%rn.str", v, 1))
-            self.guard(self.ins("and i1 " + order + ", " + limit), "slice out of bounds")
+            self.guard(mut p, self.ins("and i1 " + order + ", " + limit), "slice out of bounds")
             let start = self.ins("getelementptr i8, ptr " + self.extract("%rn.str", v, 0) + ", i64 " + a)
             let r = self.ins("insertvalue %rn.str poison, ptr " + start + ", 0")
             return self.ins("insertvalue %rn.str " + r + ", i64 " + self.ins("sub i64 " + b + ", " + a) + ", 1")
@@ -991,8 +1034,7 @@ impl Emitter {
             let fail = self.label()
             self.branch(a, ok, fail)
             self.begin(fail)
-            self.emit("call void @rn_panic(" + self.strargs(b) + ")")
-            self.emit("unreachable")
+            self.emit_panic(mut p, self.strargs(b))
             self.begin(ok)
             return "poison"
         }
@@ -1022,6 +1064,20 @@ impl Emitter {
             let r = self.ins("call i64 @rn_" + s + "(" + args + ")")
             if t == p.boolean { return self.ins("icmp ne i64 " + r + ", 0") }
             return r
+        }
+        if s == "panic" {
+            self.emit_panic(mut p, args)
+            return "poison"
+        }
+        if self.wasm_bridge && s == "exit" {
+            self.emit_exit(mut p, args)
+            return "poison"
+        }
+        if self.wasm_bridge && (s == "print" || s == "println" || s == "eprintln") {
+            let fd = if s == "eprintln" { "2" } else { "1" }
+            self.wasm_write(mut p, fd, args)
+            if s != "print" { self.wasm_write(mut p, fd, "ptr @__rayn_nl, i64 1") }
+            return "poison"
         }
         self.emit("call void @rn_" + s + "(" + args + ")")
         if t == p.never { self.emit("unreachable"); self.terminated = true }
@@ -1093,7 +1149,23 @@ impl Emitter {
         if tail {
             if ty == "void" { self.emit("ret void") } else { self.emit("ret " + ty + " " + v) }
             self.terminated = true
-        } else if dest != "" { v = self.load(mut p, f.ty, dest) }
+        } else {
+            // musttail already unwound this frame. Never read an unwritten sret.
+            if self.wasm_bridge {
+                let fail = self.label()
+                let ok = self.label()
+                let status = self.ins("load i8, ptr @__rayn_failure")
+                self.branch(self.ins("icmp ne i8 " + status + ", 0"), fail, ok)
+                self.begin(fail)
+                if n.close_fn >= 0 {
+                    // A failed ctl dispatch still owns its whole frame tree.
+                    self.emit("call void " + p.nodes[n.close_fn].ir + "(" + str_from_bytes(args) + ")")
+                }
+                self.panic_return(mut p)
+                self.begin(ok)
+            }
+            if dest != "" { v = self.load(mut p, f.ty, dest) }
+        }
         v
     }
 
@@ -1357,11 +1429,11 @@ impl Emitter {
                 }
                 if n.s == "-" {
                     if n.overflow_mode == 2 && t == p.integer && (n.proof & 8) == 0 {
-                        self.guard(self.ins("icmp ne i64 " + v + ", -9223372036854775808"), "integer overflow")
+                        self.guard(mut p, self.ins("icmp ne i64 " + v + ", -9223372036854775808"), "integer overflow")
                         return self.ins("sub nsw i64 0, " + v)
                     }
                     if n.overflow_mode == 2 && t == p.byte && (n.proof & 16) == 0 {
-                        self.guard(self.ins("icmp eq i8 " + v + ", 0"), "integer overflow")
+                        self.guard(mut p, self.ins("icmp eq i8 " + v + ", 0"), "integer overflow")
                         return self.ins("sub i8 0, " + v)
                     }
                     return self.ins("sub " + p.nodes[t].ir + " 0, " + v)
@@ -1386,9 +1458,11 @@ impl Emitter {
                 if self.terminated { return "poison" }
                 if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof, n.overflow_mode == 2) }
                 if p.nodes[n.a].k == .Index && !p.place(n.a) { return self.soa_index(mut p, n.a, v) }
+                let pending = self.pending_store(mut p, u, v)
                 let ptr = self.address(mut p, n.a)
                 self.drop_at(mut p, u, ptr)
                 self.store(mut p, u, v, ptr)
+                if pending >= 0 { self.drops[pending].ptr = "" }
             }
             .Check => {
                 let test = self.generate(mut p, n.a)
@@ -1492,7 +1566,12 @@ impl Emitter {
             vec_push_str(mut self.out, "target triple = \"wasm32-unknown-unknown\"\n")
         } else { vec_push_str(mut self.out, "target triple = \"x86_64-pc-linux-gnu\"\n") }
         vec_push_str(mut self.out, "%rn.str = type { ptr, i64 }\n%rn.vec = type { ptr, i64, i64 }\n")
-        if p.nodes[p.raw_ptr].state != 0 {
+        let bridge = p.wasm && p.wasm_export_pub && has_wasm_nonscalar_exports(mut p)
+        self.wasm_bridge = bridge
+        if bridge && wasm_bytes_input(mut p) {
+            vec_push_str(mut self.out, "declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)\n")
+        }
+        if p.nodes[p.raw_ptr].state != 0 || bridge {
             vec_push_str(mut self.out, "declare ptr @rn_alloc(i64)\n")
         }
         vec_push_str(mut self.out, "declare void @rn_free(ptr)\n")
@@ -1574,6 +1653,9 @@ impl Emitter {
         for t in p.types { self.gen_drop(mut p, t) }
         for t in p.vectors { self.gen_copy(mut p, t) }
         for t in p.types { self.gen_copy(mut p, t) }
+        if self.wasm_bridge {
+            wasm_unwind_helpers(mut self.out)
+        }
         if p.wasm { wasm_signatures(mut p, mut self.wasm_sigs) }
         if p.wasm && p.test_dispatch >= 0 { wasm_test_tape(mut self.out) }
         for f in p.functions { self.gen_fn(mut p, p.nodes[f]) }
@@ -1583,7 +1665,7 @@ impl Emitter {
                 var args = Vec[u8].new()
                 var slot = 0
                 wasm_pad(mut self.wasm_sigs[entry.index], mut slot, "", mut args, " zeroinitializer")
-                let call = entry.ir + "(" + str_from_bytes(args) + ")"
+                let call = entry.ir + "(" + str_from_bytes(args) + ")" + self.wasm_panic_check()
                 vec_push_str(mut self.out, "define void @_start() {\n")
                 if entry.ty == p.unit { vec_push_str(mut self.out, "  call void " + call + "\n  ret void\n") }
                 else {
@@ -1626,22 +1708,47 @@ impl Emitter {
         str_from_bytes(self.out)
     }
 
+    fn wasm_panic_check(mut self) -> str {
+        if self.wasm_bridge { "\n  call void @__rayn_check_panic()" } else { "" }
+    }
+
     fn gen_wasm_exports(mut self, mut p: Program) {
+        let bridge = has_wasm_nonscalar_exports(mut p)
         for idx in 0..p.wasm_exports.len() {
             let f = p.nodes[p.wasm_exports[idx]]
             let ret_abi = wasm_export_ir_type(mut p, f.ty)
+            let sret = is_sret(mut p, f.ty)
             var sig_params = Vec[u8].new()
+            if sret { vec_push_str(mut sig_params, "i32 %ret_ptr") }
             var param = f.list
             var k = 0
             while param >= 0 {
-                if k > 0 { vec_push_str(mut sig_params, ", ") }
+                if sig_params.len() > 0 { vec_push_str(mut sig_params, ", ") }
                 let pt = p.nodes[param].ty
-                vec_push_str(mut sig_params, wasm_export_ir_type(mut p, pt) + " %p" + i64_to_str(k))
+                let arg = "%p" + i64_to_str(k)
+                if is_wasm_nonscalar_ty(mut p, pt) {
+                    vec_push_str(mut sig_params, "i32 " + arg + "_ptr")
+                    if pt == p.string || is_wasm_bytes_vec_ty(mut p, pt) {
+                        vec_push_str(mut sig_params, ", i32 " + arg + "_len")
+                    }
+                } else {
+                    vec_push_str(mut sig_params, wasm_export_ir_type(mut p, pt) + " " + arg)
+                }
                 k += 1
                 param = p.nodes[param].next
             }
             vec_push_str(mut self.out, "define " + ret_abi + " @__rayn_exp_" + f.s + "(" + str_from_bytes(sig_params) + ") #" + i64_to_str(idx) + " {\n")
             var call_args = Vec[u8].new()
+            var cur_bb = "entry"
+            if bridge { vec_push_str(mut self.out, "entry:\n") }
+            if sret {
+                if p.nodes[f.ty].size == 0 {
+                    vec_push_str(mut self.out, "  %sret = alloca " + p.nodes[f.ty].ir + "\n")
+                } else {
+                    vec_push_str(mut self.out, "  %sret = inttoptr i32 %ret_ptr to ptr\n")
+                }
+                vec_push_str(mut call_args, "ptr %sret")
+            }
             var slot = 0
             param = f.list
             k = 0
@@ -1656,6 +1763,34 @@ impl Emitter {
                 } else if pt == p.boolean {
                     val = "%c" + ks
                     vec_push_str(mut self.out, "  " + val + " = icmp ne i32 %p" + ks + ", 0\n")
+                } else if pt == p.string {
+                    vec_push_str(mut self.out, "  %sp" + ks + " = inttoptr i32 " + val + "_ptr to ptr\n" +
+                        "  %len" + ks + " = zext i32 " + val + "_len to i64\n" +
+                        "  %str" + ks + " = insertvalue %rn.str zeroinitializer, ptr %sp" + ks + ", 0\n" +
+                        "  %c" + ks + " = insertvalue %rn.str %str" + ks + ", i64 %len" + ks + ", 1\n")
+                    val = "%c" + ks
+                } else if is_wasm_bytes_vec_ty(mut p, pt) {
+                    // The callee drops or moves its copy. The host owns the source even on exit.
+                    vec_push_str(mut self.out, "  %empty" + ks + " = icmp eq i32 " + val + "_len, 0\n" +
+                        "  br i1 %empty" + ks + ", label %join" + ks + ", label %copy" + ks + "\ncopy" + ks + ":\n" +
+                        "  %len" + ks + " = sext i32 " + val + "_len to i64\n" +
+                        "  %buf" + ks + " = call ptr @rn_alloc(i64 %len" + ks + ")\n" +
+                        "  %src" + ks + " = inttoptr i32 " + val + "_ptr to ptr\n" +
+                        "  call void @llvm.memcpy.p0.p0.i32(ptr %buf" + ks + ", ptr %src" + ks + ", i32 " + val + "_len, i1 false)\n" +
+                        "  %data" + ks + " = insertvalue %rn.vec zeroinitializer, ptr %buf" + ks + ", 0\n" +
+                        "  %size" + ks + " = insertvalue %rn.vec %data" + ks + ", i64 %len" + ks + ", 1\n" +
+                        "  %vec" + ks + " = insertvalue %rn.vec %size" + ks + ", i64 %len" + ks + ", 2\n" +
+                        "  br label %join" + ks + "\njoin" + ks + ":\n" +
+                        "  %c" + ks + " = phi %rn.vec [ zeroinitializer, %" + cur_bb + " ], [ %vec" + ks + ", %copy" + ks + " ]\n")
+                    cur_bb = "join" + ks
+                    val = "%c" + ks
+                } else if p.nodes[pt].k == .Struct {
+                    if p.nodes[pt].size == 0 { val = "zeroinitializer" }
+                    else {
+                        vec_push_str(mut self.out, "  %sp" + ks + " = inttoptr i32 " + val + "_ptr to ptr\n" +
+                            "  %c" + ks + " = load " + ir_ty + ", ptr %sp" + ks + "\n")
+                        val = "%c" + ks
+                    }
                 }
                 wasm_pad(mut self.wasm_sigs[f.index], mut slot, ir_ty, mut call_args, " zeroinitializer")
                 if call_args.len() > 0 { vec_push_str(mut call_args, ", ") }
@@ -1664,8 +1799,8 @@ impl Emitter {
                 param = p.nodes[param].next
             }
             wasm_pad(mut self.wasm_sigs[f.index], mut slot, "", mut call_args, " zeroinitializer")
-            let call = f.ir + "(" + str_from_bytes(call_args) + ")"
-            if f.ty == p.unit {
+            let call = f.ir + "(" + str_from_bytes(call_args) + ")" + self.wasm_panic_check()
+            if sret || f.ty == p.unit {
                 vec_push_str(mut self.out, "  call void " + call + "\n  ret void\n")
             } else if f.ty == p.byte {
                 vec_push_str(mut self.out, "  %raw = call i8 " + call + "\n  %res = zext i8 %raw to i32\n  ret i32 %res\n")
@@ -1676,11 +1811,94 @@ impl Emitter {
             }
             vec_push_str(mut self.out, "}\n")
         }
+        let n = p.wasm_exports.len()
+        if bridge {
+            vec_push_str(mut self.out, "define i32 @__rayn_wasm_alloc(i32 %n) #" + i64_to_str(n) + " {\n" +
+                "  %empty = icmp eq i32 %n, 0\n  br i1 %empty, label %zero, label %alloc\n" +
+                "zero:\n  ret i32 0\nalloc:\n  %n64 = sext i32 %n to i64\n" +
+                "  %p = call ptr @rn_alloc(i64 %n64)\n  %addr = ptrtoint ptr %p to i32\n  ret i32 %addr\n}\n" +
+                "define void @__rayn_wasm_free(i32 %p) #" + i64_to_str(n + 1) + " {\n" +
+                "  %ptr = inttoptr i32 %p to ptr\n  call void @rn_free(ptr %ptr)\n  ret void\n}\n")
+        }
         for idx in 0..p.wasm_exports.len() {
             let f = p.nodes[p.wasm_exports[idx]]
             vec_push_str(mut self.out, "attributes #" + i64_to_str(idx) + " = { \"wasm-export-name\"=\"" + f.s + "\" }\n")
         }
+        if bridge {
+            vec_push_str(mut self.out, "attributes #" + i64_to_str(n) + " = { \"wasm-export-name\"=\"__rayn_wasm_alloc\" }\n" +
+                "attributes #" + i64_to_str(n + 1) + " = { \"wasm-export-name\"=\"__rayn_wasm_free\" }\n")
+        }
     }
+}
+
+// A bridge call can return to its host after a failure. Status 1 records a
+// panic, 2 an exit (including fd_write failure). Clear it before any callback.
+fn wasm_unwind_helpers(mut out: Vec[u8]) {
+    vec_push_str(mut out, "@__rayn_failure = internal global i8 0\n" +
+        "@__rayn_exit_code = internal global i64 0\n" +
+        "@__rayn_msg = internal global ptr null\n@__rayn_len = internal global i64 0\n" +
+        "define internal void @__rayn_set_panic(ptr %msg, i64 %len) {\n" +
+        "  store ptr %msg, ptr @__rayn_msg\n  store i64 %len, ptr @__rayn_len\n" +
+        "  store i8 1, ptr @__rayn_failure\n  ret void\n}\n" +
+        "define internal void @__rayn_check_panic() {\n" +
+        "  %status = load i8, ptr @__rayn_failure\n  store i8 0, ptr @__rayn_failure\n" +
+        "  switch i8 %status, label %ok [ i8 1, label %fail i8 2, label %exit ]\n" +
+        "fail:\n  %msg = load ptr, ptr @__rayn_msg\n  %len = load i64, ptr @__rayn_len\n" +
+        "  call void @rn_panic(ptr %msg, i64 %len)\n  unreachable\n" +
+        "exit:\n  %code = load i64, ptr @__rayn_exit_code\n  call void @rn_exit(i64 %code)\n" +
+        "  unreachable\nok:\n  ret void\n}\n")
+    // Like runtime write_all, handle partial writes, but let the caller drop
+    // live values on failure instead of calling proc_exit inside write_all.
+    vec_push_str(mut out,
+        "declare i32 @wasi_fd_write(i32, ptr, i32, ptr) \"wasm-import-module\"=\"wasi_snapshot_preview1\" \"wasm-import-name\"=\"fd_write\"\n" +
+        "@__rayn_nl = private constant i8 10\n" +
+        "define internal i1 @__rayn_write(i32 %fd, ptr %data, i64 %len) {\n" +
+        "entry:\n" +
+        "  %iov = alloca { ptr, i32 }\n" +
+        "  %count = getelementptr { ptr, i32 }, ptr %iov, i32 0, i32 1\n" +
+        "  %out = alloca i32\n" +
+        "  br label %next\n" +
+        "next:\n" +
+        "  %off = phi i64 [ 0, %entry ], [ %end, %advance ]\n" +
+        "  %left = sub i64 %len, %off\n" +
+        "  %done = icmp eq i64 %left, 0\n" +
+        "  br i1 %done, label %ok, label %write\n" +
+        "write:\n" +
+        "  %p = getelementptr i8, ptr %data, i64 %off\n" +
+        "  %large = icmp ugt i64 %left, 2147483647\n" +
+        "  %size = trunc i64 %left to i32\n" +
+        "  %n = select i1 %large, i32 2147483647, i32 %size\n" +
+        "  store ptr %p, ptr %iov\n" +
+        "  store i32 %n, ptr %count\n" +
+        "  store i32 0, ptr %out\n" +
+        "  %rc = call i32 @wasi_fd_write(i32 %fd, ptr %iov, i32 1, ptr %out)\n" +
+        "  %written = load i32, ptr %out\n" +
+        "  %success = icmp eq i32 %rc, 0\n" +
+        "  %positive = icmp sgt i32 %written, 0\n" +
+        "  %fits = icmp ule i32 %written, %n\n" +
+        "  %valid = and i1 %positive, %fits\n" +
+        "  %good = and i1 %success, %valid\n" +
+        "  br i1 %good, label %advance, label %fail\n" +
+        "advance:\n" +
+        "  %delta = zext i32 %written to i64\n" +
+        "  %end = add i64 %off, %delta\n" +
+        "  br label %next\n" +
+        "fail:\n" +
+        "  ret i1 false\n" +
+        "ok:\n" +
+        "  ret i1 true\n" +
+        "}\n")
+}
+
+fn wasm_bytes_input(mut p: Program) -> bool {
+    for f in p.wasm_exports {
+        var i = p.nodes[f].list
+        while i >= 0 {
+            if is_wasm_bytes_vec_ty(mut p, p.nodes[i].ty) { return true }
+            i = p.nodes[i].next
+        }
+    }
+    false
 }
 
 fn wasm_export_ir_type(mut p: Program, t: i64) -> str {
@@ -1691,7 +1909,7 @@ fn wasm_export_ir_type(mut p: Program, t: i64) -> str {
 }
 
 pub fn irgen(mut p: Program) -> str {
-    var emitter = Emitter { drops: Vec.new(), loop_mark: 0, wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
+    var emitter = Emitter { drops: Vec.new(), loop_mark: 0, wasm_bridge: false, wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
         serial: 0, terminated: false, stop: "", step: "", result: "", sret: "" }
     emitter.module(mut p)
 }

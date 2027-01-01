@@ -466,8 +466,8 @@ def expect_err(name, code_text, expected_code, expected_substr, cmd='build'):
     assert expected_substr in d['message'], (name, d)
 
 expect_err('generic', 'pub fn id[T](x: T) -> T { x }\n', 'E0701', 'cannot be generic')
-expect_err('str_param', 'pub fn f(s: str) -> i64 { s.len() }\n', 'E0701', "has unsupported parameter type 'str'")
-expect_err('str_ret', 'pub fn f() -> str { "hi" }\n', 'E0701', "has unsupported return type 'str'")
+expect_err('vec_str_param', 'pub fn f(s: Vec[str]) -> i64 { s.len() }\n', 'E0701', "has unsupported parameter type 'Vec[str]'")
+expect_err('vec_ret', 'pub fn f() -> Vec[i64] { Vec[i64].new() }\n', 'E0701', "has unsupported return type 'Vec[i64]'")
 expect_err('vec_param', 'pub fn f(v: Vec[i64]) -> i64 { v.len() }\n', 'E0701', "has unsupported parameter type 'Vec[i64]'")
 expect_err('struct_param', 'struct P { x: i64 }\npub fn f(p: P) -> i64 { p.x }\n', 'E0701', "has unsupported parameter type 'P'")
 expect_err('enum_ret', 'enum E { A, B }\npub fn f() -> E { E.A }\n', 'E0701', "has unsupported return type 'E'")

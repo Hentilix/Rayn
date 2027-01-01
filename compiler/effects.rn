@@ -859,6 +859,7 @@ impl Lower {
     fn child_call(mut self, mut p: Program, c: i64) -> i64 {
         let f = p.nodes[p.nodes[c].sym]
         let obj = self.allocate(mut p, f.index, self.ev)
+        if self.heap { self.put(mut p, dot(mut p, self.obj, self.abi.child), p.nodes[obj].a) }
         var i = f.list
         var j = p.nodes[c].list
         while i >= 0 {
@@ -901,7 +902,12 @@ impl Lower {
             self.suspend(mut p, drive)
             self.b = ok
             self.put(mut p, dot(mut p, self.obj, self.abi.child), zero(mut p, p.raw_ptr))
-        } else { append(mut p, self.b, invoke(mut p, self.abi.drive, fp)) }
+        } else {
+            let drive = invoke(mut p, self.abi.drive, fp)
+            // The root is a raw pointer. On a Wasm failure the normal drop below is unreachable.
+            p.nodes[drive].close_fn = self.abi.drop
+            append(mut p, self.b, drive)
+        }
         var v = -1
         if valued(mut p, ty) {
             let value = dot(mut p, obj, p.nodes[p.nodes[obj].ty].base)

@@ -392,9 +392,9 @@ expect_cli_err(['build', '--target=wasm32', '--emit-esm', str(fake_rt), str(pure
 
 # Invalid export & no-main/no-pub with --emit-esm
 bad_exp = tmp / 'bad_exp.rn'
-bad_exp.write_text('pub fn bad(s: str) -> i64 { s.len() }\n')
+bad_exp.write_text('pub fn bad(s: Vec[i64]) -> i64 { s.len() }\n')
 expect_cli_err(['build', '--target=wasm32', '--emit-esm', str(tmp / 'bad.mjs'), str(bad_exp), '-o', str(tmp / 'bad.wasm')],
-               'E0701', "has unsupported parameter type 'str'", status=1)
+               'E0701', "has unsupported parameter type 'Vec[i64]'", status=1)
 
 no_entry = tmp / 'no_entry.rn'
 no_entry.write_text('fn hidden() -> i64 { 1 }\n')

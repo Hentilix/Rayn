@@ -1,7 +1,109 @@
-use ast.{Program}
+use ast.{Program, is_wasm_nonscalar_ty, is_wasm_bytes_vec_ty, has_wasm_nonscalar_exports, wasm_export_struct_types}
 use dts.{is_ts_reserved, safe_ts_param}
 
+fn codec(mut p: Program, t: i64) -> str {
+    if t == p.string { return "Str" }
+    if is_wasm_bytes_vec_ty(mut p, t) { return "Bytes" }
+    "Struct_" + p.nodes[t].s
+}
+
+fn struct_codec(mut p: Program, t: i64, mut out: Vec[u8]) {
+    let n = p.nodes[t]
+    let suffix = codec(mut p, t)
+    if n.size == 0 {
+        vec_push_str(mut out, "  function __alloc" + suffix + "(v) { return 0; }\n" +
+            "  function __read" + suffix + "(ptr) { return {}; }\n")
+        return
+    }
+    vec_push_str(mut out, "  function __alloc" + suffix + "(v) {\n" +
+        "    const ptr = __raw.__rayn_wasm_alloc(" + i64_to_str(n.size) + ") >>> 0;\n    try {\n")
+    var read = Vec[u8].new()
+    var off = 0
+    var i = n.list
+    while i >= 0 {
+        let f = p.nodes[i]
+        let ty = p.nodes[f.ty]
+        off = (off + ty.align - 1) / ty.align * ty.align
+        let pos = i64_to_str(off)
+        let method = if f.ty == p.integer { "BigInt64" } else if f.ty == p.float64 { "Float64" } else { "Uint8" }
+        let kind = if f.ty == p.integer { "bigint" } else if f.ty == p.boolean { "boolean" } else { "number" }
+        let key = "\"" + f.s + "\""
+        let value = "v" + i64_to_str(f.index)
+        vec_push_str(mut out, "      const " + value + " = v[" + key + "];\n" +
+            "      if (typeof " + value + " !== \"" + kind + "\") throw new TypeError(\"Expected " + kind + " for " + n.s + "." + f.s + "\");\n" +
+            "      new DataView(__raw.memory.buffer, ptr).set" + method + "(" + pos + ", " + value + ", true);\n")
+        let cast = if f.ty == p.boolean { " !== 0" } else { "" }
+        vec_push_str(mut read, "      [" + key + "]: view.get" + method + "(" + pos + ", true)" + cast + ",\n")
+        off += ty.size
+        i = f.next
+    }
+    vec_push_str(mut out, "      return ptr;\n    } catch (err) {\n      __raw.__rayn_wasm_free(ptr);\n      throw err;\n    }\n  }\n" +
+        "  function __read" + suffix + "(ptr) {\n    const view = new DataView(__raw.memory.buffer, ptr);\n    return {\n" +
+        str_from_bytes(read) + "    };\n  }\n")
+}
+
+fn codecs(mut p: Program, mut types: Vec[i64], mut out: Vec[u8]) {
+    vec_push_str(mut out, "  const __encoder = new TextEncoder();\n")
+    vec_push_str(mut out, "  const __decoder = new TextDecoder(\"utf-8\", { ignoreBOM: true });\n")
+    vec_push_str(mut out, "  function __inputBytes(v) {\n")
+    vec_push_str(mut out, "    if (!(v instanceof Uint8Array)) throw new TypeError(\"Expected Uint8Array\");\n")
+    vec_push_str(mut out, "    return v.buffer === __raw.memory.buffer ? new Uint8Array(v) : v;\n")
+    vec_push_str(mut out, "  }\n")
+    vec_push_str(mut out, "  function __allocBytes(v) {\n")
+    vec_push_str(mut out, "    const len = v.byteLength;\n")
+    vec_push_str(mut out, "    const ptr = __raw.__rayn_wasm_alloc(len) >>> 0;\n")
+    vec_push_str(mut out, "    try {\n")
+    vec_push_str(mut out, "      if (len) new Uint8Array(__raw.memory.buffer, ptr, len).set(v);\n")
+    vec_push_str(mut out, "      return [ptr, len];\n")
+    vec_push_str(mut out, "    } catch (err) {\n")
+    vec_push_str(mut out, "      if (ptr) __raw.__rayn_wasm_free(ptr);\n")
+    vec_push_str(mut out, "      throw err;\n")
+    vec_push_str(mut out, "    }\n")
+    vec_push_str(mut out, "  }\n")
+    vec_push_str(mut out, "  function __allocStr(s) {\n")
+    vec_push_str(mut out, "    if (typeof s !== \"string\") throw new TypeError(\"Expected string\");\n")
+    vec_push_str(mut out, "    return __allocBytes(__encoder.encode(s));\n")
+    vec_push_str(mut out, "  }\n")
+    vec_push_str(mut out, "  function __readStr(r) {\n")
+    vec_push_str(mut out, "    const view = new DataView(__raw.memory.buffer, r);\n")
+    vec_push_str(mut out, "    const ptr = view.getUint32(0, true);\n")
+    vec_push_str(mut out, "    const len = Number(view.getBigInt64(8, true));\n")
+    vec_push_str(mut out, "    return __decoder.decode(new Uint8Array(__raw.memory.buffer, ptr, len));\n")
+    vec_push_str(mut out, "  }\n")
+    vec_push_str(mut out, "  function __readBytes(r) {\n")
+    vec_push_str(mut out, "    const view = new DataView(__raw.memory.buffer, r);\n")
+    vec_push_str(mut out, "    const ptr = view.getUint32(0, true);\n")
+    vec_push_str(mut out, "    const len = Number(view.getBigInt64(8, true));\n")
+    vec_push_str(mut out, "    try {\n")
+    vec_push_str(mut out, "      return len === 0 ? new Uint8Array(0) : new Uint8Array(__raw.memory.buffer, ptr, len).slice();\n")
+    vec_push_str(mut out, "    } finally {\n")
+    vec_push_str(mut out, "      if (ptr !== 0) __raw.__rayn_wasm_free(ptr);\n")
+    vec_push_str(mut out, "    }\n")
+    vec_push_str(mut out, "  }\n")
+    for t in types { struct_codec(mut p, t, mut out) }
+}
+
+fn reserve_codecs(mut p: Program, mut types: Vec[i64], mut used: Vec[str]) {
+    used.push("__encoder")
+    used.push("__decoder")
+    used.push("__inputBytes")
+    used.push("__allocBytes")
+    used.push("__allocStr")
+    used.push("__readBytes")
+    used.push("__readStr")
+    for t in types {
+        let suffix = codec(mut p, t)
+        used.push("__alloc" + suffix)
+        used.push("__read" + suffix)
+    }
+}
+
+fn release(ptr: str) -> str {
+    "        if (" + ptr + ") __raw.__rayn_wasm_free(" + ptr + ");\n"
+}
+
 pub fn emit_esm(mut p: Program) -> str {
+    let bridge = has_wasm_nonscalar_exports(mut p)
     var out = Vec[u8].new()
     vec_push_str(mut out, "// Generated by Rayn (target: wasm32)\n")
     vec_push_str(mut out, "export class RaynExitError extends Error {\n")
@@ -33,9 +135,11 @@ pub fn emit_esm(mut p: Program) -> str {
     vec_push_str(mut out, "  const defaultWasi = {\n")
     vec_push_str(mut out, "    fd_write(fd, iovs, iovsLen, nwritten) {\n")
     vec_push_str(mut out, "      const mem = getMemory();\n")
-    vec_push_str(mut out, "      const view = new DataView(mem.buffer);\n")
+    if !bridge { vec_push_str(mut out, "      const view = new DataView(mem.buffer);\n") }
     vec_push_str(mut out, "      let written = 0;\n")
     vec_push_str(mut out, "      for (let i = 0; i < iovsLen; i++) {\n")
+    // A stdout/stderr callback can reenter Wasm and detach the old buffer.
+    if bridge { vec_push_str(mut out, "        const view = new DataView(mem.buffer);\n") }
     vec_push_str(mut out, "        const ptr = view.getUint32(iovs + i * 8, true);\n")
     vec_push_str(mut out, "        const len = view.getUint32(iovs + i * 8 + 4, true);\n")
     vec_push_str(mut out, "        if (len > 0) {\n")
@@ -45,7 +149,8 @@ pub fn emit_esm(mut p: Program) -> str {
     vec_push_str(mut out, "        }\n")
     vec_push_str(mut out, "        written += len;\n")
     vec_push_str(mut out, "      }\n")
-    vec_push_str(mut out, "      view.setUint32(nwritten, written, true);\n")
+    let writer = if bridge { "new DataView(mem.buffer)" } else { "view" }
+    vec_push_str(mut out, "      " + writer + ".setUint32(nwritten, written, true);\n")
     vec_push_str(mut out, "      return 0;\n")
     vec_push_str(mut out, "    },\n")
     vec_push_str(mut out, "    proc_exit(code) {\n")
@@ -53,16 +158,39 @@ pub fn emit_esm(mut p: Program) -> str {
     vec_push_str(mut out, "      throw new RaynExitError(code);\n")
     vec_push_str(mut out, "    },\n")
     vec_push_str(mut out, "  };\n")
-    vec_push_str(mut out, "  return {\n")
-    vec_push_str(mut out, "    ...userImports,\n")
-    vec_push_str(mut out, "    wasi_snapshot_preview1: {\n")
-    vec_push_str(mut out, "      ...defaultWasi,\n")
-    vec_push_str(mut out, "      ...(userImports.wasi_snapshot_preview1 || {}),\n")
-    vec_push_str(mut out, "    },\n")
-    vec_push_str(mut out, "  };\n")
+    if bridge {
+        // Save the original thrown value per instance. On write failure Wasm
+        // first unwinds owned values, then calls proc_exit at the boundary.
+        vec_push_str(mut out, "  const wasi = { ...defaultWasi, ...userImports.wasi_snapshot_preview1 };\n" +
+            "  let pendingWrite;\n" +
+            "  return { ...userImports, wasi_snapshot_preview1: {\n" +
+            "    ...wasi,\n" +
+            "    fd_write(fd, iovs, len, out) {\n" +
+            "      try { return wasi.fd_write(fd, iovs, len, out); }\n" +
+            "      catch (error) { pendingWrite = { error }; return 1; }\n" +
+            "    },\n" +
+            "    proc_exit(code) {\n" +
+            "      if (pendingWrite) {\n" +
+            "        const { error } = pendingWrite;\n" +
+            "        pendingWrite = undefined;\n" +
+            "        throw error;\n" +
+            "      }\n" +
+            "      return wasi.proc_exit(code);\n" +
+            "    },\n  } };\n")
+    } else {
+        vec_push_str(mut out, "  return {\n")
+        vec_push_str(mut out, "    ...userImports,\n")
+        vec_push_str(mut out, "    wasi_snapshot_preview1: {\n")
+        vec_push_str(mut out, "      ...defaultWasi,\n")
+        vec_push_str(mut out, "      ...(userImports.wasi_snapshot_preview1 || {}),\n")
+        vec_push_str(mut out, "    },\n")
+        vec_push_str(mut out, "  };\n")
+    }
     vec_push_str(mut out, "}\n\n")
 
     vec_push_str(mut out, "function wrapExports(__raw) {\n")
+    var types = wasm_export_struct_types(mut p)
+    if bridge { codecs(mut p, mut types, mut out) }
     vec_push_str(mut out, "  return {\n")
     if p.entry >= 0 {
         vec_push_str(mut out, "    _start: () => { __raw._start(); },\n")
@@ -70,39 +198,74 @@ pub fn emit_esm(mut p: Program) -> str {
     for i in 0..p.wasm_exports.len() {
         let f = p.nodes[p.wasm_exports[i]]
         let reserved = is_ts_reserved(f.s)
-        let key = if reserved { "\"" + f.s + "\"" } else { f.s }
+        let key = if bridge && f.s == "__proto__" { "[\"__proto__\"]" } else if reserved { "\"" + f.s + "\"" } else { f.s }
         let callee = if reserved { "__raw[\"" + f.s + "\"]" } else { "__raw." + f.s }
         var used = Vec[str].new()
         used.push("__raw")
+        if bridge { reserve_codecs(mut p, mut types, mut used) }
         var params = Vec[u8].new()
         var args = Vec[u8].new()
-        var param = f.list
-        var first = true
-        while param >= 0 {
-            if !first {
-                vec_push_str(mut params, ", ")
-                vec_push_str(mut args, ", ")
+        var setup = Vec[u8].new()
+        var alloc = Vec[u8].new()
+        var cleanup = Vec[u8].new()
+        let sret = is_wasm_nonscalar_ty(mut p, f.ty)
+        var result = ""
+        if sret {
+            result = safe_ts_param("__r", mut used)
+            vec_push_str(mut args, result)
+            vec_push_str(mut setup, "      let " + result + " = 0;\n")
+            if p.nodes[f.ty].size > 0 {
+                vec_push_str(mut alloc, "        " + result + " = __raw.__rayn_wasm_alloc(" + i64_to_str(p.nodes[f.ty].size) + ") >>> 0;\n")
+                vec_push_str(mut cleanup, release(result))
             }
-            first = false
+        }
+        var param = f.list
+        var k = 0
+        while param >= 0 {
+            if k > 0 { vec_push_str(mut params, ", ") }
+            if args.len() > 0 { vec_push_str(mut args, ", ") }
             let pn = p.nodes[param]
             let pname = safe_ts_param(pn.s, mut used)
             vec_push_str(mut params, pname)
-            if pn.ty == p.boolean {
+            if is_wasm_nonscalar_ty(mut p, pn.ty) {
+                let ptr = safe_ts_param("__p" + i64_to_str(k), mut used)
+                vec_push_str(mut setup, "      let " + ptr + " = 0;\n")
+                // Snapshot all aliased inputs before even the result slot can grow memory.
+                if is_wasm_bytes_vec_ty(mut p, pn.ty) {
+                    vec_push_str(mut setup, "      " + pname + " = __inputBytes(" + pname + ");\n")
+                }
+                let encode = "__alloc" + codec(mut p, pn.ty) + "(" + pname + ");\n"
+                if pn.ty == p.string || is_wasm_bytes_vec_ty(mut p, pn.ty) {
+                    let len = safe_ts_param("__l" + i64_to_str(k), mut used)
+                    vec_push_str(mut setup, "      let " + len + ";\n")
+                    vec_push_str(mut alloc, "        [" + ptr + ", " + len + "] = " + encode)
+                    vec_push_str(mut args, ptr + ", " + len)
+                } else {
+                    vec_push_str(mut alloc, "        " + ptr + " = " + encode)
+                    vec_push_str(mut args, ptr)
+                }
+                vec_push_str(mut cleanup, release(ptr))
+            } else if pn.ty == p.boolean {
                 vec_push_str(mut args, pname + " ? 1 : 0")
             } else {
                 vec_push_str(mut args, pname)
             }
+            k += 1
             param = pn.next
         }
-        let params_s = str_from_bytes(params)
-        let args_s = str_from_bytes(args)
-        vec_push_str(mut out, "    " + key + ": (" + params_s + ") => ")
-        if f.ty == p.boolean {
-            vec_push_str(mut out, callee + "(" + args_s + ") !== 0,\n")
-        } else if f.ty == p.integer || f.ty == p.float64 || f.ty == p.byte {
-            vec_push_str(mut out, callee + "(" + args_s + "),\n")
+        let call = callee + "(" + str_from_bytes(args) + ")"
+        let cast = if f.ty == p.boolean { " !== 0" } else { "" }
+        vec_push_str(mut out, "    " + key + ": (" + str_from_bytes(params) + ") => ")
+        if setup.len() > 0 {
+            vec_push_str(mut out, "{\n" + str_from_bytes(setup) + "      try {\n" + str_from_bytes(alloc))
+            let prefix = if sret || f.ty == p.unit { "" } else { "return " }
+            vec_push_str(mut out, "        " + prefix + call + cast + ";\n")
+            if sret { vec_push_str(mut out, "        return __read" + codec(mut p, f.ty) + "(" + result + ");\n") }
+            vec_push_str(mut out, "      } finally {\n" + str_from_bytes(cleanup) + "      }\n    },\n")
+        } else if f.ty == p.unit {
+            vec_push_str(mut out, "{ " + call + "; },\n")
         } else {
-            vec_push_str(mut out, "{ " + callee + "(" + args_s + "); },\n")
+            vec_push_str(mut out, call + cast + ",\n")
         }
     }
     vec_push_str(mut out, "  };\n")

@@ -1,6 +1,7 @@
 use lexer.{digit, oneof}
 use diag.{SuggestedEdit, RelatedSpan, diagnostic, edit_distance}
-use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence}
+use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence, is_wasm_scalar_ty, is_wasm_nonscalar_ty, wasm_struct_issue, wasm_export_struct_types}
+use dts.{is_ts_reserved}
 use comptime.{eval_comptime_program}
 
 struct FieldBind { name: str, field: i64, owner: i64, index: i64, locals_mark: i64 }
@@ -454,6 +455,9 @@ fn instantiate_type(mut p: Program, mut m: Mono, site: i64, tmpl: i64, mut args:
     p.nodes[inst].s = name + "]"
     p.nodes[inst].ir = "%t" + i64_to_str(inst)
     p.nodes[inst].owner = tmpl
+    if p.wasm && p.wasm_export_pub && p.nodes[tmpl].k == .Struct {
+        wasm_invalid_struct(mut p, mut m, inst, site, "generic struct")
+    }
     m.type_insts.push(TypeInst { template: tmpl, args: args, node: inst })
     if p.test_affected || p.cmd == "lint" { p.type_origins.push(TypeOrigin { inst: inst, tmpl: tmpl, args: args }) }
     p.types.push(inst)
@@ -575,6 +579,9 @@ fn layout(mut p: Program, mut m: Mono, t: i64) {
             if n.is_soa && ty.is_must { panic(p.error(part, "soa struct cannot contain must field")) }
             if n.is_soa && ty.copy_fn != "" { panic(p.error(part, "soa struct cannot contain heap-owning field")) }
             if n.is_copy && !is_copy_type(mut p, u) {
+                if p.wasm && p.wasm_export_pub && n.owner < 0 {
+                    wasm_invalid_struct(mut p, mut m, t, -1, "non-scalar field '" + p.nodes[f].s + "'")
+                }
                 panic(p.error(part, "copy struct cannot contain non-copy field '" + p.nodes[f].s + "'"))
             }
             if ty.is_must {
@@ -1820,8 +1827,53 @@ fn declare(mut p: Program, mut mono: Mono) {
     p.entry = f
 }
 
+// Layout rejects str and Vec fields before function signatures are resolved.
+// Prefer the boundary diagnostic only for a directly exported type.
+// Match a generic use by its exact syntax node, never by template name.
+fn wasm_invalid_struct(mut p: Program, mut m: Mono, t: i64, inst_site: i64, reason: str) {
+    var d = p.modules[0].items
+    while d >= 0 {
+        let f = p.nodes[d]
+        if f.k == .Fn && f.visible && f.tparams < 0 {
+            var i = f.list
+            while true {
+                let site = if i < 0 { d } else { i }
+                let x = p.nodes[site].a
+                let matches = if inst_site >= 0 { x == inst_site } else {
+                    x >= 0 && p.nodes[x].k == .Type && p.nodes[x].s == p.nodes[t].s && type_name(mut p, mut m, x) == t
+                }
+                if matches {
+                    let role = if i < 0 { "return" } else { "parameter" }
+                    panic(p.error(site, "wasm export '" + f.s + "' has unsupported " + role + " type '" + p.nodes[t].s +
+                        "': " + reason))
+                }
+                if i < 0 { break }
+                i = p.nodes[i].next
+            }
+        }
+        d = f.next
+    }
+}
+
 fn is_wasm_export_param_ty(mut p: Program, t: i64) -> bool {
-    t == p.integer || t == p.float64 || t == p.byte || t == p.boolean
+    is_wasm_scalar_ty(mut p, t) || is_wasm_nonscalar_ty(mut p, t)
+}
+
+fn wasm_type_detail(mut p: Program, t: i64) -> str {
+    if p.nodes[t].k != .Struct { return "" }
+    ": " + wasm_struct_issue(mut p, t)
+}
+
+fn reserved_wasm_struct(name: str) -> bool {
+    is_ts_reserved(name) || name == "readonly" || name == "unique" || name == "keyof" || name == "infer" ||
+        name == "string" || name == "number" || name == "bigint" ||
+        name == "boolean" || name == "any" || name == "unknown" || name == "never" ||
+        name == "object" || name == "symbol" || name == "undefined" || name == "Uint8Array" ||
+        name == "ArrayBuffer" || name == "ArrayBufferView" || name == "Response" || name == "URL" ||
+        name == "Promise" || name == "PromiseLike" || name == "WebAssembly" || name == "Error" ||
+        name == "RaynWasmExports" || name == "RaynWasmInstance" || name == "RaynExports" ||
+        name == "RaynWasiOptions" || name == "RaynLoadOptions" || name == "RaynModule" ||
+        name == "RaynExitError" || name == "RaynWasmSource"
 }
 
 fn is_wasm_export_ret_ty(mut p: Program, t: i64) -> bool {
@@ -1848,16 +1900,29 @@ fn collect_wasm_exports(mut p: Program) {
                 if pn.writable { panic(p.error(param, "wasm export '" + n.s + "' parameter '" + pn.s + "' cannot be mut")) }
                 if pn.take { panic(p.error(param, "wasm export '" + n.s + "' parameter '" + pn.s + "' cannot be take")) }
                 if !is_wasm_export_param_ty(mut p, pn.ty) {
-                    panic(p.error(param, "wasm export '" + n.s + "' has unsupported parameter type '" + p.nodes[pn.ty].s + "'"))
+                    panic(p.error(param, "wasm export '" + n.s + "' has unsupported parameter type '" + p.nodes[pn.ty].s + "'" + wasm_type_detail(mut p, pn.ty)))
                 }
                 param = pn.next
             }
             if !is_wasm_export_ret_ty(mut p, n.ty) {
-                panic(p.error(d, "wasm export '" + n.s + "' has unsupported return type '" + p.nodes[n.ty].s + "'"))
+                panic(p.error(d, "wasm export '" + n.s + "' has unsupported return type '" + p.nodes[n.ty].s + "'" + wasm_type_detail(mut p, n.ty)))
             }
             p.wasm_exports.push(d)
         }
         d = n.next
+    }
+    let types = wasm_export_struct_types(mut p)
+    for i in 0..types.len() {
+        let t = types[i]
+        let name = p.nodes[t].s
+        if reserved_wasm_struct(name) {
+            panic(p.error(t, "wasm export struct name '" + name + "' is reserved"))
+        }
+        for j in 0..i {
+            if p.nodes[types[j]].s == name {
+                panic(p.error(t, "wasm export struct name '" + name + "' is ambiguous across modules"))
+            }
+        }
     }
 }
 

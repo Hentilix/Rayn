@@ -165,3 +165,71 @@ pub fn mutable_base(mut p: Program, base: i64) -> bool {
     }
     false
 }
+
+pub fn is_wasm_scalar_ty(mut p: Program, t: i64) -> bool {
+    t == p.integer || t == p.float64 || t == p.byte || t == p.boolean
+}
+
+pub fn is_wasm_bytes_vec_ty(mut p: Program, t: i64) -> bool {
+    t >= 0 && p.nodes[t].k == .Vector && p.nodes[t].a == p.byte
+}
+
+pub fn wasm_struct_issue(mut p: Program, t: i64) -> str {
+    let n = p.nodes[t]
+    if n.tparams >= 0 || n.owner >= 0 { return "generic struct" }
+    if !n.visible { return "struct must be pub" }
+    if n.is_soa { return "soa struct" }
+    if n.is_must { return "must struct" }
+    if !n.is_copy { return "struct must be copy" }
+    var i = n.list
+    while i >= 0 {
+        let f = p.nodes[i]
+        if f.pub_read { return "pub(read) field '" + f.s + "'" }
+        if !f.visible { return "private field '" + f.s + "'" }
+        if !is_wasm_scalar_ty(mut p, f.ty) { return "non-scalar field '" + f.s + "'" }
+        i = f.next
+    }
+    if n.copy_fn != "" { return "heap-owning struct" }
+    ""
+}
+
+pub fn is_wasm_copy_struct_ty(mut p: Program, t: i64) -> bool {
+    t >= 0 && p.nodes[t].k == .Struct && wasm_struct_issue(mut p, t) == ""
+}
+
+pub fn is_wasm_nonscalar_ty(mut p: Program, t: i64) -> bool {
+    t == p.string || is_wasm_bytes_vec_ty(mut p, t) || is_wasm_copy_struct_ty(mut p, t)
+}
+
+pub fn has_wasm_nonscalar_exports(mut p: Program) -> bool {
+    for f in p.wasm_exports {
+        if is_wasm_nonscalar_ty(mut p, p.nodes[f].ty) { return true }
+        var i = p.nodes[f].list
+        while i >= 0 {
+            if is_wasm_nonscalar_ty(mut p, p.nodes[i].ty) { return true }
+            i = p.nodes[i].next
+        }
+    }
+    false
+}
+
+fn add_wasm_struct(mut p: Program, mut types: Vec[i64], t: i64) {
+    if !is_wasm_copy_struct_ty(mut p, t) { return }
+    for seen in types {
+        if seen == t { return }
+    }
+    types.push(t)
+}
+
+pub fn wasm_export_struct_types(mut p: Program) -> Vec[i64] {
+    var types = Vec[i64].new()
+    for f in p.wasm_exports {
+        var i = p.nodes[f].list
+        while i >= 0 {
+            add_wasm_struct(mut p, mut types, p.nodes[i].ty)
+            i = p.nodes[i].next
+        }
+        add_wasm_struct(mut p, mut types, p.nodes[f].ty)
+    }
+    types
+}

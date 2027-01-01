@@ -208,7 +208,7 @@ pub fn classify_code(stage: i64, msg: str) -> str {
 
 pub fn hint_for(code: str, msg: str) -> str {
     if msg == "throwing call requires ?" { return "Append ? to propagate the error." }
-    if starts(msg, "wasm export ") { return "Export only non-generic top-level pub functions with scalar types, no effects and no requires." }
+    if starts(msg, "wasm export ") { return "Export only non-generic top-level pub functions with scalars, str, Vec[u8] or pub copy structs with public scalar fields, no effects and no requires." }
     match code {
         "E0001" => "Check the command, input path and option combinations.",
         "E0002" => "Check the path and RAYN_STD_PATH for standard imports.",
