@@ -155,10 +155,12 @@ struct ABI {
 }
 
 struct Binding { sym: i64, place: i64 }
+struct UseCleanup { sym: i64, close_fn: i64, depth: i64, old_unwind: i64 }
 struct Lower {
     abi: ABI, bindings: Vec[Binding], frame: i64, obj: i64, ev: i64, pc: i64,
     cases: i64, b: i64, stop: i64, advance: i64, unwind: i64,
-    heap: bool, result: i64, output: i64, runner: i64, reply: i64
+    heap: bool, result: i64, output: i64, runner: i64, reply: i64,
+    use_cleanups: Vec[UseCleanup], use_depth: i64, loop_use_mark: i64
 }
 
 fn valued(mut p: Program, t: i64) -> bool { t != p.unit && t != p.never }
@@ -208,6 +210,35 @@ impl Lower {
     }
     fn signal(mut self, mut p: Program, f: i64) -> i64 {
         dot(mut p, load(mut p, dot(mut p, self.ev, self.abi.root), self.abi.ev), f)
+    }
+    fn emit_use_close(mut self, mut p: Program, c: UseCleanup, propagate: bool) {
+        let f = p.nodes[c.close_fn]
+        let call_node = call(mut p, c.close_fn)
+        let formal = f.list
+        let place = p.nodes[formal].writable || p.nodes[formal].by_ptr
+        let slot = self.find(c.sym)
+        let recv_id = p.nodes.len()
+        p.nodes.push(p.nodes[slot])
+        p.nodes[recv_id].move_val = !place
+        p.nodes[call_node].b = recv_id
+        if f.eff_kind != 0 { arg(mut p, call_node, self.ev) }
+        if (f.eff_kind & 4) != 0 {
+            self.child_call(mut p, call_node)
+        } else {
+            self.snapshot(mut p, call_node)
+            if propagate && (f.eff_kind & 1) != 0 { self.check_abort(mut p) }
+        }
+    }
+    fn emit_use_unwind_from(mut self, mut p: Program, mark: i64) {
+        let saved_unwind = self.unwind
+        var i = self.use_cleanups.len()
+        while i > mark {
+            i -= 1
+            let c = self.use_cleanups[i]
+            self.unwind = c.old_unwind
+            self.emit_use_close(mut p, c, true)
+        }
+        self.unwind = saved_unwind
     }
     fn exit(mut self, mut p: Program, v: i64) {
         // A bottom-typed tail (e.g. sim containing return) has no value edge.
@@ -308,19 +339,27 @@ impl Lower {
                 return self.snapshot(mut p, node(mut p, .Borrow, n.ty, v, -1))
             }
             .Block => {
+                self.use_depth += 1
                 var v = -1
+                var diverged = false
                 var i = n.list
                 while i >= 0 {
                     let next = p.nodes[i].next
                     v = self.expr(mut p, i)
-                    if p.nodes[i].ty == p.never { break }
+                    if p.nodes[i].ty == p.never { diverged = true; break }
                     i = next
                 }
+                while self.use_cleanups.len() > 0 && self.use_cleanups[self.use_cleanups.len() - 1].depth == self.use_depth {
+                    let c = self.use_cleanups.pop()
+                    self.unwind = c.old_unwind
+                    if !diverged { self.emit_use_close(mut p, c, true) }
+                }
+                self.use_depth -= 1
                 // The result is already a snapshot, independent of this scope.
                 i = n.list
                 while i >= 0 {
                     let item = p.nodes[i]
-                    if item.k == .Let && p.nodes[item.ty].copy_fn != "" {
+                    if item.k == .Let && !item.is_use && p.nodes[item.ty].copy_fn != "" {
                         self.put(mut p, self.find(i), zero(mut p, item.ty))
                     }
                     if item.ty == p.never { break }
@@ -330,9 +369,29 @@ impl Lower {
             }
             .Let => {
                 let v = self.expr(mut p, n.a)
+                if v < 0 { return -1 }
                 let dest = self.slot(mut p, n.ty)
                 self.put(mut p, dest, v)
                 self.bind(x, dest)
+                if n.is_use {
+                    let old_unwind = self.unwind
+                    let pad = self.label(mut p)
+                    let cur_b = self.b
+                    self.b = pad
+                    let c = UseCleanup { sym: x, close_fn: n.close_fn, depth: self.use_depth, old_unwind: old_unwind }
+                    if (p.nodes[n.close_fn].eff_kind & 1) != 0 {
+                        let saved_abort = self.snapshot(mut p, self.signal(mut p, self.abi.abort))
+                        self.put(mut p, self.signal(mut p, self.abi.abort), zero(mut p, p.raw_ptr))
+                        self.emit_use_close(mut p, c, false)
+                        self.put(mut p, self.signal(mut p, self.abi.abort), saved_abort)
+                    } else {
+                        self.emit_use_close(mut p, c, false)
+                    }
+                    self.jump(mut p, old_unwind)
+                    self.b = cur_b
+                    self.unwind = pad
+                    self.use_cleanups.push(c)
+                }
             }
             .Assign => {
                 let dest = self.path(mut p, n.a)
@@ -442,10 +501,17 @@ impl Lower {
             }
             .Return => {
                 let v = if n.a < 0 { -1 } else { self.expr(mut p, n.a) }
+                if n.a < 0 || v >= 0 { self.emit_use_unwind_from(mut p, 0) }
                 self.exit(mut p, v)
             }
-            .Break => self.jump(mut p, self.stop)
-            .Continue => self.jump(mut p, self.advance)
+            .Break => {
+                self.emit_use_unwind_from(mut p, self.loop_use_mark)
+                self.jump(mut p, self.stop)
+            }
+            .Continue => {
+                self.emit_use_unwind_from(mut p, self.loop_use_mark)
+                self.jump(mut p, self.advance)
+            }
             .While => self.loop(mut p, x)
             .For => self.loop(mut p, x)
             .Try => return self.expr(mut p, n.a)
@@ -512,7 +578,10 @@ impl Lower {
         self.b = body
         self.stop = done
         self.advance = step
+        let saved_loop_mark = self.loop_use_mark
+        self.loop_use_mark = self.use_cleanups.len()
         self.expr(mut p, n.c)
+        self.loop_use_mark = saved_loop_mark
         self.jump(mut p, step)
         self.stop = stop
         self.advance = advance
@@ -582,6 +651,7 @@ impl Lower {
         if f.k == .Fn && (f.eff_kind & 4) != 0 { return self.child_call(mut p, c) }
         if f.k == .Fn && f.eff_kind != 0 { arg(mut p, c, self.ev) }
         if tail {
+            self.emit_use_unwind_from(mut p, 0)
             append(mut p, self.b, node(mut p, .Become, p.never, c, -1))
             return -1
         }
@@ -941,7 +1011,8 @@ impl Lower {
 fn context(abi: ABI) -> Lower {
     Lower { abi: abi, bindings: Vec.new(), frame: -1, obj: -1, ev: -1, pc: -1,
         cases: -1, b: -1, stop: -1, advance: -1, unwind: -1,
-        heap: false, result: -1, output: -1, runner: -1, reply: -1 }
+        heap: false, result: -1, output: -1, runner: -1, reply: -1,
+        use_cleanups: Vec.new(), use_depth: 0, loop_use_mark: 0 }
 }
 fn sim_arms(mut p: Program, x: i64, e: i64) {
     var op = p.nodes[e].list

@@ -503,6 +503,27 @@ fn resolve(mut p: Program, mut m: Mono, ref: i64) -> i64 {
 
 fn round_up(n: i64, align: i64) -> i64 { (n + align - 1) / align * align }
 
+fn is_copy_type(mut p: Program, u: i64) -> bool {
+    if u == p.integer || u == p.float64 || u == p.byte || u == p.boolean { return true }
+    let ty = p.nodes[u]
+    if ty.k == .Simd { return true }
+    if ty.k == .Struct { return ty.is_copy && !ty.is_must && ty.copy_fn == "" }
+    if ty.k == .Enum {
+        if ty.is_must || ty.copy_fn != "" { return false }
+        var v = ty.list
+        while v >= 0 {
+            var part = p.nodes[v].list
+            while part >= 0 {
+                if !is_copy_type(mut p, p.nodes[part].ty) { return false }
+                part = p.nodes[part].next
+            }
+            v = p.nodes[v].next
+        }
+        return true
+    }
+    false
+}
+
 fn layout(mut p: Program, mut m: Mono, t: i64) {
     if !aggregate(mut p, t) || p.nodes[t].state == 2 { return }
     let n = p.nodes[t]
@@ -538,6 +559,9 @@ fn layout(mut p: Program, mut m: Mono, t: i64) {
             if ty.k == .Ref { panic(p.error(part, "cannot store ref in struct or enum")) }
             if n.is_soa && ty.is_must { panic(p.error(part, "soa struct cannot contain must field")) }
             if n.is_soa && ty.copy_fn != "" { panic(p.error(part, "soa struct cannot contain heap-owning field")) }
+            if n.is_copy && !is_copy_type(mut p, u) {
+                panic(p.error(part, "copy struct cannot contain non-copy field '" + p.nodes[f].s + "'"))
+            }
             if ty.is_must {
                 if record && n.owner < 0 && !n.is_must { panic(p.error(part, "must field requires must struct")) }
                 p.nodes[t].is_must = true
@@ -560,6 +584,9 @@ fn layout(mut p: Program, mut m: Mono, t: i64) {
     p.nodes[t].align = align
     p.nodes[t].size = round_up(size, align)
     if !record { p.nodes[t].size += 8 }
+    if n.is_copy && p.nodes[t].size > 64 {
+        panic(p.error(t, "copy struct exceeds 64 bytes (got " + i64_to_str(p.nodes[t].size) + ")"))
+    }
     p.nodes[t].state = 2
     leave(mut m, mark)
 }
@@ -2104,6 +2131,21 @@ fn suggest_arg_kw(mut p: Program, arg_id: i64, kw: str, present: bool, msg: str)
 }
 
 fn writable(mut p: Program, x: i64) {
+    var cur = x
+    while cur >= 0 {
+        let cn = p.nodes[cur]
+        if cn.k == .Dot && cn.sym >= 0 && p.nodes[cn.sym].k == .Field {
+            let fld = p.nodes[cn.sym]
+            if fld.pub_read && fld.file != cn.file {
+                panic(p.error(cur, "cannot mutate pub(read) field '" + fld.s + "'"))
+            }
+            cur = cn.a
+        } else if cn.k == .Index || cn.k == .Deref {
+            cur = cn.a
+        } else {
+            break
+        }
+    }
     let base = p.nodes[x].base
     if base >= 0 && p.nodes[base].k == .Param && p.nodes[base].list >= 0 {
         var i = x
@@ -3461,6 +3503,9 @@ impl Checker {
                 while arg >= 0 {
                     distinct(mut p, n.list, arg)
                     let f = visible(mut p, arg, lookup(mut p, p.nodes[t].list, p.nodes[arg].s))
+                    if p.nodes[f].pub_read && p.nodes[f].file != p.nodes[arg].file {
+                        panic(p.error(arg, "cannot initialize pub(read) field '" + p.nodes[f].s + "' outside module"))
+                    }
                     p.nodes[arg].sym = f
                     let value = p.nodes[arg].a
                     if generic { coerce(mut p, value, p.nodes[value].ty, p.nodes[f].ty) }
@@ -3502,6 +3547,38 @@ impl Checker {
             .Let => {
                 let t = self.value(mut p, a, if b < 0 { -1 } else { resolve(mut p, mut self.mono, b) })
                 if t == p.never { panic(p.error(x, "binding has no value")) }
+                if n.is_use {
+                    if p.nodes[t].k != .Struct || !p.nodes[t].is_must {
+                        panic(p.error(x, "use mut requires a must struct"))
+                    }
+                    var fin = method(mut p, t, "close")
+                    if fin < 0 { fin = method(mut p, t, "finish") }
+                    if fin < 0 || p.nodes[fin].k != .Fn || p.nodes[fin].tparams >= 0 {
+                        panic(p.error(x, "use mut requires a 'close(take self)' or 'finish(take self)' method"))
+                    }
+                    if p.nodes[fin].file != p.nodes[x].file && !p.nodes[fin].visible {
+                        panic(p.error(x, "use mut finalizer '" + p.nodes[fin].s + "' is private"))
+                    }
+                    if p.nodes[fin].owner >= 0 && p.nodes[p.nodes[fin].owner].k == .Impl && p.nodes[p.nodes[fin].owner].tparams >= 0 {
+                        fin = self.specialize(mut p, x, fin, t, -1, -1)
+                    }
+                    let fn_node = p.nodes[fin]
+                    let recv = fn_node.list
+                    if recv < 0 || !p.nodes[recv].take || p.nodes[recv].a >= 0 || p.nodes[recv].next >= 0 {
+                        panic(p.error(x, "use mut requires a 'close(take self)' or 'finish(take self)' method"))
+                    }
+                    if fn_node.throws >= 0 {
+                        self.require_effect(mut p, x, fn_node.throws, 1, -1)
+                    }
+                    var eff = fn_node.effs
+                    while eff >= 0 {
+                        let e = p.nodes[eff].sym
+                        self.require_effect(mut p, x, e, p.nodes[e].state, -1)
+                        eff = p.nodes[eff].next
+                    }
+                    p.nodes[x].close_fn = fin
+                    p.nodes[self.current].arms = x
+                }
                 self.bind(mut p, x, t)
                 p.unit
             }
@@ -3636,7 +3713,7 @@ struct Origin { root: i64, field: i64 }
 struct Write { origin: Origin, at: i64 }
 struct Loan { sym: i64, source: Origin, invalid: i64 }
 // MustSlot.state: 0 = moved, 1 = active on all paths, 2 = active on some call sites only.
-struct MustSlot { sym: i64, field: i64, state: i64, depth: i64 }
+struct MustSlot { sym: i64, field: i64, state: i64, depth: i64, auto_close: bool }
 enum Access { Read, Move, Discard, Path, Dest }
 struct Guard {
     node: i64, depth: i64, inflight: i64,
@@ -3682,7 +3759,7 @@ fn project(mut p: Program, sources: Vec[Origin], field: i64) -> Vec[Origin] {
 }
 
 fn consumed(mut p: Program, x: i64, slot: MustSlot) {
-    if slot.state == 0 { return }
+    if slot.state == 0 || slot.auto_close { return }
     if slot.state == 2 { panic(p.error(x, "must consumed inconsistently across branches")) }
     let sym = p.nodes[slot.sym]
     // A leaf take-self method is itself the terminal operation.
@@ -3748,13 +3825,13 @@ impl Flow {
             var field = p.nodes[n.ty].list
             while field >= 0 {
                 if p.nodes[p.nodes[field].ty].is_must {
-                    self.state.slots.push(MustSlot { sym: sym, field: field, state: 1, depth: self.depth })
+                    self.state.slots.push(MustSlot { sym: sym, field: field, state: 1, depth: self.depth, auto_close: false })
                 }
                 field = p.nodes[field].next
             }
         }
         if self.state.slots.len() == start {
-            self.state.slots.push(MustSlot { sym: sym, field: -1, state: 1, depth: self.depth })
+            self.state.slots.push(MustSlot { sym: sym, field: -1, state: 1, depth: self.depth, auto_close: n.is_use })
         }
     }
 
@@ -3781,6 +3858,9 @@ impl Flow {
                 panic(p.error(x, "must fields require take self"))
             }
             if (moving || reset) && i < self.protected { panic(p.error(x, "cannot consume outer must in repeated arm")) }
+            if moving && slot.auto_close {
+                panic(p.error(x, "cannot manually consume 'use mut' binding '" + p.nodes[slot.sym].s + "'"))
+            }
             found = true
             if reset {
                 if slot.state != 0 { panic(p.error(x, "cannot overwrite live must")) }
@@ -3879,7 +3959,7 @@ impl Flow {
         if (flags & 5) != 0 {
             if self.inflight > inflight { panic(p.error(x, "live must argument across abort or ctl")) }
             for slot in self.state.slots {
-                if slot.state != 0 && slot.depth > depth { panic(p.error(x, "live must across abort or ctl")) }
+                if slot.state != 0 && slot.depth > depth && (!slot.auto_close || (flags & 4) != 0) { panic(p.error(x, "live must across abort or ctl")) }
             }
         }
     }
@@ -3930,7 +4010,7 @@ impl Flow {
         if (p.nodes[e].state & 5) != 0 {
             if self.inflight > inflight { panic(p.error(x, "live must argument across abort or ctl")) }
             for slot in self.state.slots {
-                if slot.state != 0 && slot.depth > depth { panic(p.error(x, "live must across abort or ctl")) }
+                if slot.state != 0 && slot.depth > depth && (!slot.auto_close || (p.nodes[e].state & 4) != 0) { panic(p.error(x, "live must across abort or ctl")) }
             }
         }
     }
@@ -4525,6 +4605,7 @@ impl Moves {
         let sym = n.sym
         let decl = p.nodes[sym]
         if sym < self.boundary || self.captured[sym] || n.coerce != 0 || p.nodes[n.ty].copy_fn == "" { return false }
+        if decl.is_use { return false }
         if decl.k != .Let && !(decl.k == .Param && !decl.writable && !decl.by_ptr) { return false }
         if p.nodes[decl.ty].k == .Ref { return false }
         var any_ref_live = false

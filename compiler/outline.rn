@@ -3,7 +3,7 @@ use depgraph.{decl_sig_hash, decl_body_hash}
 use diag.{json_quote, push_json_str}
 
 fn boolean(b: bool) -> str { if b { "true" } else { "false" } }
-fn visibility(n: Node) -> str { if n.visible { "pub " } else { "" } }
+fn visibility(n: Node) -> str { if n.pub_read { "pub(read) " } else if n.visible { "pub " } else { "" } }
 fn mode(n: Node) -> str { if n.writable { "mut " } else if n.take { "take " } else { "" } }
 
 fn lines(n: Node, json: bool) -> str {
@@ -220,7 +220,8 @@ fn member(mut p: Program, d: i64, block: i64, json: bool, hashes: bool) -> str {
     if n.k == .Field {
         let ty = typename(mut p, n.a)
         if json {
-            return "{\"name\":" + json_quote(n.s) + ",\"type\":" + json_quote(ty) + ",\"pub\":" + boolean(n.visible) + "}"
+            let pr = if n.pub_read { ",\"pub_read\":true" } else { "" }
+            return "{\"name\":" + json_quote(n.s) + ",\"type\":" + json_quote(ty) + ",\"pub\":" + boolean(n.visible) + pr + "}"
         }
         return visibility(n) + n.s + ": " + ty
     }
@@ -277,12 +278,12 @@ fn declaration(mut p: Program, d: i64, json: bool, hashes: bool) -> str {
         if n.k == .Impl { s += "\"target\":" + json_quote(target) + ",\"trait\":" + json_quote(iface) }
         else {
             if n.k != .Effect { s += "\"kind\":" + json_quote(kind) + "," }
-            if n.k == .Struct { s += "\"soa\":" + boolean(n.is_soa) + ",\"must\":" + boolean(n.is_must) + "," }
+            if n.k == .Struct { s += "\"soa\":" + boolean(n.is_soa) + ",\"must\":" + boolean(n.is_must) + ",\"copy\":" + boolean(n.is_copy) + "," }
             s += "\"pub\":" + boolean(n.visible) + ",\"name\":" + json_quote(n.s)
         }
         return s + type_params(mut p, n, true) + lines(n, true) + "," + json_quote(key) + ":[" + body + "]" + extra + "}"
     }
-    let prefix = if n.is_soa { "soa " } else if n.is_must { "must " } else { "" }
+    let prefix = if n.is_soa { "soa " } else if n.is_must { "must " } else if n.is_copy { "copy " } else { "" }
     let title = visibility(n) + prefix + kind + " " + (if iface == "" { "" } else { iface + " for " }) + target + type_params(mut p, n, false)
     if n.k == .Impl || n.k == .Trait { return title + " {" + lines(n, false) + extra + body + "\n}" }
     title + " { " + body + " }" + lines(n, false) + extra

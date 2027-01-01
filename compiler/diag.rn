@@ -161,8 +161,10 @@ pub fn classify_code(stage: i64, msg: str) -> str {
         starts(msg, "ambiguous throw arm") || starts(msg, "cannot infer throw arm") ||
         msg == "expected one error binding" || msg == "duplicate handler arm" || starts(msg, "incomplete handler ") ||
         msg == "invalid return arm bindings" || msg == "wrong handler arity" || msg == "return escapes handler" { return "E0503" }
-    if starts(msg, "private member ") { return "E0304" }
+    if starts(msg, "private member ") || starts(msg, "cannot mutate pub(read) field ") ||
+        starts(msg, "cannot initialize pub(read) field ") { return "E0304" }
     if starts(msg, "recursive value type ") || starts(msg, "cannot store ") || starts(msg, "soa struct ") ||
+        starts(msg, "copy struct ") ||
         msg == "must field requires must struct" || msg == "nested ref type" || msg == "trait bound depth limit exceeded" || msg == "generic instantiation depth limit exceeded" { return "E0305" }
     if starts(msg, "comptime step limit exceeded") { return "E0802" }
     if starts(msg, "comptime recursion depth limit exceeded") { return "E0803" }
@@ -185,7 +187,8 @@ pub fn classify_code(stage: i64, msg: str) -> str {
         msg == "duplicate projection field" || msg == "access outside receiver projection" ||
         msg == "whole self outside projection" { return "E0404" }
     if starts(msg, "must ") || starts(msg, "unconsumed must ") || starts(msg, "live must ") ||
-        starts(msg, "discarded must ") || msg == "wildcard discards must payload" || msg == "cannot move borrowed must" ||
+        starts(msg, "discarded must ") || starts(msg, "use mut ") || starts(msg, "cannot manually consume 'use mut' ") ||
+        msg == "wildcard discards must payload" || msg == "cannot move borrowed must" ||
         msg == "cannot consume outer must in repeated arm" || msg == "cannot overwrite live must" ||
         msg == "use of moved must" || msg == "cannot take ref" || msg == "unexpected take argument" ||
         msg == "expected take argument" { return "E0405" }

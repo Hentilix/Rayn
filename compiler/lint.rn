@@ -84,9 +84,9 @@ fn find_or_add_local(mut ctx: LintCtx, n: Node) -> i64 {
         line: n.line,
         col: n.col,
         name: n.s,
-        writable: n.writable,
-        read: false,
-        written: false
+        writable: n.writable && !n.is_use,
+        read: n.is_use,
+        written: n.is_use
     })
     ctx.locals.len() - 1
 }

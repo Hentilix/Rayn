@@ -544,6 +544,18 @@ impl Parser {
             return x
         }
         let kw = self.tokens[self.pos]
+        if s == "use" && self.tokens[self.pos + 1].s == "mut" {
+            self.pos += 2
+            let x = self.name(mut p, .Let)
+            p.nodes[x].start_byte = kw.start
+            p.nodes[x].end_byte = kw.end
+            p.nodes[x].writable = true
+            p.nodes[x].is_use = true
+            if self.eat(":") { p.nodes[x].b = self.typename(mut p) }
+            self.need("=")
+            p.nodes[x].a = self.expr(mut p, 1, false)
+            return x
+        }
         if self.eat("let") || self.eat("var") {
             let x = self.name(mut p, .Let)
             p.nodes[x].start_byte = kw.start
@@ -748,14 +760,35 @@ impl Parser {
         }
         x
     }
+    fn parse_pub(mut self) -> i64 {
+        if !self.eat("pub") { return 0 }
+        if self.eat("(") {
+            if !self.eat("read") { self.fail("expected 'read' in pub(read)") }
+            self.need(")")
+            return 2
+        }
+        1
+    }
     fn declaration(mut self, mut p: Program) -> i64 {
-        let visible = self.eat("pub")
+        let vis = self.parse_pub()
+        if vis == 2 { self.fail("pub(read) is only allowed on struct fields") }
+        let visible = vis == 1
         if (self.at("must") && self.tokens[self.pos + 1].s == "soa") ||
             (self.at("soa") && self.tokens[self.pos + 1].s == "must") { self.fail("soa struct cannot be must") }
+        if (self.at("copy") && self.tokens[self.pos + 1].s == "must") ||
+            (self.at("must") && self.tokens[self.pos + 1].s == "copy") { self.fail("copy struct cannot be must") }
+        if (self.at("copy") && self.tokens[self.pos + 1].s == "soa") ||
+            (self.at("soa") && self.tokens[self.pos + 1].s == "copy") { self.fail("copy struct cannot be soa") }
+        if self.at("copy") && (self.tokens[self.pos + 1].s == "enum" || self.tokens[self.pos + 1].s == "fn" ||
+            self.tokens[self.pos + 1].s == "trait" || self.tokens[self.pos + 1].s == "effect") {
+            self.fail("copy modifier applies only to struct")
+        }
         let columnar = self.at("soa") && self.tokens[self.pos + 1].s == "struct"
         if columnar { self.pos += 1 }
         let required = self.at("must") && self.tokens[self.pos + 1].s == "struct"
         if required { self.pos += 1 }
+        let copied = self.at("copy") && self.tokens[self.pos + 1].s == "struct"
+        if copied { self.pos += 1 }
         var x = -1
         if self.at("fn") { x = self.function(mut p, false, true) }
         else if self.at("test") {
@@ -819,14 +852,21 @@ impl Parser {
             if self.at("[") { self.type_params(mut p, x) }
             p.nodes[x].is_must = required
             p.nodes[x].is_soa = columnar
+            p.nodes[x].is_copy = copied
             p.types.push(x)
             self.need("{")
             self.lines()
             var tail = -1
             while !self.eat("}") {
-                let public = record && self.eat("pub")
+                var fvis = 0
+                if record { fvis = self.parse_pub() }
+                else if self.at("pub") && self.tokens[self.pos + 1].s == "(" {
+                    let _ = self.parse_pub()
+                    self.fail("pub(read) is only allowed on struct fields")
+                }
                 let field = self.name(mut p, if record { .Field } else { .Variant })
-                p.nodes[field].visible = public
+                p.nodes[field].visible = fvis > 0
+                p.nodes[field].pub_read = fvis == 2
                 if record {
                     self.need(":")
                     p.nodes[field].a = self.typename(mut p)
@@ -861,7 +901,14 @@ impl Parser {
             self.lines()
             var tail = -1
             while !self.eat("}") {
-                let public = p.nodes[x].b < 0 && self.eat("pub")
+                var mvis = 0
+                if p.nodes[x].b < 0 { mvis = self.parse_pub() }
+                else if self.at("pub") && self.tokens[self.pos + 1].s == "(" {
+                    let _ = self.parse_pub()
+                    self.fail("pub(read) is only allowed on struct fields")
+                }
+                if mvis == 2 { self.fail("pub(read) is only allowed on struct fields") }
+                let public = mvis == 1
                 let f = self.function(mut p, true, true)
                 p.nodes[f].visible = public
                 append(mut p, x, mut tail, f)
