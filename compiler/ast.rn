@@ -152,6 +152,47 @@ pub fn fresh_value(mut p: Program, n: Node) -> bool {
         (n.k == .Dot && p.nodes[n.sym].k == .Variant)
 }
 
+pub fn is_safe_assume_expr(mut p: Program, x: i64) -> bool {
+    if x < 0 { return false }
+    let n = p.nodes[x]
+    // Even a short-circuited operand must be safe to evaluate on its own.
+    if n.overflow_mode == 2 && (n.s == "+" || n.s == "-" || n.s == "*") {
+        if n.ty == p.integer && (n.proof & 8) == 0 { return false }
+        if n.ty == p.byte && (n.proof & 16) == 0 { return false }
+    }
+    match n.k {
+        .Literal => true
+        .Comptime => true
+        .Name => true
+        .Dot => {
+            if n.sym < 0 { return false }
+            let k = p.nodes[n.sym].k
+            (k == .Field || k == .SoaCol) && is_safe_assume_expr(mut p, n.a)
+        }
+        .Unary => (n.s == "!" || n.s == "-" || n.s == "~") && is_safe_assume_expr(mut p, n.a)
+        .Binary => {
+            if n.s == "/" || n.s == "%" || n.s == "<<" || n.s == ">>" { return false }
+            if n.a < 0 || n.b < 0 { return false }
+            if p.nodes[n.a].ty == p.string || p.nodes[n.b].ty == p.string { return false }
+            is_safe_assume_expr(mut p, n.a) && is_safe_assume_expr(mut p, n.b)
+        }
+        .Call => {
+            if n.sym < 0 { return false }
+            let f = p.nodes[n.sym]
+            if f.k != .Builtin { return false }
+            if f.s != "len" && f.s != "from" && !(f.s == "truncate" && f.owner == p.byte) { return false }
+            if n.b >= 0 && !is_safe_assume_expr(mut p, n.b) { return false }
+            var i = n.list
+            while i >= 0 {
+                if !is_safe_assume_expr(mut p, p.nodes[i].a) { return false }
+                i = p.nodes[i].next
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 pub fn mutable_base(mut p: Program, base: i64) -> bool {
     if base < 0 { return true }
     let n = p.nodes[base]

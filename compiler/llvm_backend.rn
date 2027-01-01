@@ -1,4 +1,4 @@
-use ast.{Program, Node, NodeKind, precedence, fresh_value, mutable_base, has_wasm_nonscalar_exports, is_wasm_bytes_vec_ty, is_wasm_nonscalar_ty}
+use ast.{Program, Node, NodeKind, precedence, fresh_value, is_safe_assume_expr, mutable_base, has_wasm_nonscalar_exports, is_wasm_bytes_vec_ty, is_wasm_nonscalar_ty}
 
 struct DropSlot { ty: i64, ptr: str }
 
@@ -6,52 +6,26 @@ fn needs_drop(mut p: Program, t: i64) -> bool {
     p.nodes[t].copy_fn != "" || p.nodes[t].has_drop
 }
 
-fn is_safe_assume_expr(mut p: Program, x: i64) -> bool {
+// A by-value owner may have been destroyed by the callee. Walk only
+// expressions that have already passed is_safe_assume_expr.
+fn reads_consumed_param(mut p: Program, x: i64, result: i64) -> bool {
     if x < 0 { return false }
     let n = p.nodes[x]
-    match n.k {
-        .Literal => true
-        .Comptime => true
-        .Name => true
-        .Dot => {
-            if n.sym < 0 { return false }
-            let k = p.nodes[n.sym].k
-            (k == .Field || k == .SoaCol) && is_safe_assume_expr(mut p, n.a)
-        }
-        .Unary => (n.s == "!" || n.s == "-" || n.s == "~") && is_safe_assume_expr(mut p, n.a)
-        .Binary => {
-            if n.s == "/" || n.s == "%" { return false }
-            if n.a < 0 || n.b < 0 { return false }
-            if p.nodes[n.a].ty == p.string || p.nodes[n.b].ty == p.string { return false }
-            is_safe_assume_expr(mut p, n.a) && is_safe_assume_expr(mut p, n.b)
-        }
-        .Call => {
-            if n.sym < 0 { return false }
-            let f = p.nodes[n.sym]
-            if f.k != .Builtin { return false }
-            if f.s != "len" && f.s != "from" && !(f.s == "truncate" && f.owner == p.byte) { return false }
-            if n.b >= 0 && !is_safe_assume_expr(mut p, n.b) { return false }
-            var i = n.list
-            while i >= 0 {
-                if !is_safe_assume_expr(mut p, p.nodes[i].a) { return false }
-                i = p.nodes[i].next
-            }
-            true
-        }
-        _ => false
+    if n.k == .Name && n.sym != result {
+        let param = p.nodes[n.sym]
+        return param.k == .Param && !param.writable && !param.by_ptr && needs_drop(mut p, param.ty)
     }
-}
-
-fn has_safe_assume(mut p: Program) -> bool {
-    for id in p.functions {
-        let f = p.nodes[id]
-        if f.req >= 0 && (f.eff_kind & 4) == 0 {
-            var c = f.req
-            while c >= 0 {
-                if is_safe_assume_expr(mut p, p.nodes[c].a) { return true }
-                c = p.nodes[c].next
-            }
+    if n.k == .Call {
+        var i = n.list
+        while i >= 0 {
+            if reads_consumed_param(mut p, p.nodes[i].a, result) { return true }
+            i = p.nodes[i].next
         }
+        return reads_consumed_param(mut p, n.b, result)
+    }
+    if n.k == .Dot || n.k == .Unary || n.k == .Binary {
+        if reads_consumed_param(mut p, n.a, result) { return true }
+        if n.k == .Binary { return reads_consumed_param(mut p, n.b, result) }
     }
     false
 }
@@ -78,7 +52,7 @@ fn scan_checked_intrinsics(mut p: Program) {
 }
 
 struct Emitter {
-    drops: Vec[DropSlot], loop_mark: i64, wasm_bridge: bool,
+    drops: Vec[DropSlot], loop_mark: i64, wasm_bridge: bool, used_assume: bool,
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
     wasm_sigs: Vec[Vec[str]],
     serial: i64, terminated: bool, stop: str, step: str, result: str, sret: str
@@ -86,6 +60,18 @@ struct Emitter {
 
 fn param_type(mut p: Program, param: Node) -> str {
     if param.writable || param.by_ptr { "ptr" } else { p.nodes[param.ty].ir }
+}
+
+fn param_attrs(mut p: Program, f: Node, id: i64) -> str {
+    let param = p.nodes[id]
+    if f.s == "" || id == f.base || param.ty == p.raw_ptr { return "" }
+    if param.writable {
+        // A sync or ctl handler can observe a captured mutable argument.
+        if (f.eff_kind & 6) == 0 { return " noalias" }
+    } else if !mutable_base(mut p, id) && (param.by_ptr || p.nodes[param.ty].k == .Ref) {
+        return " readonly"
+    }
+    ""
 }
 
 // Wasm on LLVM 18 rejects tailcc. Under the C convention musttail requires
@@ -1116,11 +1102,48 @@ impl Emitter {
         "poison"
     }
 
+    fn emit_post(mut self, mut p: Program, f: Node, mut vals: Vec[str], dest: str, v: str) {
+        // Contracts share symbols with the function body, including on recursive calls.
+        // These temporary bindings borrow the argument values and never own drops.
+        let result = p.nodes[f.ens].sym
+        var saved = Vec[str].new()
+        var i = f.list
+        while i >= 0 {
+            let param = p.nodes[i]
+            let arg = vals[saved.len()]
+            saved.push(param.addr)
+            p.nodes[i].addr = if param.writable || param.by_ptr { arg } else { self.spill(mut p, param.ty, arg) }
+            i = param.next
+        }
+        if result >= 0 {
+            saved.push(p.nodes[result].addr)
+            p.nodes[result].addr = if dest != "" { dest } else { self.spill(mut p, f.ty, v) }
+        }
+        var c = f.ens
+        while c >= 0 {
+            let x = p.nodes[c].a
+            if is_safe_assume_expr(mut p, x) && !reads_consumed_param(mut p, x, result) {
+                self.emit_assume(mut p, x)
+            }
+            c = p.nodes[c].next
+        }
+        if result >= 0 { p.nodes[result].addr = saved.pop() }
+        i = f.list
+        var k = 0
+        while i >= 0 {
+            p.nodes[i].addr = saved[k]
+            k += 1
+            i = p.nodes[i].next
+        }
+    }
+
     // Snapshot value arguments in order. Resolve mut addresses only after the last argument.
     fn invoke(mut self, mut p: Program, n: Node, tail: bool) -> str {
         let f = p.nodes[n.sym]
         if f.k == .Variant { return self.make_enum(mut p, n) }
         if f.k == .Builtin { return self.intrinsic(mut p, n) }
+        let post = !tail && f.ens >= 0 && (f.eff_kind & 5) == 0
+        var call_vals = Vec[str].new()
         var pending = Vec[i64].new()
         var receiver = ""
         var i = n.list
@@ -1166,6 +1189,7 @@ impl Emitter {
             } else if param.a < 0 { receiver } else { p.nodes[i].ir }
             if args.len() > 0 { vec_push_str(mut args, ", ") }
             vec_push_str(mut args, ty + " " + v)
+            if post { call_vals.push(v) }
             if param.a >= 0 { i = p.nodes[i].next }
             j = param.next
         }
@@ -1197,6 +1221,7 @@ impl Emitter {
                 self.begin(ok)
             }
             if dest != "" { v = self.load(mut p, f.ty, dest) }
+            if post && !self.terminated { self.emit_post(mut p, f, mut call_vals, dest, v) }
         }
         v
     }
@@ -1508,7 +1533,13 @@ impl Emitter {
                 self.close(mut p, mark)
                 if !self.terminated { self.emit("unreachable") }
                 self.begin(pass)
+                if is_safe_assume_expr(mut p, n.a) {
+                    let cond = p.nodes[n.a]
+                    if cond.k == .Binary && cond.s == "&&" { self.emit_assume(mut p, n.a) }
+                    else { self.emit_assume_val(test) }
+                }
             }
+            .Contract => self.emit_assume(mut p, n.a)
             .If => return self.selection(mut p, n)
             .Match => return self.selection(mut p, n)
             .While => self.loop(mut p, x)
@@ -1546,7 +1577,7 @@ impl Emitter {
         vec_push_str(mut self.allocas, "define " + cc + self.result + " " + f.ir + "(")
         var args = Vec[u8].new()
         var slot = 0
-        if self.sret != "" { vec_push_str(mut args, "ptr %sret") }
+        if self.sret != "" { vec_push_str(mut args, "ptr noalias %sret") }
         var i = f.list
         while i >= 0 {
             let param = p.nodes[i]
@@ -1555,7 +1586,7 @@ impl Emitter {
             let ty = param_type(mut p, param)
             if p.wasm { wasm_pad(mut self.wasm_sigs[f.index], mut slot, ty, mut args, "") }
             if args.len() > 0 { vec_push_str(mut args, ", ") }
-            vec_push_str(mut args, ty + " " + r)
+            vec_push_str(mut args, ty + param_attrs(mut p, f, i) + " " + r)
             i = param.next
         }
         if p.wasm { wasm_pad(mut self.wasm_sigs[f.index], mut slot, "", mut args, "") }
@@ -1588,7 +1619,11 @@ impl Emitter {
             return
         }
         let cond = self.generate(mut p, x)
-        if !self.terminated { self.emit("call void @llvm.assume(i1 " + cond + ")") }
+        if !self.terminated { self.emit_assume_val(cond) }
+    }
+    fn emit_assume_val(mut self, cond: str) {
+        self.used_assume = true
+        self.emit("call void @llvm.assume(i1 " + cond + ")")
     }
 
     fn module(mut self, mut p: Program) -> str {
@@ -1667,7 +1702,6 @@ impl Emitter {
         if (byte_ops & 4) != 0 { vec_push_str(mut self.out, "declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\n") }
         if (byte_ops & 8) != 0 { vec_push_str(mut self.out, "declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\n") }
         if (byte_ops & 16) != 0 { vec_push_str(mut self.out, "declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)\n") }
-        if has_safe_assume(mut p) { vec_push_str(mut self.out, "declare void @llvm.assume(i1)\n") }
         for t in p.simds {
             let ty = p.nodes[t]
             let init = if ty.a == p.float64 { "double, " } else { "" }
@@ -1737,6 +1771,7 @@ impl Emitter {
             }
             vec_push_str(mut self.out, "}\n")
         }
+        if self.used_assume { vec_push_str(mut self.out, "declare void @llvm.assume(i1)\n") }
         str_from_bytes(self.out)
     }
 
@@ -1941,7 +1976,7 @@ fn wasm_export_ir_type(mut p: Program, t: i64) -> str {
 }
 
 pub fn irgen(mut p: Program) -> str {
-    var emitter = Emitter { drops: Vec.new(), loop_mark: 0, wasm_bridge: false, wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
+    var emitter = Emitter { drops: Vec.new(), loop_mark: 0, wasm_bridge: false, used_assume: false, wasm_sigs: Vec.new(), out: Vec.new(), allocas: Vec.new(), body: Vec.new(),
         serial: 0, terminated: false, stop: "", step: "", result: "", sret: "" }
     emitter.module(mut p)
 }

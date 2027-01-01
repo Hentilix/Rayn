@@ -4,6 +4,7 @@ use std.option.{Option}
 pub enum MapErr { NotFound }
 
 // SplitMix64. Mask off sign extension after each arithmetic shift.
+@overflow(wrap)
 fn mix(x: i64) -> i64 {
     var z = x + -7046029254386353131
     z = (z ^ ((z >> 30) & 17179869183)) * -4658895280553007687
@@ -11,9 +12,10 @@ fn mix(x: i64) -> i64 {
     z ^ ((z >> 31) & 8589934591)
 }
 
+@overflow(wrap)
 fn hash_str(key: str, seed: i64) -> i64 {
     var h = seed ^ key.len()
-    for i in 0..key.len() { h = mix(h ^ i64.from(key.byte_at(i))) }
+    for i in 0..key.len() { h = (h ^ i64.from(key.byte_at(i))) * 1099511628211 }
     mix(h)
 }
 
@@ -30,7 +32,7 @@ impl StrMap {
     pub fn with_seed(seed: i64) -> StrMap {
         StrMap {
             keys: Vec.new(), vals: Vec.new(), states: Vec.new(),
-            count: 0, cap: 0, seed: seed
+            count: 0, cap: 8, seed: seed
         }
     }
 
@@ -45,12 +47,21 @@ impl StrMap {
     fn slot(self.{keys, states, cap, seed}, key: str) -> i64 {
         let mask = self.cap - 1
         var i = hash_str(key, self.seed) & mask
-        while self.states[i] != b'\0' && self.keys[i] != key { i = (i + 1) & mask }
+        while self.states[i] != b'\0' {
+            if self.keys[i].len() == key.len() && self.keys[i] == key { break }
+            i = (i + 1) & mask
+        }
         i
     }
 
     fn lookup(self.{keys, states, cap, seed}, key: str) -> i64 {
-        if self.cap == 0 { return -1 }
+        // No state vector until the ninth distinct key. Entries are dense.
+        if self.states.len() == 0 {
+            for i in 0..self.keys.len() {
+                if self.keys[i].len() == key.len() && self.keys[i] == key { return i }
+            }
+            return -1
+        }
         let i = self.slot(key)
         if self.states[i] == b'\0' { -1 } else { i }
     }
@@ -78,28 +89,38 @@ impl StrMap {
 
     pub fn keys(self.{keys, states, cap}) -> Vec[str] {
         var out = Vec[str].new()
-        for i in 0..self.cap {
-            if self.states[i] != b'\0' { out.push(self.keys[i]) }
+        for i in 0..self.keys.len() {
+            if self.states.len() == 0 || self.states[i] != b'\0' { out.push(self.keys[i]) }
         }
         out
     }
 
     fn grow(mut self) {
         var next = StrMap.with_seed(self.seed)
-        next.cap = if self.cap == 0 { 16 } else { self.cap * 2 }
+        next.cap = self.cap * 2
         for i in 0..next.cap {
             next.keys.push("")
             next.vals.push(0)
             next.states.push(b'\0')
         }
         for i in 0..self.cap {
-            if self.states[i] != b'\0' { next.set(self.keys[i], self.vals[i]) }
+            if self.states.len() == 0 || self.states[i] != b'\0' { next.set(self.keys[i], self.vals[i]) }
         }
         self = next
     }
 
     pub fn set(mut self, key: str, value: i64) -> bool {
-        if self.count * 10 >= self.cap * 7 { self.grow() }
+        if self.states.len() == 0 {
+            let pos = self.lookup(key)
+            if pos >= 0 { self.vals[pos] = value; return false }
+            if self.count < self.cap {
+                self.keys.push(key)
+                self.vals.push(value)
+                self.count += 1
+                return true
+            }
+            self.grow()
+        } else if self.count * 10 >= self.cap * 7 { self.grow() }
         let i = self.slot(key)
         self.vals[i] = value
         if self.states[i] != b'\0' { return false }
@@ -112,6 +133,13 @@ impl StrMap {
     pub fn remove(mut self, key: str) -> bool {
         var hole = self.lookup(key)
         if hole < 0 { return false }
+        if self.states.len() == 0 {
+            let k = self.keys.pop()
+            let v = self.vals.pop()
+            self.count -= 1
+            if hole < self.count { self.keys[hole] = k; self.vals[hole] = v }
+            return true
+        }
         let mask = self.cap - 1
         var cur = (hole + 1) & mask
         while self.states[cur] != b'\0' {
@@ -130,7 +158,8 @@ impl StrMap {
     }
 
     pub fn clear(mut self) {
-        for i in 0..self.cap { self.states[i] = b'\0' }
+        if self.states.len() == 0 { self.keys.clear(); self.vals.clear() }
+        for i in 0..self.states.len() { self.states[i] = b'\0' }
         self.count = 0
     }
 }

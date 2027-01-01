@@ -1,6 +1,6 @@
 // Typed lowering. All generated names are arena symbols, never looked up in
 // user modules. Only Ptr, Deref, Drop and Zero require additional backend support.
-use ast.{Program, NodeKind, precedence}
+use ast.{Program, NodeKind, precedence, is_safe_assume_expr}
 
 fn node(mut p: Program, k: NodeKind, t: i64, a: i64, b: i64) -> i64 {
     let x = p.add(k, 0, 1, 1, "")
@@ -443,12 +443,17 @@ impl Lower {
                 return self.snapshot(mut p, x)
             }
             .Check => {
+                let safe = is_safe_assume_expr(mut p, n.a)
                 let test = self.expr(mut p, n.a)
                 if test < 0 { return -1 }
                 let pass = self.label(mut p)
                 self.branch(mut p, test, pass)
                 self.expr(mut p, n.b)
                 self.b = pass
+                if safe {
+                    let arg = if p.nodes[test].k == .Dot { dot(mut p, self.obj, p.nodes[test].sym) } else { test }
+                    append(mut p, self.b, node(mut p, .Contract, p.unit, arg, -1))
+                }
             }
             .If => {
                 let test = self.expr(mut p, n.a)

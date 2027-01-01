@@ -1515,7 +1515,7 @@ impl Emitter {
         self.raw(mut p, x, n)
     }
     fn raw(mut self, mut p: Program, x: i64, n: Node) -> i64 {
-        if n.k == .Drop { return 0 }
+        if n.k == .Drop || n.k == .Contract { return 0 }
         let t = n.ty
         if n.k == .Borrow {
             self.address(mut p, n.a)
