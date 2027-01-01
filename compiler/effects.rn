@@ -402,6 +402,7 @@ impl Lower {
                 if old >= 0 {
                     v = binary(mut p, old, n.s.slice(0, 1), v)
                     p.nodes[v].proof = n.proof
+                    p.nodes[v].overflow_mode = n.overflow_mode
                 }
                 self.put(mut p, dest, v)
             }

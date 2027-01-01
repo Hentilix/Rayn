@@ -56,6 +56,27 @@ fn has_safe_assume(mut p: Program) -> bool {
     false
 }
 
+struct MulChecked { prod: str, ov: str, limit: str }
+
+fn scan_checked_intrinsics(mut p: Program) {
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i]
+        if n.overflow_mode != 2 { continue }
+        if n.k != .Binary && n.k != .Assign { continue }
+        if n.a < 0 { continue }
+        let op = if n.k == .Assign { n.s.slice(0, 1) } else { n.s }
+        let t = p.nodes[n.a].ty
+        if t == p.integer && (n.proof & 8) == 0 {
+            if op == "+" { p.nodes[p.integer].state = p.nodes[p.integer].state | 4 }
+            if op == "-" { p.nodes[p.integer].state = p.nodes[p.integer].state | 8 }
+        } else if t == p.byte && (n.proof & 16) == 0 {
+            if op == "+" { p.nodes[p.byte].state = p.nodes[p.byte].state | 4 }
+            if op == "-" { p.nodes[p.byte].state = p.nodes[p.byte].state | 8 }
+            if op == "*" { p.nodes[p.byte].state = p.nodes[p.byte].state | 16 }
+        }
+    }
+}
+
 struct Emitter {
     drops: Vec[DropSlot], loop_mark: i64,
     out: Vec[u8], allocas: Vec[u8], body: Vec[u8],
@@ -562,7 +583,41 @@ impl Emitter {
         self.ins("select " + mask + " " + unordered + ", " + ty + " " + nan + ", " + ty + " " + v)
     }
 
-    fn operation(mut self, mut p: Program, op: str, t: i64, a: str, b: str, proof: i64) -> str {
+    fn smul_i64_checked(mut self, v: str, a: str) -> MulChecked {
+        let v_neg = self.ins("icmp slt i64 " + v + ", 0")
+        let v_abs_neg = self.ins("sub i64 0, " + v)
+        let uv = self.ins("select i1 " + v_neg + ", i64 " + v_abs_neg + ", i64 " + v)
+        let a_neg = self.ins("icmp slt i64 " + a + ", 0")
+        let a_abs_neg = self.ins("sub i64 0, " + a)
+        let ua = self.ins("select i1 " + a_neg + ", i64 " + a_abs_neg + ", i64 " + a)
+        let vh = self.ins("lshr i64 " + uv + ", 32")
+        let vl = self.ins("and i64 " + uv + ", 4294967295")
+        let ah = self.ins("lshr i64 " + ua + ", 32")
+        let al = self.ins("and i64 " + ua + ", 4294967295")
+        let p0 = self.ins("mul nuw i64 " + vl + ", " + al)
+        let p1 = self.ins("mul nuw i64 " + vh + ", " + al)
+        let p2 = self.ins("mul nuw i64 " + vl + ", " + ah)
+        let vh_nz = self.ins("icmp ne i64 " + vh + ", 0")
+        let ah_nz = self.ins("icmp ne i64 " + ah + ", 0")
+        let both_hi = self.ins("and i1 " + vh_nz + ", " + ah_nz)
+        let mid = self.ins("add i64 " + p1 + ", " + p2)
+        let mid_hi = self.ins("lshr i64 " + mid + ", 32")
+        let mid_ov = self.ins("icmp ne i64 " + mid_hi + ", 0")
+        let mid_lo = self.ins("shl i64 " + mid + ", 32")
+        let low_sum = self.ins("add i64 " + p0 + ", " + mid_lo)
+        let carry = self.ins("icmp ult i64 " + low_sum + ", " + p0)
+        let ov1 = self.ins("or i1 " + both_hi + ", " + mid_ov)
+        let ov_hi = self.ins("or i1 " + ov1 + ", " + carry)
+        let xored = self.ins("xor i64 " + v + ", " + a)
+        let sign_neg = self.ins("icmp slt i64 " + xored + ", 0")
+        let limit = self.ins("select i1 " + sign_neg + ", i64 -9223372036854775808, i64 9223372036854775807")
+        let over_lim = self.ins("icmp ugt i64 " + low_sum + ", " + limit)
+        let ov = self.ins("or i1 " + ov_hi + ", " + over_lim)
+        let prod = self.ins("mul i64 " + v + ", " + a)
+        MulChecked { prod: prod, ov: ov, limit: limit }
+    }
+
+    fn operation(mut self, mut p: Program, op: str, t: i64, a: str, b: str, proof: i64, checked: bool) -> str {
         if t == p.string {
             let args = self.strargs(a) + ", " + self.strargs(b)
             if op == "+" {
@@ -615,6 +670,35 @@ impl Emitter {
                     return self.ins("phi i64 [ 0, %" + zero + " ], [ " + rem + ", %" + normal + " ]")
                 }
             }
+        }
+        if checked && t == p.integer && (proof & 8) == 0 && (op == "+" || op == "-" || op == "*") {
+            if op == "+" {
+                let res = self.ins("call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 " + a + ", i64 " + b + ")")
+                let val = self.ins("extractvalue { i64, i1 } " + res + ", 0")
+                let ov = self.ins("extractvalue { i64, i1 } " + res + ", 1")
+                self.guard(self.ins("xor i1 " + ov + ", true"), "integer overflow")
+                return val
+            }
+            if op == "-" {
+                let res = self.ins("call { i64, i1 } @llvm.ssub.with.overflow.i64(i64 " + a + ", i64 " + b + ")")
+                let val = self.ins("extractvalue { i64, i1 } " + res + ", 0")
+                let ov = self.ins("extractvalue { i64, i1 } " + res + ", 1")
+                self.guard(self.ins("xor i1 " + ov + ", true"), "integer overflow")
+                return val
+            }
+            let r = self.smul_i64_checked(a, b)
+            self.guard(self.ins("xor i1 " + r.ov + ", true"), "integer overflow")
+            return r.prod
+        }
+        if checked && t == p.byte && (proof & 16) == 0 && (op == "+" || op == "-" || op == "*") {
+            let intr = if op == "+" { "@llvm.uadd.with.overflow.i8" }
+                else if op == "-" { "@llvm.usub.with.overflow.i8" }
+                else { "@llvm.umul.with.overflow.i8" }
+            let res = self.ins("call { i8, i1 } " + intr + "(i8 " + a + ", i8 " + b + ")")
+            let val = self.ins("extractvalue { i8, i1 } " + res + ", 0")
+            let ov = self.ins("extractvalue { i8, i1 } " + res + ", 1")
+            self.guard(self.ins("xor i1 " + ov + ", true"), "integer overflow")
+            return val
         }
         var flags = ""
         if t == p.integer && (op == "+" || op == "-" || op == "*") {
@@ -889,37 +973,8 @@ impl Emitter {
                 let clamped = self.ins("select i1 " + ov + ", i32 255, i32 " + prod)
                 return self.ins("trunc i32 " + clamped + " to i8")
             }
-            let v_neg = self.ins("icmp slt i64 " + v + ", 0")
-            let v_abs_neg = self.ins("sub i64 0, " + v)
-            let uv = self.ins("select i1 " + v_neg + ", i64 " + v_abs_neg + ", i64 " + v)
-            let a_neg = self.ins("icmp slt i64 " + a + ", 0")
-            let a_abs_neg = self.ins("sub i64 0, " + a)
-            let ua = self.ins("select i1 " + a_neg + ", i64 " + a_abs_neg + ", i64 " + a)
-            let vh = self.ins("lshr i64 " + uv + ", 32")
-            let vl = self.ins("and i64 " + uv + ", 4294967295")
-            let ah = self.ins("lshr i64 " + ua + ", 32")
-            let al = self.ins("and i64 " + ua + ", 4294967295")
-            let p0 = self.ins("mul nuw i64 " + vl + ", " + al)
-            let p1 = self.ins("mul nuw i64 " + vh + ", " + al)
-            let p2 = self.ins("mul nuw i64 " + vl + ", " + ah)
-            let vh_nz = self.ins("icmp ne i64 " + vh + ", 0")
-            let ah_nz = self.ins("icmp ne i64 " + ah + ", 0")
-            let both_hi = self.ins("and i1 " + vh_nz + ", " + ah_nz)
-            let mid = self.ins("add i64 " + p1 + ", " + p2)
-            let mid_hi = self.ins("lshr i64 " + mid + ", 32")
-            let mid_ov = self.ins("icmp ne i64 " + mid_hi + ", 0")
-            let mid_lo = self.ins("shl i64 " + mid + ", 32")
-            let low_sum = self.ins("add i64 " + p0 + ", " + mid_lo)
-            let carry = self.ins("icmp ult i64 " + low_sum + ", " + p0)
-            let ov1 = self.ins("or i1 " + both_hi + ", " + mid_ov)
-            let ov_hi = self.ins("or i1 " + ov1 + ", " + carry)
-            let xored = self.ins("xor i64 " + v + ", " + a)
-            let sign_neg = self.ins("icmp slt i64 " + xored + ", 0")
-            let limit = self.ins("select i1 " + sign_neg + ", i64 -9223372036854775808, i64 9223372036854775807")
-            let over_lim = self.ins("icmp ugt i64 " + low_sum + ", " + limit)
-            let ov = self.ins("or i1 " + ov_hi + ", " + over_lim)
-            let prod = self.ins("mul i64 " + v + ", " + a)
-            return self.ins("select i1 " + ov + ", i64 " + limit + ", i64 " + prod)
+            let r = self.smul_i64_checked(v, a)
+            return self.ins("select i1 " + r.ov + ", i64 " + r.limit + ", i64 " + r.prod)
         }
         if s == "len" { return self.extract("%rn.str", v, 1) }
         if s == "byte_at" { return self.load(mut p, p.byte, self.element(mut p, p.string, v, a, (n.proof & 1) != 0)) }
@@ -1086,7 +1141,7 @@ impl Emitter {
                     let tag = self.extract(ty.ir, v, 0)
                     self.branch(self.ins("icmp eq i64 " + tag + ", " + i64_to_str(p.nodes[arm.sym].index)), hit, next)
                 } else if p.nodes[arm.a].k == .Name { self.jump(hit) }
-                else { self.branch(self.operation(mut p, "==", u, v, self.generate(mut p, arm.a), 0), hit, next) }
+                else { self.branch(self.operation(mut p, "==", u, v, self.generate(mut p, arm.a), 0, false), hit, next) }
                 self.begin(hit)
                 if arm.sym >= 0 && p.nodes[arm.sym].list >= 0 {
                     let payload = self.field(ty.ir, obj, 1)
@@ -1290,6 +1345,9 @@ impl Emitter {
                 return self.load(mut p, t, ptr)
             }
             .Unary => {
+                if n.s == "-" && n.overflow_mode == 2 && p.nodes[n.a].k == .Literal && p.nodes[n.a].s == "9223372036854775808" {
+                    return "-9223372036854775808"
+                }
                 let v = self.generate(mut p, n.a)
                 if self.terminated { return "poison" }
                 if p.floating(t) { return self.ins("fneg " + p.nodes[t].ir + " " + v) }
@@ -1297,7 +1355,17 @@ impl Emitter {
                     if n.s == "-" { return self.ins("sub " + p.nodes[t].ir + " zeroinitializer, " + v) }
                     return self.ins("xor " + p.nodes[t].ir + " " + v + ", " + self.splat(mut p, t, "-1"))
                 }
-                if n.s == "-" { return self.ins("sub " + p.nodes[t].ir + " 0, " + v) }
+                if n.s == "-" {
+                    if n.overflow_mode == 2 && t == p.integer && (n.proof & 8) == 0 {
+                        self.guard(self.ins("icmp ne i64 " + v + ", -9223372036854775808"), "integer overflow")
+                        return self.ins("sub nsw i64 0, " + v)
+                    }
+                    if n.overflow_mode == 2 && t == p.byte && (n.proof & 16) == 0 {
+                        self.guard(self.ins("icmp eq i8 " + v + ", 0"), "integer overflow")
+                        return self.ins("sub i8 0, " + v)
+                    }
+                    return self.ins("sub " + p.nodes[t].ir + " 0, " + v)
+                }
                 return self.ins("xor " + p.nodes[t].ir + " " + v + ", -1")
             }
             .Binary => {
@@ -1306,7 +1374,7 @@ impl Emitter {
                 if n.s == "&&" || n.s == "||" { return self.logic(mut p, n, a) }
                 let b = self.generate(mut p, n.b)
                 if self.terminated { return "poison" }
-                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b, n.proof)
+                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b, n.proof, n.overflow_mode == 2)
             }
             .Assign => {
                 self.indices(mut p, n.a)
@@ -1316,7 +1384,7 @@ impl Emitter {
                 if n.s != "=" { old = self.load(mut p, u, self.address(mut p, n.a)) }
                 var v = self.gen_owned(mut p, n.b)
                 if self.terminated { return "poison" }
-                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof) }
+                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof, n.overflow_mode == 2) }
                 if p.nodes[n.a].k == .Index && !p.place(n.a) { return self.soa_index(mut p, n.a, v) }
                 let ptr = self.address(mut p, n.a)
                 self.drop_at(mut p, u, ptr)
@@ -1476,12 +1544,18 @@ impl Emitter {
         let float_ops = p.nodes[p.float64].state
         if (float_ops & 1) != 0 { vec_push_str(mut self.out, "declare double @llvm.fabs.f64(double)\n") }
         if (float_ops & 2) != 0 { vec_push_str(mut self.out, "declare double @llvm.sqrt.f64(double)\n") }
+        scan_checked_intrinsics(mut p)
         let int_ops = p.nodes[p.integer].state
         if (int_ops & 1) != 0 { vec_push_str(mut self.out, "declare i64 @llvm.sadd.sat.i64(i64, i64)\n") }
         if (int_ops & 2) != 0 { vec_push_str(mut self.out, "declare i64 @llvm.ssub.sat.i64(i64, i64)\n") }
+        if (int_ops & 4) != 0 { vec_push_str(mut self.out, "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\n") }
+        if (int_ops & 8) != 0 { vec_push_str(mut self.out, "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n") }
         let byte_ops = p.nodes[p.byte].state
         if (byte_ops & 1) != 0 { vec_push_str(mut self.out, "declare i8 @llvm.uadd.sat.i8(i8, i8)\n") }
         if (byte_ops & 2) != 0 { vec_push_str(mut self.out, "declare i8 @llvm.usub.sat.i8(i8, i8)\n") }
+        if (byte_ops & 4) != 0 { vec_push_str(mut self.out, "declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)\n") }
+        if (byte_ops & 8) != 0 { vec_push_str(mut self.out, "declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)\n") }
+        if (byte_ops & 16) != 0 { vec_push_str(mut self.out, "declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)\n") }
         if has_safe_assume(mut p) { vec_push_str(mut self.out, "declare void @llvm.assume(i1)\n") }
         for t in p.simds {
             let ty = p.nodes[t]

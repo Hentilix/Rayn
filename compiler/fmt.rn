@@ -70,7 +70,7 @@ fn prefix_position(prev: str) -> bool {
 }
 
 fn needs_space(prev: str, s: str, unary: bool, compact: bool) -> bool {
-    if prev == "(" || prev == "[" || prev == "." || oneof(s, ") ] , ; : ?") { return false }
+    if prev == "(" || prev == "[" || prev == "." || prev == "@" || oneof(s, ") ] , ; : ?") { return false }
     if s == "}" { return prev != "{" && !compact }
     if prev == "{" { return !compact }
     if prev == "-" && s == "-" { return true }

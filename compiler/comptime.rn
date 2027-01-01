@@ -139,12 +139,22 @@ impl Eval {
             if op == "!=" { return v_bool(a.iv != b.iv) }
             panic(p.error(x, "comptime unsupported bool operator '" + op + "'"))
         }
+        let checked = p.nodes[x].overflow_mode == 2
         if a.k == .VByte {
             let x0 = a.iv & 255
             let y0 = b.iv & 255
-            if op == "+" { return v_byte(x0 + y0) }
-            if op == "-" { return v_byte(x0 - y0) }
-            if op == "*" { return v_byte(x0 * y0) }
+            if op == "+" {
+                if checked && x0 + y0 > 255 { panic(p.error(x, "comptime integer overflow")) }
+                return v_byte(x0 + y0)
+            }
+            if op == "-" {
+                if checked && x0 < y0 { panic(p.error(x, "comptime integer overflow")) }
+                return v_byte(x0 - y0)
+            }
+            if op == "*" {
+                if checked && x0 * y0 > 255 { panic(p.error(x, "comptime integer overflow")) }
+                return v_byte(x0 * y0)
+            }
             if op == "/" {
                 if y0 == 0 { panic(p.error(x, "comptime division by zero")) }
                 return v_byte(x0 / y0)
@@ -175,9 +185,31 @@ impl Eval {
         if a.k == .VInt {
             let x0 = a.iv
             let y0 = b.iv
-            if op == "+" { return v_int(x0 + y0) }
-            if op == "-" { return v_int(x0 - y0) }
-            if op == "*" { return v_int(x0 * y0) }
+            if op == "+" {
+                if checked && ((y0 > 0 && x0 > i64_max() - y0) || (y0 < 0 && x0 < i64_min() - y0)) {
+                    panic(p.error(x, "comptime integer overflow"))
+                }
+                return v_int(x0 + y0)
+            }
+            if op == "-" {
+                if checked && ((y0 < 0 && x0 > i64_max() + y0) || (y0 > 0 && x0 < i64_min() + y0)) {
+                    panic(p.error(x, "comptime integer overflow"))
+                }
+                return v_int(x0 - y0)
+            }
+            if op == "*" {
+                if checked && x0 != 0 && y0 != 0 {
+                    var ov = (x0 == i64_min() && y0 == -1) || (y0 == i64_min() && x0 == -1)
+                    if !ov {
+                        if x0 > 0 && y0 > 0 { ov = x0 > i64_max() / y0 }
+                        else if x0 > 0 && y0 < 0 { ov = y0 < i64_min() / x0 }
+                        else if x0 < 0 && y0 > 0 { ov = x0 < i64_min() / y0 }
+                        else { ov = x0 < i64_max() / y0 }
+                    }
+                    if ov { panic(p.error(x, "comptime integer overflow")) }
+                }
+                return v_int(x0 * y0)
+            }
             if op == "/" {
                 if y0 == 0 { panic(p.error(x, "comptime division by zero")) }
                 if x0 == i64_min() && y0 == -1 { panic(p.error(x, "comptime division overflow")) }
@@ -381,8 +413,14 @@ impl Eval {
                 if self.flow != .Normal { return a }
                 if n.s == "!" { return v_bool(a.iv == 0) }
                 if n.s == "-" {
-                    if n.ty == p.byte { return v_byte(0 - a.iv) }
-                    if n.ty == p.integer { return v_int(0 - a.iv) }
+                    if n.ty == p.byte {
+                        if n.overflow_mode == 2 && (a.iv & 255) != 0 { panic(p.error(x, "comptime integer overflow")) }
+                        return v_byte(0 - a.iv)
+                    }
+                    if n.ty == p.integer {
+                        if n.overflow_mode == 2 && a.iv == i64_min() { panic(p.error(x, "comptime integer overflow")) }
+                        return v_int(0 - a.iv)
+                    }
                     panic(p.error(x, "comptime unsupported unary '-'"))
                 }
                 if n.s == "~" {

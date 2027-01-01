@@ -379,7 +379,7 @@ impl Emitter {
         }
         dest
     }
-    fn operation(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64, proof: i64) -> i64 {
+    fn operation(mut self, mut p: Program, op: str, t: i64, a: i64, b: i64, proof: i64, checked: bool) -> i64 {
         if t == p.float64 { return self.float_op(op, a, b) }
         if p.nodes[t].k == .Simd { return self.packed(mut p, op, t, a, b) }
         if t == p.string {
@@ -398,10 +398,32 @@ impl Emitter {
         let byte = t == p.byte
         self.load(0, a)
         self.load(1, b)
+        let check_int = checked && !byte && (proof & 8) == 0
+        let check_byte = checked && byte && (proof & 16) == 0
         match op {
-            "+" => self.three(0x48, 0x01, 0xc8)
-            "-" => self.three(0x48, 0x29, 0xc8)
-            "*" => { self.two(0x48, 0x0f); self.two(0xaf, 0xc1) }
+            "+" => {
+                self.three(0x48, 0x01, 0xc8)
+                if check_int { self.guard(1, "integer overflow") }
+                if check_byte {
+                    self.two(0x48, 0x3d)
+                    self.word(255)
+                    self.guard(6, "integer overflow")
+                }
+            }
+            "-" => {
+                self.three(0x48, 0x29, 0xc8)
+                if check_int { self.guard(1, "integer overflow") }
+                if check_byte { self.guard(3, "integer overflow") }
+            }
+            "*" => {
+                self.two(0x48, 0x0f); self.two(0xaf, 0xc1)
+                if check_int { self.guard(1, "integer overflow") }
+                if check_byte {
+                    self.two(0x48, 0x3d)
+                    self.word(255)
+                    self.guard(6, "integer overflow")
+                }
+            }
             "/" => self.divide(false, byte, proof)
             "%" => self.divide(true, byte, proof)
             "&" => self.three(0x48, 0x21, 0xc8)
@@ -1353,7 +1375,7 @@ impl Emitter {
                     }
                 } else if p.nodes[arm.a].k != .Name {
                     let pat = self.generate(mut p, arm.a)
-                    self.test(self.operation(mut p, "==", p.nodes[n.a].ty, v, pat, 0))
+                    self.test(self.operation(mut p, "==", p.nodes[n.a].ty, v, pat, 0, false))
                     self.jcc(4, next)
                 }
                 if self.arm(mut p, arm.b, n.ty, dest, end) { reaches = true }
@@ -1554,7 +1576,17 @@ impl Emitter {
                 }
                 self.load(0, v)
                 if n.s == "!" { self.three(0x83, 0xf0, 1) }
-                else { self.three(0x48, 0xf7, if n.s == "-" { 0xd8 } else { 0xd0 }) }
+                else if n.s == "-" {
+                    if n.overflow_mode == 2 && t == p.byte && (n.proof & 16) == 0 {
+                        self.three(0x48, 0x85, 0xc0)
+                        self.guard(4, "integer overflow")
+                    }
+                    self.three(0x48, 0xf7, 0xd8)
+                    if n.overflow_mode == 2 && t == p.integer && (n.proof & 8) == 0 {
+                        self.guard(1, "integer overflow")
+                    }
+                }
+                else { self.three(0x48, 0xf7, 0xd0) }
                 if t == p.byte { self.extend() }
                 return self.save()
             }
@@ -1572,7 +1604,7 @@ impl Emitter {
                 }
                 let b = self.generate(mut p, n.b)
                 if self.terminated { return 0 }
-                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b, n.proof)
+                return self.operation(mut p, n.s, p.nodes[n.a].ty, a, b, n.proof, n.overflow_mode == 2)
             }
             .Assign => {
                 self.indices(mut p, n.a)
@@ -1582,7 +1614,7 @@ impl Emitter {
                 if n.s != "=" { old = self.generate(mut p, n.a) }
                 var v = self.generate(mut p, n.b)
                 if self.terminated { return 0 }
-                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof) }
+                if n.s != "=" { v = self.operation(mut p, n.s.slice(0, 1), u, old, v, n.proof, n.overflow_mode == 2) }
                 if p.nodes[n.a].k == .Index && !p.place(n.a) {
                     self.soa_index(mut p, n.a, v)
                     return 0

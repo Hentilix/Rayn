@@ -108,6 +108,7 @@ fn flags(n: Node) -> i64 {
     if n.pub_read { bits += 256 }
     if n.is_copy { bits += 512 }
     if n.is_use { bits += 1024 }
+    bits += n.overflow_mode * 2048
     bits
 }
 
@@ -155,7 +156,9 @@ fn tree(mut p: Program, mut g: Graph, mut h: Sip, x: i64) {
     if x < 0 { h.put(0); return }
     let n = p.nodes[x]
     h.put(kind(n.k))
-    h.put(flags(n))
+    let f = flags(n)
+    h.put(f & 255)
+    if f >= 256 { h.put((f >> 8) & 255) }
     h.text(60, n.s)
     if g.source >= 0 { bindings(mut p, mut g, mut h, n) }
     if n.k == .Literal {
@@ -567,7 +570,7 @@ pub struct AffectedPlan { pub snapshot: str, pub dirty: bool }
 
 pub fn select_affected(mut p: Program, cache_path: str) -> AffectedPlan {
     let entry = p.modules[0].path
-    let target = if p.wasm { "wasm32" } else { "native" }
+    let target = (if p.wasm { "wasm32" } else { "native" }) + (if p.checked_overflow { "+checked-overflow" } else { "" })
     var old_symbols = Vec[Row].new()
     var old_tests = Vec[Row].new()
     var raw = ""

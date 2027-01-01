@@ -16,12 +16,12 @@ use x64_backend.{objgen}
 
 fn usage(json: bool, cmd: str) -> i64 {
     if json { return emit_cli_error(true, cmd, "E0001", "", "invalid command or arguments", 2) }
-    eprintln("usage: rayn check [--target=native|wasm32] [--export-pub] [--suggest-edits] [--related] [--format=text|json] <input.rn>")
-    eprintln("       rayn lint [--target=native|wasm32] [--export-pub] [--deny-warnings] [--suggest-edits] [--related] [--format=text|json] <input.rn>")
-    eprintln("       rayn build [--target=native] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
-    eprintln("       rayn build --target=wasm32 <input.rn> [-o <out.wasm>] [--export-pub] [--emit-dts <out.d.ts>] [--emit-esm <out.mjs>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
-    eprintln("       rayn run [--tier0 | --release] <input.rn> [-- args...]")
-    eprintln("       rayn test [--affected [--cache <file>]] [--target=native|wasm32] [--tier0 | --release] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
+    eprintln("usage: rayn check [--target=native|wasm32] [--checked-overflow] [--export-pub] [--suggest-edits] [--related] [--format=text|json] <input.rn>")
+    eprintln("       rayn lint [--target=native|wasm32] [--checked-overflow] [--export-pub] [--deny-warnings] [--suggest-edits] [--related] [--format=text|json] <input.rn>")
+    eprintln("       rayn build [--target=native] [--checked-overflow] <input.rn> -o <out> [--tier0 | --release] [--emit-llvm <out.ll> | --emit-ir <out.ll> | --emit-obj <out.o>]")
+    eprintln("       rayn build --target=wasm32 [--checked-overflow] <input.rn> [-o <out.wasm>] [--export-pub] [--emit-dts <out.d.ts>] [--emit-esm <out.mjs>] [--emit-ir <out.ll> | --emit-llvm <out.ll>]")
+    eprintln("       rayn run [--tier0 | --release] [--checked-overflow] <input.rn> [-- args...]")
+    eprintln("       rayn test [--affected [--cache <file>]] [--target=native|wasm32] [--tier0 | --release] [--checked-overflow] [--filter <pattern>] [--seed <i64>] [--cases <n>] [--shrink] [--max-shrinks <n>] [--replay <token>] [--emit-ir <out.ll> | --emit-llvm <out.ll>] [--format=text|json] <input.rn>")
     eprintln("       rayn outline [--hashes] [--format=text|json] <input.rn>")
     eprintln("       rayn fmt [--check | --write] [--format=text|json] <input.rn>")
     2
@@ -355,6 +355,7 @@ fn main() -> i64 {
     var has_dts = false
     var has_esm = false
     var export_pub = false
+    var checked_overflow = false
     var format = ""
     var tier = ""
     var target = ""
@@ -400,6 +401,9 @@ fn main() -> i64 {
         } else if flag == "--export-pub" {
             if (cmd != "build" && cmd != "check" && !linting) || export_pub { return usage(json, cmd) }
             export_pub = true
+        } else if flag == "--checked-overflow" {
+            if formatting || cmd == "outline" || checked_overflow { return usage(json, cmd) }
+            checked_overflow = true
         } else if flag == "--emit-dts" || (flag.len() >= 11 && flag.slice(0, 11) == "--emit-dts=") {
             if cmd != "build" || has_dts { return usage(json, cmd) }
             has_dts = true
@@ -532,6 +536,7 @@ fn main() -> i64 {
     var p = Program.new()
     p.wasm = target == "wasm32"
     p.wasm_export_pub = export_pub || has_dts || has_esm
+    p.checked_overflow = checked_overflow
     let llvm = p.wasm || tier == "--release" || format == "--emit-llvm" || format == "--emit-ir"
     p.json = json
     p.suggest_edits = suggest_edits

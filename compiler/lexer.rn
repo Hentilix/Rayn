@@ -136,7 +136,13 @@ pub fn lex_with_related(path: str, mut tokens: Vec[Token], json: bool, suggest: 
                 i += 1
             }
         } else {
-            if !oneof(src.slice(start, i), "( ) [ ] { } . , : ; + - * / % < > = ! ~ & | ^ ?") {
+            if c == b'@' {
+                var k = i
+                while k < n && (src.byte_at(k) == b' ' || src.byte_at(k) == b'\t') { k += 1 }
+                if k == n || (!alpha(src.byte_at(k)) && src.byte_at(k) != b'_') {
+                    panic(emit_error_full(json, suggest, show_related, cmd, 1, path, line, col, "unexpected character", Vec.new(), Vec.new()))
+                }
+            } else if !oneof(src.slice(start, i), "( ) [ ] { } . , : ; + - * / % < > = ! ~ & | ^ ?") {
                 panic(emit_error_full(json, suggest, show_related, cmd, 1, path, line, col, "unexpected character", Vec.new(), Vec.new()))
             }
             if c == b'(' || c == b'[' { depth += 1 }

@@ -4,7 +4,7 @@ use ast.{Program, NodeKind, TypeOrigin, FnOrigin, precedence}
 use comptime.{eval_comptime_program}
 
 struct FieldBind { name: str, field: i64, owner: i64, index: i64, locals_mark: i64 }
-struct Checker { mono: Mono, field_binds: Vec[FieldBind], tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool, comptime_depth: i64, comptime_base: i64 }
+struct Checker { mono: Mono, field_binds: Vec[FieldBind], tail: bool, contract: bool, post: bool, locals: i64, current: i64, loops: i64, handler: i64, arm: i64, sync: bool, boundary: bool, comptime_depth: i64, comptime_base: i64, overflow_mode: i64 }
 
 fn fold_comptime_int(mut p: Program, x: i64, sym: i64, val: i64) -> i64 {
     p.nodes[x].k = .Comptime
@@ -1246,6 +1246,7 @@ fn declare_tests(mut p: Program, mut mono: Mono) -> i64 {
         p.nodes[f].throws = n.throws
         p.nodes[f].effs = n.effs
         p.nodes[f].eff_insert_byte = n.eff_insert_byte
+        p.nodes[f].overflow_mode = n.overflow_mode
         signature(mut p, mut mono, f, -1)
         var i = n.effs
         while i >= 0 {
@@ -2347,7 +2348,9 @@ fn literal(mut p: Program, x: i64) -> i64 {
     let s = p.nodes[x].s
     if s == "\"" { return p.string }
     if s == "'" {
-        p.nodes[x].ir = i64_to_str(i64.from(p.nodes[x].ir.byte_at(0)))
+        let v = i64.from(p.nodes[x].ir.byte_at(0))
+        p.nodes[x].index = v
+        p.nodes[x].ir = i64_to_str(v)
         return p.byte
     }
     if s == "true" || s == "false" {
@@ -3183,6 +3186,9 @@ impl Checker {
             ((n.s == "==" || n.s == "!=") && (t == p.string || t == p.boolean || tag_only)) {
             if a == p.never || b == p.never { return p.never }
             if cmp { return p.boolean }
+            if numeric(mut p, t) && (n.s == "+" || n.s == "-" || n.s == "*") {
+                p.nodes[x].overflow_mode = self.overflow_mode
+            }
             return t
         }
         panic(p.error(x, "invalid operator '" + n.s + "' for " + p.nodes[t].s))
@@ -3570,6 +3576,7 @@ impl Checker {
                     panic(p.error(x, "invalid operator '" + n.s + "' for " + p.nodes[t].s))
                 }
                 if t != p.never && !numeric(mut p, t) && p.nodes[t].k != .Simd { panic(p.error(x, "expected integer")) }
+                if n.s == "-" && numeric(mut p, t) { p.nodes[x].overflow_mode = self.overflow_mode }
                 t
             }
             .Let => {
@@ -3621,6 +3628,9 @@ impl Checker {
                     !((t == p.float64 || p.nodes[t].k == .Simd) && (n.s == "+=" || n.s == "-=" || n.s == "*=")) {
                     panic(p.error(x, "invalid compound assignment"))
                 }
+                if numeric(mut p, t) && (n.s == "+=" || n.s == "-=" || n.s == "*=") {
+                    p.nodes[x].overflow_mode = self.overflow_mode
+                }
                 var i = a
                 while p.nodes[i].k == .Dot || p.nodes[i].k == .Index {
                     if p.nodes[i].k == .Index && p.nodes[p.nodes[i].b].ty == p.never { return p.never }
@@ -3667,6 +3677,8 @@ impl Checker {
             }
             .Match => self.check_match(mut p, x, want)
             .Block => {
+                let saved_ov = self.overflow_mode
+                if n.overflow_mode != 0 { self.overflow_mode = n.overflow_mode }
                 var result = p.unit
                 var i = n.list
                 while i >= 0 {
@@ -3680,6 +3692,7 @@ impl Checker {
                     }
                     i = p.nodes[i].next
                 }
+                self.overflow_mode = saved_ov
                 self.locals = save
                 result
             }
@@ -4874,7 +4887,7 @@ fn new_checker() -> Checker {
         mono: Mono { binds: Vec.new(), type_insts: Vec.new(), fn_insts: Vec.new(), type_depth: 0, cur_fn_depth: 0 },
         field_binds: Vec.new(),
         tail: true, contract: true, post: false, locals: -1, current: -1, loops: 0,
-        handler: -1, arm: -1, sync: false, boundary: false, comptime_depth: 0, comptime_base: -1
+        handler: -1, arm: -1, sync: false, boundary: false, comptime_depth: 0, comptime_base: -1, overflow_mode: 1
     }
 }
 
@@ -4893,6 +4906,7 @@ fn check_fn_range(mut p: Program, mut checker: Checker, start: i64) {
         checker.current = f
         checker.contract = true
         checker.post = false
+        checker.overflow_mode = 1
         var i = p.nodes[f].list
         while i >= 0 {
             checker.bind(mut p, i, p.nodes[i].ty)
@@ -4922,6 +4936,7 @@ fn check_fn_range(mut p: Program, mut checker: Checker, start: i64) {
             checker.locals = save
         }
         checker.contract = false
+        checker.overflow_mode = if fn_node.overflow_mode != 0 { fn_node.overflow_mode } else if p.checked_overflow { 2 } else { 1 }
         checker.check(mut p, fn_node.b, fn_node.ty)
         check_flow(mut p, f)
         checker.mono.binds.clear()

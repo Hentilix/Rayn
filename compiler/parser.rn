@@ -324,6 +324,15 @@ impl Parser {
             p.nodes[r].a = self.expr(mut p, 10, head)
             return r
         }
+        if self.at("@") {
+            let ov = self.parse_overflow_attr()
+            self.lines()
+            if self.at("@") { self.fail("duplicate @overflow attribute") }
+            if !self.at("{") { self.fail("@overflow attribute is only allowed on functions, tests, and blocks") }
+            let b = self.block(mut p)
+            p.nodes[b].overflow_mode = ov
+            return b
+        }
         if self.at("{") { return self.block(mut p) }
         if self.at("if") { return self.condition(mut p) }
         if self.at("match") { return self.selection(mut p) }
@@ -766,6 +775,28 @@ impl Parser {
         }
         x
     }
+    fn parse_overflow_attr(mut self) -> i64 {
+        if !self.eat("@") { return 0 }
+        let name = self.peek()
+        if !identifier(name) { self.fail("expected attribute name") }
+        if name != "overflow" { self.fail("unknown attribute '@" + name + "'") }
+        self.pos += 1
+        self.need("(")
+        let mode = self.peek()
+        var ov = 0
+        if mode == "wrap" {
+            self.pos += 1
+            ov = 1
+        } else if mode == "check" {
+            self.pos += 1
+            ov = 2
+        } else {
+            self.fail("invalid overflow mode '" + mode + "' (expected 'wrap' or 'check')")
+        }
+        self.need(")")
+        if self.at("@") { self.fail("duplicate @overflow attribute") }
+        ov
+    }
     fn parse_pub(mut self) -> i64 {
         if !self.eat("pub") { return 0 }
         if self.eat("(") {
@@ -776,9 +807,18 @@ impl Parser {
         1
     }
     fn declaration(mut self, mut p: Program) -> i64 {
+        let ov = self.parse_overflow_attr()
+        if ov != 0 {
+            self.lines()
+            if self.at("@") { self.fail("duplicate @overflow attribute") }
+        }
         let vis = self.parse_pub()
         if vis == 2 { self.fail("pub(read) is only allowed on struct fields") }
         let visible = vis == 1
+        if self.at("@") { self.fail("@overflow attribute must precede pub") }
+        if ov != 0 && !self.at("fn") && !self.at("test") {
+            self.fail("@overflow attribute is only allowed on functions, tests, and blocks")
+        }
         if (self.at("must") && self.tokens[self.pos + 1].s == "soa") ||
             (self.at("soa") && self.tokens[self.pos + 1].s == "must") { self.fail("soa struct cannot be must") }
         if (self.at("copy") && self.tokens[self.pos + 1].s == "must") ||
@@ -796,7 +836,10 @@ impl Parser {
         let copied = self.at("copy") && self.tokens[self.pos + 1].s == "struct"
         if copied { self.pos += 1 }
         var x = -1
-        if self.at("fn") { x = self.function(mut p, false, true) }
+        if self.at("fn") {
+            x = self.function(mut p, false, true)
+            p.nodes[x].overflow_mode = ov
+        }
         else if self.at("test") {
             if visible { self.fail("test cannot be pub") }
             self.pos += 1
@@ -805,6 +848,7 @@ impl Parser {
             if tok.bytes == "" { self.fail("test name cannot be empty") }
             self.pos += 1
             x = p.add(.Test, self.file, tok.line, tok.col, tok.bytes)
+            p.nodes[x].overflow_mode = ov
             self.effect_clause(mut p, x)
             p.nodes[x].b = self.block(mut p)
             p.tests.push(x)
@@ -907,6 +951,11 @@ impl Parser {
             self.lines()
             var tail = -1
             while !self.eat("}") {
+                let mov = self.parse_overflow_attr()
+                if mov != 0 {
+                    self.lines()
+                    if self.at("@") { self.fail("duplicate @overflow attribute") }
+                }
                 var mvis = 0
                 if p.nodes[x].b < 0 { mvis = self.parse_pub() }
                 else if self.at("pub") && self.tokens[self.pos + 1].s == "(" {
@@ -914,9 +963,11 @@ impl Parser {
                     self.fail("pub(read) is only allowed on struct fields")
                 }
                 if mvis == 2 { self.fail("pub(read) is only allowed on struct fields") }
+                if self.at("@") { self.fail("@overflow attribute must precede pub") }
                 let public = mvis == 1
                 let f = self.function(mut p, true, true)
                 p.nodes[f].visible = public
+                p.nodes[f].overflow_mode = mov
                 append(mut p, x, mut tail, f)
                 self.lines()
             }
